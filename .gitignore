@@ -1,0 +1,6 @@
+saves/
+*.zip
+*.log
+.env
+.env.*
+__pycache__/

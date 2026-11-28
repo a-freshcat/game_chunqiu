@@ -1,0 +1,11368 @@
+/**
+ * actors_combat.js — 大地图实体 A* 寻路、官道斥候巡逻、猎户双路汇报、攻村庇护与限时山地设伏
+ */
+window.HedongActors = (() => {
+  const REFUGEE_SPEED_MULT = 1.25;
+  const LEGACY_REFUGEE_RATION_DAYS = 7;
+  const ROAMING_BANDIT_MORALE = 40;
+  const MILITIA_DEFENSE_BASELINE = 6;
+  const FORMATION_EPS = 1e-9;
+  const FLOOD_PATH_RETRY_DAYS = 5;
+  const REGULAR_UNIT_KEYS = new Set(['unit_inf_bronze', 'unit_guard_iron', 'unit_chariot_town', 'unit_chariot_major']);
+
+  class ActorsManager {
+    constructor(sim, audio = null) {
+      this.sim = sim;
+      this.audio = audio;
+      this.actors = [];
+      this.selectedActorId = null;
+      this.combats = [];
+      this._combatSeq = 0;
+      this.focusedCombatId = null;
+      this.combatDrawerOpen = false;
+      this.newCombatStartedToday = false;
+      this.combatFloatTexts = [];
+      this.corpsLeaders = {}; // corpsId -> leaderId | null
+      this.selectedCorpsId = null;
+      this.activeCorpsId = 'corps_levy_1';
+      this.commanders = [
+        { id: 'cmd_1', slot: 1, name: '第一军团', title: '主力编组', icon: '⚔', unlocked: true, bonusAtk: 0.05 },
+        { id: 'cmd_2', slot: 2, name: '第二军团', title: '偏师编组', icon: '🛡', unlocked: false, officerName: null, bonusSpeed: 0.08 },
+      ];
+      this.activeCommanderId = 'cmd_1';
+      this.selectedCommanderId = null;
+      this.pendingThreat = null; // 敌军逼近玩家聚落 <= 3 格触发的中心告警事件
+      this.pendingProtectorEvent = null; // 庇护者探查事件
+      this.banditPurgeUntil = {};
+      this.campaign = null;
+      this.autonomousCampaign = null;
+      this._campaignSeq = 0;
+      this._nomadRaidSeq = 0;
+      this._purgeSeq = 0;
+      this.townPatrolRecovery = {};
+      this.pendingConquest = null; // 攻克村落后战后处置弹窗
+      this.pendingMajorVictory = null; // 攻克国都【解邑城】霸业/自由沙盘里程碑弹窗
+      this.autoCaravanRestUntil = []; // 自动商队返乡 4 日休整队列
+      this.autoTradeStats = { completedTrips: 0, totalGainByKey: {} };
+      this.autoTradeStatus = { state: 'stopped', text: '行商未启用（0户）', activeCount: 0, targetCount: 0, restingCount: 0, standbyReason: '' };
+      this.perf = { pathfindMs: 0, astarCalls: 0, astarFastFail: 0, astarCapHits: 0 };
+      this._floodSafeMemo = null;
+      this._evacMapRef = null;
+      this._evacMaxId = -1;
+      this._evacProvArr = null;
+      this._evacQueue = null;
+      this._evacDepth = null;
+      this._evacStamp = null;
+      this._evacStampId = 0;
+      this._astarMapRef = null;
+      this._astarMaxId = -1;
+      this._astarProvArr = null;
+      this._astarGStamp = null;
+      this._astarClosedStamp = null;
+      this._astarSeqStamp = null;
+      this._astarG = null;
+      this._astarF = null;
+      this._astarCame = null;
+      this._astarSeq = null;
+      this._astarStampId = 0;
+      this._astarHeapNode = new Int32Array(4096);
+      this._astarHeapF = new Float64Array(4096);
+      this._astarHeapSeq = new Int32Array(4096);
+      this._reconcilingCap = false;
+      this.sim._onCapOrPopChanged = () => {
+        if (!this._reconcilingCap) this.reconcileOvercapArmies();
+      };
+      this.sim._onPatrolLaborChanged = () => {
+        if (!this._syncingPatrol) this.syncPatrolGuardFromLabor();
+      };
+      this.sim._getArcherUpkeep = () => {
+        const count = this.actors.reduce((sum, a) => {
+          if (a.faction !== 'player' || a.role !== 'player_army') return sum;
+          const unit = a.deployedInCombatId && this.combats.find((combat) => combat.id === a.deployedInCombatId)
+            ?.playerUnits.find((entry) => entry.id === a.id);
+          return sum + (unit?.liveArchers ?? (a.unitKey === 'unit_archer' ? a.hp : a.archerCount) ?? 0);
+        }, 0);
+        const rate = this.sim.keyIndex.unit_archer?.['日耗粮(每10人)'] ?? 4.5;
+        return Math.round(count * rate / 10);
+      };
+      this.sim._isPatrolInCombat = () => {
+        const g = this.getPatrolGuard();
+        return Boolean(g && (this.isActorInCombat(g.id) || g.deployedInCombatId));
+      };
+      this.sim._onSettlementSubjectReleased = (sid) => this._releaseCampaignOrigin(sid);
+      this.sim._onSettlementRebelled = (sid) => this.handleSettlementRebellion(sid);
+      this._initWorldActors();
+    }
+
+    get combat() {
+      if (!this.combats || this.combats.length === 0) return null;
+      return this.combats.find((c) => c.id === this.focusedCombatId) || this.combats[0] || null;
+    }
+
+    set combat(val) {
+      if (!val) {
+        for (const c of this.combats || []) {
+          for (const pu of c.playerUnits || []) {
+            const act = this.actors.find((a) => a.id === pu.id);
+            if (act) act.deployedInCombatId = null;
+          }
+        }
+        this.combats = [];
+        this.focusedCombatId = null;
+        this.combatDrawerOpen = false;
+        return;
+      }
+      if (!val.id) val.id = `cb_${++this._combatSeq}`;
+      this.combats = [val];
+      this.focusedCombatId = val.id;
+    }
+
+    getCombatById(combatId) {
+      if (!combatId) return this.combat;
+      return (this.combats || []).find((c) => c.id === combatId) || null;
+    }
+
+    getCombatAtProv(provId) {
+      if (!provId) return null;
+      return (this.combats || []).find((c) => c.prov && c.prov.id === provId) || null;
+    }
+
+    getPlayerCombatVisionProvince() {
+      const focused = this.getCombatById(this.focusedCombatId);
+      if (focused && !focused.historicalWarId) return focused.prov?.id || null;
+      return this.combats.find((combat) => !combat.historicalWarId)?.prov?.id || null;
+    }
+
+    isActorInCombat(actorId) {
+      if (!actorId || !this.combats || this.combats.length === 0) return false;
+      for (const c of this.combats) {
+        if (c.player?.id === actorId || c.enemy?.id === actorId) return true;
+        if ((c.playerUnits || []).some((u) => u.id === actorId)) return true;
+        if ((c.enemyUnits || []).some((u) => u.id === actorId)) return true;
+      }
+      return false;
+    }
+
+    _resolveCorpsIdFromCmdOrId(id) {
+      if (id === 'cmd_1') return 'corps_levy_1';
+      if (id === 'cmd_2') return 'corps_levy_2';
+      return id || 'corps_levy_1';
+    }
+
+    _getDefaultCorpsIdForActor(a) {
+      if (!a) return 'corps_levy_1';
+      if (a.isPatrolGuard) {
+        if (a.patrolMode === 'campaign' && a.attachedArmyId && a.attachedArmyId !== 'corps_patrol') {
+          return a.attachedArmyId;
+        }
+        return 'corps_patrol';
+      }
+      if (a.corpsId) return a.corpsId;
+      if (a.commanderId === 'cmd_2') return 'corps_levy_2';
+      const orig = String(a.originSettlementId || a.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
+      if (orig !== 'player_main' && orig !== 'player' && orig !== 'player_split' && orig !== this.sim.playerSettlementId) {
+        return `corps_vassal_${orig}`;
+      }
+      return 'corps_levy_1';
+    }
+
+    _findDefaultLevyCorpsId() {
+      const levyUnits = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && !a.isPatrolGuard && !a.campaignId
+        && (a.hp ?? 0) > 0
+      ));
+      if (levyUnits.length === 0) return null;
+      const cids = levyUnits.map((u) => this._getDefaultCorpsIdForActor(u));
+      if (cids.includes('corps_levy_1')) return 'corps_levy_1';
+      const levyCid = cids.find((cid) => cid.startsWith('corps_levy_'));
+      return levyCid || cids[0];
+    }
+
+    _syncPatrolGuardStateMirror(guardOverride = undefined) {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const unlocked = Boolean(ps && (ps.tier || 1) >= 4);
+      const guard = guardOverride === undefined ? this.getPatrolGuard() : guardOverride;
+      const mode = guard
+        ? (guard.patrolMode === 'campaign' ? 'campaign' : 'patrol')
+        : (this.sim.patrolGuardState?.mode === 'campaign' ? 'campaign' : 'patrol');
+      const attachedArmyId = guard && mode === 'campaign'
+        ? (guard.attachedArmyId || null)
+        : (mode === 'campaign' ? (this.sim.patrolGuardState?.attachedArmyId || null) : null);
+      this.sim.patrolGuardState = {
+        unlocked,
+        hp: guard ? Math.max(0, Math.round(guard.hp || 0)) : 0,
+        mode,
+        attachedArmyId,
+      };
+      return this.sim.patrolGuardState;
+    }
+
+    _estimateActorEtaDays(a) {
+      if (!a || !Array.isArray(a.path) || a.path.length === 0) return 0;
+      if (a.role === 'refugee') {
+        let travelDays = 0;
+        let progress = a.stepProgress || 0;
+        let fromId = a.provId;
+        for (const nextId of a.path) {
+          const speed = this._getRefugeeDailyStep(this.sim.provById.get(fromId));
+          // 行军循环每天最多跨一格，并把余下的行动进度带到下一格。
+          do {
+            travelDays++;
+            progress += speed;
+          } while (progress < 1);
+          progress -= 1;
+          fromId = nextId;
+        }
+        return travelDays;
+      }
+      let totalDays = 0;
+      let prevId = a.provId;
+      for (let i = 0; i < a.path.length; i++) {
+        const curP = this.sim.provById.get(prevId);
+        const cRow = curP ? (this.sim.keyIndex[curP.combat_terrain_key] || {}) : {};
+        const spd = Number(cRow['移速倍率']) || 1.0;
+        const roadMult = curP?.is_official_road ? 1.35 : 1.0;
+        const chaseMult = a.interceptTargetId ? 1.45 : 1.0;
+        const moveSpeedMult = Number(this.sim.keyIndex[a.unitKey]?.moveSpeedMult) || 1;
+        const rawStep = Math.max(0.15, 0.45 * spd * roadMult * chaseMult * moveSpeedMult);
+        const remStep = i === 0 ? Math.max(0.05, 1.0 - (a.stepProgress || 0)) : 1.0;
+        totalDays += remStep / rawStep;
+        prevId = a.path[i];
+      }
+      return Math.max(1, Math.ceil(totalDays));
+    }
+
+    getActorOrderMeta(a) {
+      if (!a) {
+        return {
+          orderKind: 'idle',
+          statusText: '⏸ 待命',
+          shortStatus: '待命',
+          badgeGlyph: '',
+          color: '#9aa4ad',
+          etaDays: 0,
+          targetName: '',
+          destProvId: null,
+        };
+      }
+      const hasPath = Array.isArray(a.path) && a.path.length > 0;
+      const destId = hasPath ? a.path[a.path.length - 1] : null;
+      const etaDays = hasPath ? this._estimateActorEtaDays(a) : 0;
+
+      if (this.isActorInCombat(a.id) || a.deployedInCombatId) {
+        return {
+          orderKind: 'combat',
+          statusText: '🔥 激战中',
+          shortStatus: '激战',
+          badgeGlyph: '⚔',
+          color: '#ff3b30',
+          etaDays: 0,
+          targetName: this.sim.provById.get(a.provId)?.name || '',
+          destProvId: a.provId,
+        };
+      }
+      if (a.targetAttackSettlementId) {
+        const ts = this.sim.settlementById.get(a.targetAttackSettlementId);
+        const sName = ts?.name || a.targetAttackSettlementId;
+        const text = hasPath ? `⚔ 进攻【${sName}】· 约 ${etaDays} 日` : `⚔ 攻抵【${sName}】`;
+        return {
+          orderKind: 'attack',
+          statusText: text,
+          shortStatus: `攻·${etaDays || 1}日`,
+          badgeGlyph: '⚔',
+          color: '#ff3b30',
+          etaDays,
+          targetName: sName,
+          destProvId: ts?.anchor_id || destId,
+        };
+      }
+      if (a.targetActorId || a.interceptTargetId || a.pursuitTargetId) {
+        const eid = a.targetActorId || a.interceptTargetId || a.pursuitTargetId;
+        const te = this.actors.find((x) => x.id === eid);
+        const eName = te?.name || '敌军';
+        const text = hasPath ? `🎯 追击【${eName}】· 约 ${etaDays} 日` : `🎯 截击【${eName}】`;
+        return {
+          orderKind: 'intercept',
+          statusText: text,
+          shortStatus: `追·${etaDays || 1}日`,
+          badgeGlyph: '⚔',
+          color: '#ff3b30',
+          etaDays,
+          targetName: eName,
+          destProvId: te?.provId || destId,
+        };
+      }
+      if (a.role === 'town_purge') {
+        const camp = (this.sim.nomadCamps || []).find((c) => c.id === a.targetCampId);
+        const homeS = a.homeSettlementId ? this.sim.settlementById.get(a.homeSettlementId) : null;
+        const label = a.purgeState === 'returning'
+          ? `🛡 班师归【${homeS?.name || '本城'}】`
+          : `⚔ 赴北清剿【${camp?.name || '戎狄'}】`;
+        return {
+          orderKind: a.purgeState === 'returning' ? 'patrol_return' : 'attack',
+          statusText: hasPath ? `${label} · 约 ${etaDays} 日` : label,
+          shortStatus: a.purgeState === 'returning' ? '班师' : '清剿',
+          badgeGlyph: '⚔',
+          color: a.purgeState === 'returning' ? '#66c2ff' : '#ff9d5c',
+          etaDays,
+          targetName: a.purgeState === 'returning' ? (homeS?.name || '') : (camp?.name || ''),
+          destProvId: destId,
+        };
+      }
+      if (a.role === 'nomad_raider') {
+        const ts = a.targetSettlementId ? this.sim.settlementById.get(a.targetSettlementId) : null;
+        const label = a.nomadState === 'returning'
+          ? '🐎 携赃返营'
+          : (a.isAutumnRaid ? `🏹 打秋风→【${ts?.name || '乡邑'}】` : `🏹 掠食→【${ts?.name || '乡邑'}】`);
+        return {
+          orderKind: 'attack',
+          statusText: hasPath ? `${label} · 约 ${etaDays} 日` : label,
+          shortStatus: a.nomadState === 'returning' ? '归营' : '掠境',
+          badgeGlyph: '⚔',
+          color: '#ff3b30',
+          etaDays,
+          targetName: ts?.name || '',
+          destProvId: destId,
+        };
+      }
+      if (hasPath) {
+        const destCombat = destId ? this.getCombatAtProv(destId) : null;
+        if (destCombat) {
+          return {
+            orderKind: 'reinforce',
+            statusText: `⚔ 驰援战场 · 约 ${etaDays} 日`,
+            shortStatus: `援·${etaDays}日`,
+            badgeGlyph: '⚔',
+            color: '#ffcc33',
+            etaDays,
+            targetName: destCombat.prov?.name || '战场',
+            destProvId: destId,
+          };
+        }
+        if ((a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') || a.retreatingToAnchor) {
+          return {
+            orderKind: 'patrol_return',
+            statusText: `🛡 归城巡防 · 约 ${etaDays} 日`,
+            shortStatus: `归·${etaDays}日`,
+            badgeGlyph: '➔',
+            color: '#66c2ff',
+            etaDays,
+            targetName: '主邑',
+            destProvId: destId,
+          };
+        }
+        const dp = destId ? this.sim.provById.get(destId) : null;
+        const dName = dp ? (this.sim.isExplored(destId) ? dp.name : '未探之地') : '';
+        return {
+          orderKind: 'march',
+          statusText: `➔ 行军中 · 约 ${etaDays} 日`,
+          shortStatus: `行·${etaDays}日`,
+          badgeGlyph: '➔',
+          color: '#38f2b8',
+          etaDays,
+          targetName: dName,
+          destProvId: destId,
+        };
+      }
+      if (a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') {
+        return {
+          orderKind: 'patrol',
+          statusText: '🛡 本土巡防',
+          shortStatus: '巡防',
+          badgeGlyph: '',
+          color: '#66c2ff',
+          etaDays: 0,
+          targetName: '主邑境内',
+          destProvId: a.provId,
+        };
+      }
+      return {
+        orderKind: 'idle',
+        statusText: '⏸ 待命',
+        shortStatus: '待命',
+        badgeGlyph: '',
+        color: '#9aa4ad',
+        etaDays: 0,
+        targetName: '',
+        destProvId: null,
+      };
+    }
+
+    getCorpsOrderMeta(corps) {
+      const units = corps?.units || [];
+      if (units.length === 0) return this.getActorOrderMeta(null);
+      const rank = {
+        combat: 7,
+        attack: 6,
+        intercept: 5,
+        reinforce: 4,
+        march: 3,
+        patrol_return: 2,
+        patrol: 1,
+        idle: 0,
+      };
+      let best = null;
+      let bestRank = -1;
+      for (const u of units) {
+        const m = this.getActorOrderMeta(u);
+        u.orderStatusText = m.statusText;
+        const r = rank[m.orderKind] ?? 0;
+        if (r > bestRank) {
+          bestRank = r;
+          best = m;
+        }
+      }
+      return best || this.getActorOrderMeta(null);
+    }
+
+    getCorpsDefaultName(corpsId) {
+      if (corpsId === 'corps_patrol') return '常驻 · 城镇巡逻卫队';
+      if (corpsId === 'corps_levy_1') return '征召 · 第一乡勇军';
+      if (corpsId === 'corps_levy_2') return '征召 · 第二偏师军';
+      if (String(corpsId).startsWith('corps_levy_')) {
+        const idx = corpsId.slice('corps_levy_'.length);
+        return `征召 · 第${idx}乡勇军`;
+      }
+      if (String(corpsId).startsWith('corps_vassal_')) {
+        const sid = corpsId.slice('corps_vassal_'.length);
+        const s = this.sim.settlementById?.get(sid);
+        return `属邑协军 · ${s?.name || sid}`;
+      }
+      return '宗族军团';
+    }
+
+    getAvailableLeaders() {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const lordMil = Math.max(0, Number(this.sim.lord?.military ?? 5));
+      const list = [
+        {
+          id: 'leader_lord',
+          name: `家主·${this.sim.lord?.name || '姬伯残'}`,
+          shortName: this.sim.lord?.name || '家主',
+          title: '当代家主',
+          icon: '👑',
+          moraleBonus: lordMil * 2,
+          allowBreak110: true,
+          isLord: true,
+        },
+      ];
+      const talents = Array.isArray(this.sim.recruitedTalents) ? this.sim.recruitedTalents : [];
+      talents.forEach((t, idx) => {
+        if (t && t.role === 'general') {
+          const lid = t.id || `leader_talent_${idx}`;
+          list.push({
+            id: lid,
+            name: `武官·${t.name || '客将'}`,
+            shortName: t.name || '客将',
+            title: '求贤武官',
+            icon: '🗡',
+            moraleBonus: Number(t.moraleBonus || 12),
+            allowBreak110: true,
+            isLord: false,
+          });
+        }
+      });
+      if (this.sim.villagePosts?.wuzhang) {
+        list.push({
+          id: 'leader_wuzhang',
+          name: '伍长·乡兵统率',
+          shortName: '伍长',
+          title: '基层武职',
+          icon: '🛡',
+          moraleBonus: 8,
+          allowBreak110: false,
+          isLord: false,
+        });
+      }
+      const hasSubClan = Boolean(
+        this.sim.flags?.secondCommanderUnlocked
+        || this.sim.hasTech('tech_pol_2')
+        || this.sim.flags?.stewardHired
+        || (ps && (ps.tier || 1) >= 3)
+      );
+      if (hasSubClan) {
+        list.push({
+          id: 'leader_subclan',
+          name: '宗室偏将',
+          shortName: '宗室偏将',
+          title: '宗室将校',
+          icon: '⚔',
+          moraleBonus: 6,
+          allowBreak110: false,
+          isLord: false,
+        });
+      }
+      const holderByLeader = new Map();
+      for (const [cid, lid] of Object.entries(this.corpsLeaders || {})) {
+        if (!lid) continue;
+        const hasUnits = this.actors.some(
+          (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === cid
+        );
+        if (hasUnits) {
+          holderByLeader.set(lid, cid);
+        } else {
+          this.corpsLeaders[cid] = null;
+        }
+      }
+      return list.map((it) => {
+        const assignedCorpsId = holderByLeader.get(it.id) || null;
+        return {
+          ...it,
+          assignedCorpsId,
+          assignedCorpsName: assignedCorpsId ? this.getCorpsDefaultName(assignedCorpsId) : null,
+        };
+      });
+    }
+
+    getLeaderSpec(leaderId) {
+      if (!leaderId) return null;
+      if (leaderId === 'cmd_1') {
+        const lordMil = Math.max(0, Number(this.sim.lord?.military ?? 5));
+        return {
+          id: 'cmd_1',
+          name: `家主·${this.sim.lord?.name || '姬伯残'}`,
+          shortName: '家主',
+          title: '中军主将',
+          icon: '👑',
+          moraleBonus: lordMil * 2,
+          allowBreak110: true,
+          isLord: true,
+        };
+      }
+      if (leaderId === 'cmd_2') {
+        return {
+          id: 'cmd_2',
+          name: '宗室偏将',
+          shortName: '偏将',
+          title: '偏师将校',
+          icon: '⚔',
+          moraleBonus: 6,
+          allowBreak110: false,
+          isLord: false,
+        };
+      }
+      return this.getAvailableLeaders().find((l) => l.id === leaderId) || null;
+    }
+
+    getActiveCorpsList(opts = {}) {
+      const units = this.actors.filter(
+        (a) => a.faction === 'player' && a.role === 'player_army' && !a.campaignId && (a.hp ?? 0) > 0 && (opts.includeDeployed || !a.deployedInCombatId)
+      );
+      if (units.length === 0) {
+        if (!opts.preserveLeadersWhenEmpty) {
+          for (const k of Object.keys(this.corpsLeaders || {})) {
+            if (!this.actors.some((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === k)) {
+              this.corpsLeaders[k] = null;
+            }
+          }
+        }
+        return [];
+      }
+      const map = new Map();
+      const leaders = this.getAvailableLeaders();
+      const leaderById = new Map(leaders.map((l) => [l.id, l]));
+      for (const u of units) {
+        const cid = this._getDefaultCorpsIdForActor(u);
+        u.corpsId = cid;
+        if (!map.has(cid)) {
+          const lid = this.corpsLeaders[cid] ?? u.leaderId ?? null;
+          this.corpsLeaders[cid] = lid;
+          map.set(cid, {
+            id: cid,
+            name: this.getCorpsDefaultName(cid),
+            kind: cid === 'corps_patrol' ? 'patrol' : (cid.startsWith('corps_vassal_') ? 'vassal' : 'levy'),
+            isPatrolGuard: cid === 'corps_patrol',
+            patrolMode: u.patrolMode || (this.sim.patrolGuardState?.mode || 'patrol'),
+            leaderId: lid,
+            leader: lid ? (leaderById.get(lid) || null) : null,
+            units: [],
+            totalHp: 0,
+            totalMaxHp: 0,
+            weightedMorale: 0,
+            avgMorale: 0,
+            maxMorale: 0,
+            inCombat: false,
+          });
+        }
+        const entry = map.get(cid);
+        const effLid = entry.leaderId || null;
+        if (u.leaderId !== effLid) u.leaderId = effLid;
+        entry.units.push(u);
+        entry.totalHp += Math.max(0, u.hp || 0);
+        entry.totalMaxHp += Math.max(1, u.maxHp || u.hp || 1);
+        entry.weightedMorale += Math.max(0, u.hp || 0) * (u.morale ?? 55);
+        entry.maxMorale = Math.max(entry.maxMorale, u.maxMorale ?? 55);
+        if (this.isActorInCombat(u.id) || u.deployedInCombatId) entry.inCombat = true;
+      }
+      const list = Array.from(map.values()).map((c) => {
+        c.avgMorale = c.totalHp > 0 ? Math.round(c.weightedMorale / c.totalHp) : 0;
+        c.hasAttachedPatrol = c.units.some((u) => Boolean(u.isPatrolGuard));
+        c.orderMeta = this.getCorpsOrderMeta(c);
+        return c;
+      });
+      list.sort((a, b) => {
+        if (a.isPatrolGuard !== b.isPatrolGuard) return a.isPatrolGuard ? -1 : 1;
+        return a.id.localeCompare(b.id);
+      });
+      return list;
+    }
+
+    _recalcUnitMoraleForLeaderChange(u, oldLeaderId, newLeaderId) {
+      if (!u) return;
+      const isPatrolFlag = Boolean(u.isPatrolGuard && u.patrolMode !== 'campaign');
+      const oldSpec = this.computeUnitMoraleSpec(u.unitKey, oldLeaderId ?? null, isPatrolFlag);
+      const newSpec = this.computeUnitMoraleSpec(u.unitKey, newLeaderId ?? null, isPatrolFlag);
+      u.leaderId = newLeaderId ?? null;
+      const prevMor = Number.isFinite(u.morale) ? u.morale : oldSpec.maxMorale;
+      const delta = newSpec.maxMorale - oldSpec.maxMorale;
+      u.maxMorale = newSpec.maxMorale;
+      u.morale = Math.max(15, Math.min(newSpec.maxMorale, Math.round(prevMor + delta)));
+    }
+
+    _vacateCorpsLeaderIfEmpty(corpsId) {
+      if (!corpsId) return;
+      const stillExists = this.actors.some(
+        (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === corpsId
+      );
+      if (!stillExists && this.corpsLeaders) {
+        this.corpsLeaders[corpsId] = null;
+      }
+      if (!stillExists && this.selectedCorpsId === corpsId) {
+        this.selectedCorpsId = null;
+      }
+    }
+
+    assignCorpsLeader(corpsId, leaderId = null) {
+      if (!corpsId) return { ok: false, msg: '无效军团槽。' };
+      const targetUnits = this.actors.filter(
+        (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === corpsId
+      );
+      if (targetUnits.length === 0) return { ok: false, msg: '该军团尚无成建制兵力。' };
+      if (targetUnits.some((u) => this.isActorInCombat(u.id) || u.deployedInCombatId)) {
+        return { ok: false, msg: '军团正在阵前交锋中，休战后方可调换将领！' };
+      }
+      const nextLid = leaderId || null;
+      let chosenLeader = null;
+      if (nextLid) {
+        chosenLeader = this.getAvailableLeaders().find((l) => l.id === nextLid);
+        if (!chosenLeader) return { ok: false, msg: '未找到该可用将领（或尚未解锁）。' };
+      }
+
+      if (nextLid) {
+        for (const [otherCid, otherLid] of Object.entries(this.corpsLeaders || {})) {
+          if (otherCid !== corpsId && otherLid === nextLid) {
+            const otherUnits = this.actors.filter(
+              (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === otherCid
+            );
+            if (otherUnits.some((u) => this.isActorInCombat(u.id) || u.deployedInCombatId)) {
+              return { ok: false, msg: `【${chosenLeader.name}】正统率他军交战中，休战后方可改派！` };
+            }
+            this.corpsLeaders[otherCid] = null;
+            for (const ou of otherUnits) {
+              this._recalcUnitMoraleForLeaderChange(ou, otherLid, null);
+            }
+          }
+        }
+      }
+
+      const oldLid = this.corpsLeaders[corpsId] ?? targetUnits[0]?.leaderId ?? null;
+      this.corpsLeaders[corpsId] = nextLid;
+      for (const u of targetUnits) {
+        this._recalcUnitMoraleForLeaderChange(u, oldLid, nextLid);
+      }
+      const corpsName = this.getCorpsDefaultName(corpsId);
+      if (chosenLeader) {
+        this.sim.pushEvent(`【委任军将】派【${chosenLeader.name}】统率【${corpsName}】（+${chosenLeader.moraleBonus} 士气加持）。`);
+      } else if (oldLid) {
+        this.sim.pushEvent(`【罢免军将】解除【${corpsName}】现役将领，部队暂归无将自守状态。`);
+      }
+      this.audio?.play('policy');
+      return { ok: true, corpsId, leaderId: nextLid, leader: chosenLeader };
+    }
+
+    isLordInAnyCombat() {
+      for (const cb of this.combats || []) {
+        for (const pu of cb.playerUnits || []) {
+          const act = this.actors.find((a) => a.id === pu.id);
+          const lid = pu.leaderId ?? act?.leaderId ?? null;
+          if (lid === 'leader_lord') return true;
+        }
+      }
+      return false;
+    }
+
+    syncCommanders() {
+      const cmd2 = this.commanders.find((c) => c.id === 'cmd_2');
+      if (!cmd2) return;
+      if (!cmd2.unlocked) {
+        const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+        if ((ps && ps.tier >= 3) || this.sim.hasTech('tech_pol_2') || this.sim.flags?.stewardHired || this.sim.flags?.secondCommanderUnlocked) {
+          cmd2.unlocked = true;
+          cmd2.officerName = cmd2.officerName || '宗室偏将';
+        }
+      }
+    }
+
+    unlockSecondCommander(payWealth = true) {
+      const cmd2 = this.commanders.find((c) => c.id === 'cmd_2');
+      if (!cmd2) return { ok: false, msg: '无效统领槽。' };
+      if (cmd2.unlocked) return { ok: true, already: true, msg: '【宗室偏将】已解锁。' };
+      if (payWealth) {
+        if ((this.sim.resources?.wealth || 0) < 60) {
+          return { ok: false, msg: '拔擢宗室偏将需备 60 财货安家（或晋升 T3 豪强坞 / 点亮《斥候烽火与山地战法》免费开启）。' };
+        }
+        this.sim.resources.wealth -= 60;
+      }
+      cmd2.unlocked = true;
+      cmd2.officerName = '宗室偏将';
+      this.sim.flags.secondCommanderUnlocked = true;
+      this.sim.pushEvent('【拔擢宗室偏将】新增可选将领「宗室偏将」（可于底部军团将领槽委任）。');
+      this.audio?.play('policy');
+      return { ok: true, msg: '宗室偏将已加入可选将领！' };
+    }
+
+    getMainSettlementArmy() {
+      return this.actors.find(
+        (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && !a.deployedInCombatId
+          && !a.isPatrolGuard
+          && (!a.sourceSettlementId || a.sourceSettlementId === 'player_main' || String(a.sourceSettlementId).startsWith('player'))
+      ) || null;
+    }
+
+    getPatrolGuard() {
+      return this.actors.find(
+        (a) => a.faction === 'player' && a.role === 'player_army' && a.isPatrolGuard && (a.hp ?? 0) > 0
+      ) || null;
+    }
+
+    getCommanderArmies(corpsOrCmdId, opts = {}) {
+      const targetCorpsId = this._resolveCorpsIdFromCmdOrId(corpsOrCmdId);
+      return this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && (a.hp ?? 0) > 0
+        && (!a.isPatrolGuard || targetCorpsId === 'corps_patrol' || a.patrolMode === 'campaign' || opts.includePatrol)
+        && (opts.includeDeployed || !a.deployedInCombatId)
+        && !a.campaignId
+        && this._getDefaultCorpsIdForActor(a) === targetCorpsId
+      ));
+    }
+
+    selectCorps(corpsId) {
+      const targetId = this._resolveCorpsIdFromCmdOrId(corpsId);
+      const units = this.getCommanderArmies(targetId, { includePatrol: true });
+      if (units.length === 0) return { ok: false, msg: '该军团当前无在野部队。' };
+      this.selectedCorpsId = targetId;
+      this.selectedCommanderId = corpsId === 'cmd_2' ? 'cmd_2' : (corpsId === 'cmd_1' ? 'cmd_1' : targetId);
+      this.activeCommanderId = this.selectedCommanderId;
+      this.activeCorpsId = targetId;
+      this.selectedActorId = units[0].id;
+      return { ok: true, corpsId: targetId, count: units.length };
+    }
+
+    selectCommander(cmdId) {
+      const targetCorpsId = this._resolveCorpsIdFromCmdOrId(cmdId);
+      this.selectedCorpsId = targetCorpsId;
+      this.selectedCommanderId = cmdId;
+      this.activeCommanderId = cmdId;
+      const units = this.getCommanderArmies(targetCorpsId);
+      if (units.length > 0) {
+        this.selectedActorId = units[0].id;
+      }
+      return { ok: true, cmd: this.commanders.find((c) => c.id === cmdId) || { id: targetCorpsId }, count: units.length };
+    }
+
+    selectSingleArmy(actorId) {
+      const a = this.actors.find((it) => it.id === actorId && it.faction === 'player' && (it.hp ?? 0) > 0);
+      if (!a) return { ok: false, msg: '未找到该分队。' };
+      if (a.campaignId) return { ok: false, msg: '会盟联军由属邑自行指挥。' };
+      this.selectedCommanderId = null;
+      this.selectedCorpsId = null;
+      this.selectedActorId = a.id;
+      if (a.role === 'player_army') {
+        this.activeCorpsId = this._getDefaultCorpsIdForActor(a);
+      }
+      return { ok: true, actor: a };
+    }
+
+    _findProv(name) {
+      for (const p of this.sim.provById.values()) {
+        if (p.name === name) return p;
+      }
+      return null;
+    }
+
+    _updateActorFacing(a) {
+      if (!a || !a.path || a.path.length === 0) return;
+      const curP = this.sim.provById.get(a.provId);
+      const nextP = this.sim.provById.get(a.path[0]);
+      if (!curP || !nextP) return;
+      const dx = nextP.centroid_px[0] - curP.centroid_px[0];
+      if (dx < -1.5) a.facing = -1;
+      else if (dx > 1.5) a.facing = 1;
+    }
+
+    _assignNextPatrolPath(a) {
+      if (!a.patrolTargets || a.patrolTargets.length < 2) return;
+      for (let tries = 0; tries < a.patrolTargets.length; tries++) {
+        const nextTarget = a.patrolTargets[a.patrolIdx % a.patrolTargets.length];
+        a.patrolIdx = (a.patrolIdx + 1) % a.patrolTargets.length;
+        if (nextTarget && nextTarget !== a.provId) {
+          const p = this.findPathAStar(a.provId, nextTarget, a.chariot);
+          if (p.length > 0) {
+            a.path = p;
+            this._updateActorFacing(a);
+            return;
+          }
+        }
+      }
+    }
+
+    _removeActor(actorOrId) {
+      const id = typeof actorOrId === 'string' ? actorOrId : actorOrId?.id;
+      if (!id) return false;
+      const removedObj = this.actors.find((it) => it.id === id) || null;
+      const before = this.actors.length;
+      this.actors = this.actors.filter((it) => it.id !== id);
+      if (this.actors.length === before) return false;
+      this.sim.releaseRefugeeTerritory(id);
+      if (this.selectedActorId === id) this.selectedActorId = null;
+      if (removedObj && removedObj.role === 'player_army') {
+        this._vacateCorpsLeaderIfEmpty(this._getDefaultCorpsIdForActor(removedObj));
+      }
+      if (this.pendingThreat && this.pendingThreat.enemy?.id === id) this.pendingThreat = null;
+      for (const other of this.actors) {
+        if (other.interceptTargetId === id) other.interceptTargetId = null;
+        if (other.reportedEnemyId === id) other.reportedEnemyId = null;
+        if (other.monitoredEnemyId === id) other.monitoredEnemyId = null;
+      }
+      return true;
+    }
+
+    _removeActorsWhere(pred) {
+      const removedIds = new Set();
+      const removedCorps = new Set();
+      this.actors = this.actors.filter((a) => {
+        if (pred(a)) {
+          removedIds.add(a.id);
+          this.sim.releaseRefugeeTerritory(a.id);
+          if (a.role === 'player_army') removedCorps.add(this._getDefaultCorpsIdForActor(a));
+          return false;
+        }
+        return true;
+      });
+      if (removedIds.size > 0) {
+        if (removedIds.has(this.selectedActorId)) this.selectedActorId = null;
+        for (const cid of removedCorps) this._vacateCorpsLeaderIfEmpty(cid);
+        if (this.pendingThreat && removedIds.has(this.pendingThreat.enemy?.id)) this.pendingThreat = null;
+        for (const other of this.actors) {
+          if (other.interceptTargetId && removedIds.has(other.interceptTargetId)) other.interceptTargetId = null;
+          if (other.reportedEnemyId && removedIds.has(other.reportedEnemyId)) other.reportedEnemyId = null;
+          if (other.monitoredEnemyId && removedIds.has(other.monitoredEnemyId)) other.monitoredEnemyId = null;
+        }
+      }
+      return removedIds;
+    }
+
+    _createHunterScout(settlement, initialProvId = null) {
+      if (!settlement) return null;
+      const id = settlement.owner === 'player' || settlement.owner === 'player_bandit'
+        ? 'player_hunter_scout'
+        : `hunter_${settlement.id}`;
+      const existing = this.actors.find((a) => a.id === id);
+      if (existing) return existing;
+
+      const faction = settlement.owner === 'player_bandit' ? 'player' : settlement.owner;
+      const anchorId = settlement.anchor_id;
+      const anchorP = this.sim.provById.get(anchorId);
+      // 择一临近外缘地块作为猎户常规巡边点
+      let outerTile = null;
+      if (anchorP) {
+        for (const nb of anchorP.neighbors) {
+          if (nb.crossing === 'river') continue;
+          const np = this.sim.provById.get(nb.id);
+          if (np && np.passable) {
+            outerTile = np.id;
+            if (!settlement.tiles.includes(np.id)) break;
+          }
+        }
+      }
+      const startId = initialProvId || outerTile || anchorId;
+      const scout = {
+        id,
+        name: `${settlement.name}猎户斥候`,
+        faction,
+        role: 'hunter_scout',
+        unitKey: 'unit_militia_wood',
+        spriteType: 'unit_militia_wood',
+        provId: startId,
+        hp: 4,
+        maxHp: 4,
+        morale: 65,
+        maxMorale: 65,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        scoutRange: 4,
+        homeSettlementId: settlement.id,
+        protectorTownId: 'cap_jieyi',
+        scoutState: 'patrolling',
+        reportBadge: null,
+        reportedEnemyId: null,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: outerTile && outerTile !== anchorId ? [anchorId, outerTile] : [anchorId],
+        patrolIdx: 0,
+      };
+      this._assignNextPatrolPath(scout);
+      this.actors.push(scout);
+      return scout;
+    }
+
+    ensureVillageHunterScout(settlementId) {
+      const s = this.sim.settlementById.get(settlementId);
+      if (!s || s.is_reserved_slot) return null;
+      if (s.owner === 'player' || s.owner === 'player_bandit') {
+        return this.ensurePlayerStarterScout();
+      }
+      return this._createHunterScout(s);
+    }
+
+    ensurePlayerStarterScout() {
+      if ((this.sim.labor?.recon || 0) <= 0) return null;
+      const list = this.syncPlayerReconUnits({ quiet: true });
+      return list[0] || null;
+    }
+
+    syncPlayerReconTier(quiet = false) {
+      const list = this.syncPlayerReconUnits({ quiet });
+      return list[0] || null;
+    }
+
+    _matchSourceSid(originSid, targetSid) {
+      if (!originSid || !targetSid) return false;
+      const normOrigin = String(originSid).replace(/(_split)+$/, '');
+      const isTargetMain = targetSid === 'player_main' || targetSid === this.sim.playerSettlementId;
+      if (isTargetMain) {
+        return normOrigin === 'player_main'
+          || normOrigin === 'player'
+          || normOrigin === 'player_split'
+          || (this.sim.playerSettlementId && normOrigin === this.sim.playerSettlementId);
+      }
+      return normOrigin === targetSid;
+    }
+
+    getDeployedMenForSettlement(sourceSid) {
+      if (!sourceSid) return 0;
+      const isTargetMain = sourceSid === 'player_main'
+        || sourceSid === 'player'
+        || sourceSid === 'player_split'
+        || (this.sim.playerSettlementId && sourceSid === this.sim.playerSettlementId);
+      const targetS = isTargetMain
+        ? (this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null)
+        : this.sim.settlementById.get(sourceSid);
+      const isTargetPlayer = Boolean(isTargetMain || (targetS && targetS.owner === 'player'));
+
+      const inCombatIds = new Set();
+      for (const cb of this.combats || []) {
+        if (cb.player?.id) inCombatIds.add(cb.player.id);
+        if (cb.enemy?.id) inCombatIds.add(cb.enemy.id);
+        for (const pu of cb.playerUnits || []) inCombatIds.add(pu.id);
+        for (const eu of cb.enemyUnits || []) inCombatIds.add(eu.id);
+      }
+
+      let sum = 0;
+      for (const a of this.actors) {
+        if ((a.hp ?? 0) <= 0 || a.deployedInCombatId || inCombatIds.has(a.id)) continue;
+        if (isTargetPlayer || a.alliedDeployment) {
+          if (a.faction === 'player' && a.role === 'player_army') {
+            if (isTargetMain && a.isPatrolGuard) continue;
+            const origin = (a.sourceSettlementId && a.sourceSettlementId !== 'player_main' && !String(a.sourceSettlementId).endsWith('_split'))
+              ? a.sourceSettlementId
+              : (a.originSettlementId || a.sourceSettlementId || 'player_main');
+            if (this._matchSourceSid(origin, sourceSid)) {
+              sum += Math.max(0, a.hp || 0);
+            }
+          }
+        } else if (a.faction !== 'player' && (a.role === 'hostile' || a.role === 'patrol' || a.role === 'bandit_raider' || a.role === 'nomad_raider' || a.role === 'town_purge' || a.role === 'historical_army') && a.sourceSettlementId) {
+          if (this._matchSourceSid(a.sourceSettlementId, sourceSid)) {
+            sum += Math.max(0, a.hp || 0);
+          }
+        }
+      }
+
+      for (const cb of this.combats || []) {
+        const pUnits = cb.playerUnits || [];
+        const pTotalContrib = pUnits.reduce((acc, u) => acc + Math.max(1, u.contributeHp || 1), 0) || 1;
+        const pLiveHp = Math.max(0, cb.player?.hp || 0);
+        for (const pu of pUnits) {
+          const act = this.actors.find((x) => x.id === pu.id);
+          if (act && act.faction !== 'player') continue;
+          if (isTargetMain && (pu.isPatrolGuard || act?.isPatrolGuard)) continue;
+          const origin = pu.originSettlementId || act?.originSettlementId || act?.sourceSettlementId || 'player_main';
+          if (this._matchSourceSid(origin, sourceSid)) {
+            sum += pLiveHp * (Math.max(1, pu.contributeHp || 1) / pTotalContrib);
+          }
+        }
+        if (!isTargetPlayer) {
+          const eUnits = cb.enemyUnits || [];
+          const eTotalContrib = eUnits.reduce((acc, u) => acc + Math.max(1, u.contributeHp || 1), 0) || 1;
+          const eLiveHp = Math.max(0, cb.enemy?.hp || 0);
+          for (const eu of eUnits) {
+            const act = this.actors.find((x) => x.id === eu.id);
+            if (act && act.faction === 'player') continue;
+            const origin = eu.sourceSettlementId || act?.sourceSettlementId || act?.banditHomeId;
+            if (origin && this._matchSourceSid(origin, sourceSid)) {
+              sum += eLiveHp * (Math.max(1, eu.contributeHp || 1) / eTotalContrib);
+            }
+          }
+        }
+      }
+      return Math.round(sum);
+    }
+
+    getMainDraftStatus(customReqCount = null, customArcherCount = 0) {
+      const deployed = this.getDeployedMenForSettlement('player_main');
+      return this.sim.getDraftStatus(deployed > 0, deployed, customReqCount, customArcherCount);
+    }
+
+    reconcileOvercapArmies() {
+      if (this._reconcilingCap) return 0;
+      this._reconcilingCap = true;
+      let totalCut = 0;
+      try {
+        const trimOrigin = (targetSid, settlementObj, labelName) => {
+          if (!settlementObj || settlementObj.is_reserved_slot || settlementObj.owner !== 'player') return 0;
+          const maxCap = Math.max(0, this.sim.getSettlementMaxArmyCap(settlementObj));
+          const deployed = this.getDeployedMenForSettlement(targetSid);
+          let excess = deployed - maxCap;
+          if (excess <= 0) return 0;
+
+          const candidates = this.actors.filter((a) => (
+            a.faction === 'player'
+            && a.role === 'player_army'
+            && !a.isPatrolGuard
+            && (a.hp ?? 0) > 0
+            && !a.deployedInCombatId
+            && !this.isActorInCombat(a.id)
+            && this._matchSourceSid(a.originSettlementId || a.sourceSettlementId || 'player_main', targetSid)
+          ));
+          candidates.sort((a, b) => {
+            const splitDiff = (a.levyKind === 'split' ? 0 : 1) - (b.levyKind === 'split' ? 0 : 1);
+            if (splitDiff !== 0) return splitDiff;
+            return (a.hp || 0) - (b.hp || 0);
+          });
+          let cutSum = 0;
+          for (const a of candidates) {
+            if (excess <= 0) break;
+            const cut = Math.min(excess, Math.max(0, a.hp || 0));
+            if (cut <= 0) continue;
+            if ((a.hp || 0) <= cut) {
+              this._removeActor(a.id);
+            } else {
+              a.hp -= cut;
+              a.maxHp = Math.max(a.hp, a.maxHp || a.hp);
+            }
+            excess -= cut;
+            cutSum += cut;
+          }
+          if (cutSum > 0) {
+            this.sim.pushEvent(`【裁汰超额兵员】因人口减员或国策期满，【${labelName}】现役兵限缩为 ${maxCap} 人，已自动遣散超限在野兵卒 -${cutSum} 人。`);
+          }
+          return cutSum;
+        };
+
+        const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+        if (ps && ps.owner === 'player') {
+          totalCut += trimOrigin('player_main', ps, ps.name);
+        }
+        for (const s of this.sim.settlements || []) {
+          if (!s.is_reserved_slot && s.owner === 'player' && s.id !== this.sim.playerSettlementId && (s.isVassal || s.isKinBranch || s.subType === 'kin_branch')) {
+            totalCut += trimOrigin(s.id, s, s.name);
+          }
+        }
+        this.sim.mobilizedHouseholds = this.getDeployedMenForSettlement('player_main');
+        this._syncPatrolGuardStateMirror();
+      } finally {
+        this._reconcilingCap = false;
+      }
+      return totalCut;
+    }
+
+    handleSettlementRebellion(sid) {
+      if (!sid) return 0;
+      const s = this.sim.settlementById.get(sid);
+      const rebelName = s ? `${s.name}叛军` : '叛离乡军';
+      let defected = 0;
+
+      for (const a of this.actors) {
+        if (a.faction !== 'player' || a.role !== 'player_army') continue;
+        const origin = (a.originSettlementId || a.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
+        if (origin !== sid) continue;
+
+        if (a.deployedInCombatId) {
+          const cb = (this.combats || []).find((c) => c.id === a.deployedInCombatId);
+          if (cb) {
+            const pUnits = cb.playerUnits || [];
+            const idx = pUnits.findIndex((u) => u.id === a.id);
+            if (idx >= 0) {
+              const u = pUnits[idx];
+              const totContrib = Math.max(1, pUnits.reduce((acc, it) => acc + Math.max(1, it.contributeHp || 1), 0));
+              const keepHp = Math.max(0, Math.round((cb.player?.hp || 0) * (1 - Math.max(1, u.contributeHp || 1) / totContrib)));
+              const leftShare = Math.max(1, Math.round((cb.player?.hp || 1) - keepHp));
+              pUnits.splice(idx, 1);
+              if (cb.player) cb.player.hp = keepHp;
+              a.hp = Math.min(a.hp || leftShare, leftShare);
+              if (keepHp > 0 && cb.player === a && pUnits.length) {
+                const replacement = this.actors.find((unit) => unit.id === pUnits[0].id);
+                if (replacement) {
+                  replacement.hp = keepHp;
+                  replacement.maxHp = Math.max(keepHp, ...pUnits.map((unit) => unit.origMaxHp || 1));
+                  replacement.morale = a.morale;
+                  pUnits[0].isPrimary = true;
+                  cb.player = replacement;
+                }
+              }
+              if (pUnits.length === 0 || keepHp <= 0) {
+                for (const u of pUnits) this._removeActor(u.id);
+                this._distributeEnemyUnitsAfterEnd(cb);
+                this.combats = this.combats.filter((c) => c.id !== cb.id);
+                if (this.focusedCombatId === cb.id) {
+                  this.focusedCombatId = this.combats[0]?.id || null;
+                  if (!this.focusedCombatId) this.combatDrawerOpen = false;
+                }
+              }
+            }
+          }
+        }
+
+        delete a.campaignId;
+        a.faction = 'rebel';
+        a.role = 'hostile';
+        a.name = rebelName;
+        a.commanderId = null;
+        a.leaderId = null;
+        a.corpsId = null;
+        a.deployedInCombatId = null;
+        a.sourceSettlementId = sid;
+        a.originSettlementId = sid;
+        a.path = [];
+        a.targetAttackSettlementId = null;
+        a.interceptTargetId = null;
+        if (s?.anchor_id) a.patrolTargets = [s.anchor_id];
+        if (this.selectedActorId === a.id) this.selectedActorId = null;
+        defected += 1;
+      }
+
+      if (defected > 0) {
+        this.syncMobilizedLabor();
+        this.sim.pushEvent(`【协军反叛！】原【${s?.name || sid}】在外协军已倒戈脱离节制，转为敌对叛军！`);
+      }
+      return defected;
+    }
+
+    syncMobilizedLabor() {
+      if (!this._reconcilingCap) {
+        this.reconcileOvercapArmies();
+      }
+      const totalMainMen = this.getDeployedMenForSettlement('player_main');
+      this.sim.mobilizedHouseholds = Math.max(0, Math.round(totalMainMen));
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const guard = this.getPatrolGuard();
+      const guardInCombat = Boolean(guard && (this.isActorInCombat(guard.id) || guard.deployedInCombatId));
+      if (!guardInCombat) {
+        if (!ps || (ps.tier || 1) < 4) {
+          if (guard) this._removeActor(guard.id);
+          if (this.sim.labor) this.sim.labor.patrol = 0;
+        } else if (guard && this.sim.labor && (guard.hp ?? 0) !== (this.sim.labor.patrol || 0) && !this._syncingPatrol) {
+          this.syncPatrolGuardFromLabor();
+        } else if (!guard && ps && (ps.tier || 1) >= 4 && (this.sim.labor?.patrol || 0) > 0 && !this._syncingPatrol) {
+          this.syncPatrolGuardFromLabor();
+        }
+      }
+      const liveGuard = this.getPatrolGuard();
+      this._syncPatrolGuardStateMirror(liveGuard);
+      if (!liveGuard && ps && (ps.tier || 1) >= 4 && (this.sim.labor?.patrol || 0) > 0) {
+        this.sim.patrolGuardState.hp = Math.max(0, Math.round(this.sim.labor.patrol || 0));
+      }
+      if (!this._reconcilingCap && typeof this.sim.reconcileHouseholdsAndLabor === 'function') {
+        this._reconcilingCap = true;
+        try {
+          this.sim.reconcileHouseholdsAndLabor();
+        } finally {
+          this._reconcilingCap = false;
+        }
+      }
+      return this.sim.mobilizedHouseholds;
+    }
+
+    syncPlayerReconUnits(opts = {}) {
+      const quiet = Boolean(opts && opts.quiet);
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const desired = (this.sim.phase === 'playing' && ps)
+        ? Math.max(0, Math.min(2, Math.round(this.sim.labor?.recon || 0)))
+        : 0;
+      const spec = this.sim.getPlayerReconSpec ? this.sim.getPlayerReconSpec() : {
+        tier: 'hunter',
+        name: '猎户',
+        vision: 3,
+        speedMult: 1.15,
+        maxExploreRadius: 14,
+        unlockedPro: false,
+      };
+      const visionRange = spec.vision ?? spec.scoutRange ?? 3;
+      const spdMult = spec.speedMult ?? 1.15;
+      const slotIds = ['player_scout', 'player_scout_2'];
+      let changedAny = false;
+      let upgradedToPro = false;
+      let unlockedFullMap = false;
+
+      // 移除多余或超出配额的我军斥候槽位
+      for (let idx = 0; idx < slotIds.length; idx++) {
+        const sid = slotIds[idx];
+        const existing = this.actors.find((a) => a.id === sid);
+        if (idx + 1 > desired) {
+          if (existing) {
+            this._removeActor(sid);
+            changedAny = true;
+          }
+          continue;
+        }
+        const labelName = idx === 0 ? spec.name : `${spec.name}·乙`;
+        if (!existing) {
+          const scout = {
+            id: sid,
+            name: labelName,
+            faction: 'player',
+            role: 'player_scout',
+            reconTier: spec.tier,
+            slotIndex: idx + 1,
+            unitKey: 'unit_militia_wood',
+            spriteType: 'unit_militia_wood',
+            provId: ps.anchor_id,
+            homeSettlementId: ps.id,
+            hp: 4,
+            maxHp: 4,
+            morale: 85,
+            maxMorale: 85,
+            scoutRange: visionRange,
+            moveSpeedMult: spdMult,
+            maxExploreRadius: spec.maxExploreRadius,
+            chariot: false,
+            ambush: false,
+            ambushDaysLeft: 0,
+            ambushMoving: false,
+            facing: 1,
+            autoExplore: false,
+            exploreTargetTile: null,
+            tempBlacklist: {},
+            stuckDays: 0,
+            lastProvId: ps.anchor_id,
+            path: [],
+            stepProgress: 0,
+          };
+          this.actors.push(scout);
+          if (!this.selectedActorId) this.selectedActorId = scout.id;
+          changedAny = true;
+        } else {
+          if (existing.reconTier !== spec.tier) {
+            if (spec.tier === 'scout') upgradedToPro = true;
+            changedAny = true;
+          }
+          if (Number.isFinite(existing.maxExploreRadius) && !Number.isFinite(spec.maxExploreRadius)) {
+            unlockedFullMap = true;
+            changedAny = true;
+          }
+          existing.name = labelName;
+          existing.reconTier = spec.tier;
+          existing.slotIndex = idx + 1;
+          existing.unitKey = 'unit_militia_wood';
+          existing.spriteType = 'unit_militia_wood';
+          existing.scoutRange = visionRange;
+          existing.moveSpeedMult = spdMult;
+          existing.maxExploreRadius = spec.maxExploreRadius;
+          existing.homeSettlementId = ps.id;
+        }
+      }
+
+      if (!quiet && upgradedToPro) {
+        const msg = '【宗社斥候成编】已点亮《斥候烽火与山地战法》（tech_pol_2），「猎户」升编为专业【宗社斥候】（视野 4 格 · 移速 1.35× · 自动探雾 35 格）！';
+        this.sim.pushEvent(msg);
+        this.sim.emitToast?.(msg);
+        this.audio?.play('found');
+      } else if (!quiet && unlockedFullMap) {
+        const msg = '【T5 筑城立邑】「宗社斥候」放开河东全图无限制自动探雾！';
+        this.sim.pushEvent(msg);
+        this.sim.emitToast?.(msg);
+      }
+      if (changedAny) {
+        this.sim.refreshVisibility(this.actors, this.getPlayerCombatVisionProvince());
+      }
+      return this.actors.filter((a) => a.faction === 'player' && a.role === 'player_scout' && (a.hp ?? 0) > 0);
+    }
+
+    _applySideKIALoss(sideUnits, kiaCount, isPlayerSide = false, combatTargetSettlement = null, combatEnemyActor = null) {
+      const kia = Math.max(0, Math.round(kiaCount || 0));
+      if (kia <= 0) return [];
+      const collapsedSettlements = [];
+
+      if (isPlayerSide) {
+        const units = (sideUnits && sideUnits.length > 0)
+          ? sideUnits
+          : [{ id: 'player_militia', contributeHp: 1, originSettlementId: 'player_main' }];
+        const totalContrib = units.reduce((acc, u) => acc + Math.max(1, u.contributeHp || 1), 0) || 1;
+        let rem = kia;
+        const allocations = [];
+        for (let i = 0; i < units.length; i++) {
+          const u = units[i];
+          const share = i === units.length - 1
+            ? rem
+            : Math.min(rem, Math.round((kia * Math.max(1, u.contributeHp || 1)) / totalContrib));
+          rem = Math.max(0, rem - share);
+          if (share > 0) allocations.push({ unit: u, loss: share });
+        }
+        for (const item of allocations) {
+          const act = this.actors.find((x) => x.id === item.unit.id);
+          if (act && act.faction !== 'player') continue;
+          const originSid = (item.unit.originSettlementId || act?.originSettlementId || act?.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
+          if (originSid === 'player_main' || originSid === 'player' || originSid === this.sim.playerSettlementId) {
+            if (typeof this.sim.applyCombatKIAFifths === 'function') {
+              this.sim.applyCombatKIAFifths('player_main', item.loss, '战阵减丁');
+            }
+          } else {
+            const auxS = this.sim.settlementById.get(originSid);
+            const allied = act?.alliedDeployment;
+            const sameAlly = allied && auxS && (auxS.entityUid || auxS.id) === allied.allyUid && auxS.owner === allied.allyOwner;
+            if (auxS && !auxS.is_reserved_slot && (auxS.owner === 'player' || sameAlly)) {
+              if (typeof this.sim.applyCombatKIAFifths === 'function') {
+                this.sim.applyCombatKIAFifths(auxS, item.loss, '战阵减丁');
+              } else {
+                auxS.households = Math.max(0, Math.round((auxS.households || 0) - item.loss));
+              }
+              if ((auxS.households || 0) < 5 && (auxS.tier || 1) <= 3 && auxS.id !== this.sim.playerSettlementId) {
+                collapsedSettlements.push(auxS);
+              }
+            }
+          }
+        }
+        return collapsedSettlements;
+      }
+
+      if (combatEnemyActor?.role === 'village_defender' && combatTargetSettlement && !combatTargetSettlement.is_reserved_slot) {
+        if (typeof this.sim.applyCombatKIAFifths === 'function') {
+          this.sim.applyCombatKIAFifths(combatTargetSettlement, kia, '守军战损');
+        } else {
+          combatTargetSettlement.households = Math.max(0, Math.round((combatTargetSettlement.households || 0) - kia));
+        }
+        if (combatTargetSettlement.banditGarrison != null) {
+          combatTargetSettlement.banditGarrison = Math.max(0, combatTargetSettlement.banditGarrison - kia);
+        }
+        return collapsedSettlements;
+      }
+
+      const units = (sideUnits && sideUnits.length > 0)
+        ? sideUnits
+        : (combatEnemyActor ? [{ id: combatEnemyActor.id, contributeHp: Math.max(1, combatEnemyActor.hp || 1) }] : []);
+      const totalContrib = units.reduce((acc, u) => acc + Math.max(1, u.contributeHp || 1), 0) || 1;
+      let rem = kia;
+      for (let i = 0; i < units.length; i++) {
+        const u = units[i];
+        const share = i === units.length - 1
+          ? rem
+          : Math.min(rem, Math.round((kia * Math.max(1, u.contributeHp || 1)) / totalContrib));
+        rem = Math.max(0, rem - share);
+        if (share <= 0) continue;
+        const act = this.actors.find((x) => x.id === u.id) || combatEnemyActor;
+        if (!act) continue;
+        if (act.sourceSettlementId) {
+          const s = this.sim.settlementById.get(act.sourceSettlementId);
+          if (s && !s.is_reserved_slot && s.id !== this.sim.playerSettlementId) {
+            if (typeof this.sim.applyCombatKIAFifths === 'function') {
+              this.sim.applyCombatKIAFifths(s, share, '战阵减丁');
+            } else {
+              s.households = Math.max(0, Math.round((s.households || 0) - share));
+            }
+            if ((s.tier || 1) <= 3 && this.sim.isSettlementBelowCollapseThreshold(s)) {
+              collapsedSettlements.push(s);
+            }
+          }
+        } else if (act.sourceCampId) {
+          const nc = (this.sim.nomadCamps || []).find((c) => c.id === act.sourceCampId);
+          if (nc) {
+            const curFifths = Math.max(0, Math.round(nc.casualtyFifths || 0)) + share * 2;
+            const cutHh = Math.floor(curFifths / 5);
+            nc.casualtyFifths = curFifths % 5;
+            if (cutHh > 0) nc.households = Math.max(0, Math.round((nc.households || 0) - cutHh));
+          }
+        }
+      }
+      return collapsedSettlements;
+    }
+
+    _checkSettlementCollapse(settlementOrId, reason = '丁口跌破5户瓦解') {
+      const sid = typeof settlementOrId === 'string' ? settlementOrId : settlementOrId?.id;
+      const settlement = sid ? this.sim.settlementById.get(sid) : null;
+      if (!settlement || settlement.is_reserved_slot || settlement.id === this.sim.playerSettlementId) return null;
+      if (typeof this.sim.dissolveVillageBelowThreshold !== 'function') return null;
+      const res = this.sim.dissolveVillageBelowThreshold(sid, reason);
+      if (res && res.dissolved) {
+        this._releaseCampaignOrigin(sid);
+        this.purgeSettlementFormerUnits(sid, { keepPendingConquest: false });
+        if (Array.isArray(this.sim.pendingNpcRefugeeSpawns) && this.sim.pendingNpcRefugeeSpawns.length > 0) {
+          const list = this.sim.pendingNpcRefugeeSpawns.splice(0, this.sim.pendingNpcRefugeeSpawns.length);
+          for (const info of list) this.spawnNpcCrisisRefugee(info);
+        }
+      }
+      return res;
+    }
+
+    handlePendingCollapses() {
+      const ids = Array.isArray(this.sim._pendingCollapseSettlementIds)
+        ? this.sim._pendingCollapseSettlementIds.splice(0)
+        : [];
+      const results = [];
+      for (const sid of ids) {
+        const s = this.sim.settlementById.get(sid);
+        if (s && !s.is_reserved_slot) {
+          const r = this._checkSettlementCollapse(s.id, '遭灾伤耗瓦解成墟');
+          if (r && r.dissolved) results.push(r);
+        } else if (sid) {
+          this._releaseCampaignOrigin(sid);
+          this.purgeSettlementFormerUnits(sid, { keepPendingConquest: false });
+        }
+      }
+      if (Array.isArray(this.sim.pendingNpcRefugeeSpawns) && this.sim.pendingNpcRefugeeSpawns.length > 0) {
+        const list = this.sim.pendingNpcRefugeeSpawns.splice(0, this.sim.pendingNpcRefugeeSpawns.length);
+        const prevMemo = this._floodSafeMemo;
+        this._floodSafeMemo = prevMemo || new Map();
+        try {
+          for (const info of list) this.spawnNpcCrisisRefugee(info);
+        } finally {
+          this._floodSafeMemo = prevMemo;
+        }
+      }
+      return results;
+    }
+
+    _isFieldHostileActor(a) {
+      if (a?.protectedRetreatSettlementId) return false;
+      if (!a || (a.hp ?? 0) <= 0) return false;
+      return (
+        a.role === 'hostile'
+        || a.role === 'bandit_raider'
+        || a.role === 'roaming_bandit'
+        || a.role === 'nomad_raider'
+        || (a.role === 'patrol' && this.sim.isFactionHostile(a.faction))
+      );
+    }
+
+    canAttackWildActor(actorId) {
+      const e = this.actors.find((a) => a.id === actorId);
+      if (!e || (e.hp ?? 0) <= 0) return { ok: false, msg: '目标部队已覆灭或不存在。' };
+      const home = this.sim.settlementById.get(e.sourceSettlementId || e.homeSettlementId);
+      if (this.sim.getAllianceTruceDays(home) > 0) return { ok: false, msg: '该部队受互不侵犯条约保护。' };
+      const isEnemy = this._isFieldHostileActor(e)
+        || ((e.faction === 'enemy' || e.faction === 'bandit' || e.faction === 'bandits') && e.role !== 'caravan');
+      if (!isEnemy) {
+        return { ok: false, msg: '仅可主动截击敌对或交恶势力野外部队。' };
+      }
+      const armies = this.actors.filter((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0);
+      if (armies.length === 0) return { ok: false, msg: '当前无可用出征部队，请先动员乡勇。' };
+      return { ok: true, enemy: e };
+    }
+
+    orderAttackActor(actorId, opts = {}) {
+      const chk = this.canAttackWildActor(actorId);
+      if (!chk.ok) return chk;
+      const enemy = chk.enemy;
+      let units = [];
+      const activeGroupId = this.selectedCorpsId || this.selectedCommanderId;
+      if (activeGroupId) {
+        units = this.getCommanderArmies(activeGroupId, { includePatrol: true }).filter((u) => !this.isActorInCombat(u.id) && !this._isAllianceUnitLocked(u));
+      }
+      if (units.length === 0 && this.selectedActorId) {
+        const single = this.actors.find((a) => a.id === this.selectedActorId && a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && !a.deployedInCombatId && !this._isAllianceUnitLocked(a));
+        if (single) units = [single];
+      }
+      if (units.length === 0) {
+        const fallback = this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && !a.campaignId && (a.hp ?? 0) > 0 && !a.deployedInCombatId && !this._isAllianceUnitLocked(a));
+        if (fallback) units = [fallback];
+      }
+      if (units.length === 0) return { ok: false, msg: '无可调遣的我军机动部队。' };
+
+      let engagedNow = false;
+      let maxEtaDays = 0;
+      let totalHp = 0;
+      for (const u of units) {
+        if (u.isPatrolGuard && u.patrolMode !== 'campaign') {
+          this.setPatrolGuardMode('campaign', { targetCorpsId: u.attachedArmyId || 'INDEPENDENT', quiet: true });
+        }
+        u.targetAttackSettlementId = null;
+        u.interceptTargetId = null;
+        u.surpriseAttack = false;
+        u.targetActorId = enemy.id;
+        totalHp += Math.max(0, u.hp || 0);
+        if (u.provId === enemy.provId && !this.isActorInCombat(u.id)) {
+          u.orderStatusText = this.getActorOrderMeta(u).statusText;
+          const cb = this.getCombatAtProv(enemy.provId);
+          if (cb) this._joinExistingCombat(cb, u, true);
+          else this._startCombat(u, enemy, { isVillageAttack: false });
+          engagedNow = true;
+          continue;
+        }
+        const path = this.findPathAStar(u.provId, enemy.provId, u.chariot);
+        u.path = path;
+        this._updateActorFacing(u);
+        const meta = this.getActorOrderMeta(u);
+        u.orderStatusText = meta.statusText;
+        maxEtaDays = Math.max(maxEtaDays, meta.etaDays || 0);
+      }
+      const groupName = activeGroupId
+        ? this.getCorpsDefaultName(this._resolveCorpsIdFromCmdOrId(activeGroupId))
+        : (units[0]?.name || '我军');
+      if (!opts.quiet) {
+        this.sim.pushEvent(`【野外截击】${groupName}（${units.length} 路 · ${totalHp}人）追击拦截【${enemy.name}】！`);
+      }
+      this.audio?.play('alarm');
+      return {
+        ok: true,
+        enemyId: enemy.id,
+        enemyName: enemy.name,
+        unitCount: units.length,
+        totalHp,
+        groupName,
+        destProvId: enemy.provId,
+        etaDays: maxEtaDays,
+        orderKind: 'intercept',
+        engagedNow,
+      };
+    }
+
+    getFordCrossingAt(provId) {
+      const p = this.sim.provById.get(provId);
+      if (!p) return [];
+      const list = [];
+      for (const nb of p.neighbors || []) {
+        if (nb.crossing !== 'ford' && nb.crossing !== 'river') continue;
+        const np = this.sim.provById.get(nb.id);
+        if (!np || !np.passable || np.kind === 'wasteland' || np.isFloodedNow) continue;
+        list.push({
+          provA: provId,
+          provB: nb.id,
+          oppName: np.name,
+          crossing: nb.crossing,
+          resistance: this.sim.getBridgeResistance(provId, nb.id),
+        });
+      }
+      list.sort((a, b) => (a.crossing === 'ford' ? -1 : 1) - (b.crossing === 'ford' ? -1 : 1));
+      return list;
+    }
+
+    canBuildBridge(actorId = null, oppProvId = null) {
+      const a = (actorId
+        ? this.actors.find((x) => x.id === actorId && x.faction === 'player' && x.role === 'player_army' && (x.hp ?? 0) > 0)
+        : null) || (this.selectedActorId
+        ? this.actors.find((x) => x.id === this.selectedActorId && x.faction === 'player' && x.role === 'player_army' && (x.hp ?? 0) > 0)
+        : null) || this.getMainSettlementArmy();
+      if (!a) return { ok: false, msg: '需选中驻扎于渡口河畔的我军分队方可架桥。' };
+      if (this.isActorInCombat(a.id)) return { ok: false, msg: '交战中的部队不可施工架桥。' };
+      const p = this.sim.provById.get(a.provId);
+      if (!p || p.isFloodedNow) return { ok: false, msg: '洪峰淹没地格暂不可架设浮桥。' };
+
+      const crossings = this.getFordCrossingAt(a.provId);
+      const activeProj = (this.sim.bridgeProjects || []).find((bp) => bp.armyId === a.id);
+      if (activeProj) return { ok: false, building: true, project: activeProj, crossings };
+
+      const findEdgeProject = (c) => (this.sim.bridgeProjects || []).find((p) =>
+        this.sim.bridgeEdgeKey(p.provA, p.provB) === this.sim.bridgeEdgeKey(c.provA, c.provB)
+      );
+      const available = crossings.filter((c) => c.resistance !== 2 && !findEdgeProject(c));
+      const target = oppProvId ? crossings.find((c) => c.provB === oppProvId)
+        : available.find((c) => c.resistance !== null) || available[0] || crossings[0];
+      if (!target) return { ok: false, crossings, msg: '当前河岸没有可施工的对岸。' };
+      const result = { crossings, target };
+      const project = findEdgeProject(target);
+      if (project) return { ...result, ok: false, building: true, project };
+      if (target.resistance === 2) {
+        return { ...result, ok: false, msg: '已达耐汛上限，可抵御当地 2 级汛没。' };
+      }
+
+      const targetResistance = (target.resistance ?? -1) + 1;
+      const spec = this.sim.getBridgeSpec(targetResistance);
+      Object.assign(result, spec, { targetResistance });
+      const waterRequirement = this.sim.getBridgeWaterRequirement(targetResistance);
+      if (waterRequirement) return { ...result, ok: false, msg: waterRequirement };
+      if ((this.sim.resources?.wood || 0) < spec.needWood || (this.sim.resources?.wealth || 0) < spec.needWealth) {
+        return { ...result, ok: false, msg: '施工材料不足。' };
+      }
+      return { ...result, ok: true, army: a };
+    }
+
+    startBridgeProject(actorId = null, oppProvId = null) {
+      const chk = this.canBuildBridge(actorId, oppProvId);
+      if (!chk.ok) return { ok: false, msg: chk.msg };
+      this.sim.resources.wood = Math.round((this.sim.resources.wood || 0) - chk.needWood);
+      this.sim.resources.wealth = Math.round((this.sim.resources.wealth || 0) - chk.needWealth);
+      chk.army.path = [];
+      const proj = {
+        id: `br_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}`,
+        armyId: chk.army.id,
+        provA: chk.target.provA,
+        provB: chk.target.provB,
+        oppName: chk.target.oppName,
+        progress: 0,
+        totalDays: chk.totalDays,
+        targetResistance: chk.targetResistance,
+      };
+      this.sim.bridgeProjects = this.sim.bridgeProjects || [];
+      this.sim.bridgeProjects.push(proj);
+      const ap = this.sim.provById.get(proj.provA);
+      const action = chk.targetResistance > 0 ? '加固' : '架设';
+      this.sim.pushEvent('【临津' + action + '】' + chk.army.name + '在【' + (ap?.name || proj.provA) + ' ↔ ' + proj.oppName
+        + '】施工' + chk.name + '（木 ' + chk.needWood + ' · 财 ' + chk.needWealth + ' · ' + chk.totalDays + ' 日）。');
+      this.audio?.play('policy');
+      return { ok: true, project: proj };
+    }
+
+    _hasEnemyMilitaryAtProv(provId) {
+      return this.actors.some((e) => (
+        e.provId === provId
+        && (e.role === 'village_defender' || this._isFieldHostileActor(e))
+      ));
+    }
+
+    stepBridgeProjectsDay() {
+      const list = this.sim.bridgeProjects || [];
+      if (list.length === 0) return;
+      const keep = [];
+      for (const proj of list) {
+        const army = this.actors.find((a) => a.id === proj.armyId && (a.hp ?? 0) > 0);
+        if (!army || army.provId !== proj.provA || this.isActorInCombat(army.id)) {
+          this.sim.pushEvent(`【架桥中辍】施工部队已离开渡口或陷入接战，通往【${proj.oppName}】的浮桥工程作废！`);
+          continue;
+        }
+        const resistance = proj.targetResistance ?? 0;
+        const spec = this.sim.getBridgeSpec(resistance);
+        const prior = this.sim.getBridgeResistance(proj.provA, proj.provB);
+        if (!spec || prior !== (resistance === 0 ? null : resistance - 1)) continue;
+        const oppP = this.sim.provById.get(proj.provB);
+        if (!oppP || oppP.isFloodedNow || this.sim.provById.get(proj.provA)?.isFloodedNow) {
+          proj.progress = 0;
+          keep.push(proj);
+          continue;
+        }
+        if (this._hasEnemyMilitaryAtProv(proj.provB)) {
+          if (proj.progress > 0) {
+            this.sim.pushEvent(`【半渡阻击 · 架桥归零】敌军占领对岸【${proj.oppName}】，我军浮桥建造进度立即重置为 0%！`);
+          }
+          proj.progress = 0;
+          keep.push(proj);
+          continue;
+        }
+        if (this.sim.getBridgeWaterRequirement(resistance)) {
+          keep.push(proj);
+          continue;
+        }
+        const corveeBridgeStep = (this.sim.corveeActiveSeasons || 0) > 0 ? 2 : 1;
+        proj.progress += corveeBridgeStep;
+        if (proj.progress >= proj.totalDays) {
+          const edgeKey = this.sim.bridgeEdgeKey(proj.provA, proj.provB);
+          this.sim.builtBridges[edgeKey] = { resistance };
+          this.sim.getDryConnectivity?.();
+          this.sim.pushEvent('【桥梁告竣】' + army.name + '在【' + proj.oppName + '】建成' + spec.name
+            + '（耐汛 ' + resistance + ' 级），过桥免受半渡战力折损。');
+          this.sim.emitToast?.(spec.name + '完工：' + proj.oppName);
+          this.audio?.play('found');
+        } else {
+          keep.push(proj);
+        }
+      }
+      this.sim.bridgeProjects = keep;
+    }
+
+    resetDailyPerf() {
+      this.perf.pathfindMs = 0;
+      this.perf.astarCalls = 0;
+      this.perf.astarFastFail = 0;
+      this.perf.astarCapHits = 0;
+    }
+
+    _ensureEvacBuffers() {
+      const map = this.sim.provById;
+      if (this._evacMapRef === map) return this._evacMaxId >= 0;
+      this._evacMapRef = map;
+      let maxId = 0;
+      for (const id of map.keys()) {
+        if (!Number.isInteger(id) || id < 0) {
+          this._evacMaxId = -1;
+          return false;
+        }
+        if (id > maxId) maxId = id;
+      }
+      this._evacMaxId = maxId;
+      const n = maxId + 1;
+      this._evacProvArr = new Array(n);
+      for (const [id, p] of map.entries()) this._evacProvArr[id] = p;
+      this._evacQueue = new Int32Array(n);
+      this._evacDepth = new Int32Array(n);
+      this._evacStamp = new Uint32Array(n);
+      this._evacStampId = 0;
+      return true;
+    }
+
+    _bumpEvacStamp() {
+      if (this._evacStampId >= 0x7fffffff) {
+        this._evacStamp.fill(0);
+        this._evacStampId = 0;
+      }
+      return ++this._evacStampId;
+    }
+
+    _bfsDryUnblockedStamp(originId, maxDepth, blocked) {
+      const stamp = this._bumpEvacStamp();
+      const provArr = this._evacProvArr;
+      const queue = this._evacQueue;
+      const depth = this._evacDepth;
+      const evacStamp = this._evacStamp;
+      const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function';
+
+      let head = 0;
+      let tail = 0;
+      evacStamp[originId] = stamp;
+      depth[originId] = 0;
+      queue[tail++] = originId;
+      while (head < tail) {
+        const u = queue[head++];
+        const d = depth[u];
+        if (d >= maxDepth) continue;
+        const nbs = provArr[u]?.neighbors;
+        if (!nbs) continue;
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i];
+          const vid = nb.id;
+          if (evacStamp[vid] === stamp) continue;
+          if (blocked?.has(vid)) continue;
+          if (nb.crossing === 'river' && !(hasBridgeFn && this.sim.hasBridgeBetween(u, vid))) continue;
+          const pv = provArr[vid];
+          if (!pv || !pv.passable || pv.isFloodedNow) continue;
+          evacStamp[vid] = stamp;
+          depth[vid] = d + 1;
+          queue[tail++] = vid;
+        }
+      }
+      return { stamp, evacStamp };
+    }
+
+    _bfsAllowRiverStamp(originId, maxDepth) {
+      const stamp = this._bumpEvacStamp();
+      const provArr = this._evacProvArr;
+      const queue = this._evacQueue;
+      const depth = this._evacDepth;
+      const evacStamp = this._evacStamp;
+
+      let head = 0;
+      let tail = 0;
+      evacStamp[originId] = stamp;
+      depth[originId] = 0;
+      queue[tail++] = originId;
+      while (head < tail) {
+        const u = queue[head++];
+        const d = depth[u];
+        if (d >= maxDepth) continue;
+        const nbs = provArr[u]?.neighbors;
+        if (!nbs) continue;
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i];
+          const vid = nb.id;
+          if (evacStamp[vid] === stamp) continue;
+          const pv = provArr[vid];
+          if (!pv || !pv.passable) continue;
+          evacStamp[vid] = stamp;
+          depth[vid] = d + 1;
+          queue[tail++] = vid;
+        }
+      }
+      return { stamp, evacStamp };
+    }
+
+    _floodSafeCandidates(originId, allowRiver, stopOpts = null) {
+      if (!Number.isInteger(originId) || originId < 0 || !this._ensureEvacBuffers() || originId > this._evacMaxId) {
+        const dMap = this.sim.bfsGraphDist([originId], allowRiver, 32);
+        const list = [];
+        for (const [tid] of dMap.entries()) {
+          const tp = this.sim.provById.get(tid);
+          if (tp && tp.passable && tp.kind !== 'wasteland' && !tp.isFloodedNow) {
+            list.push(tid);
+          }
+        }
+        return list;
+      }
+      const stamp = this._bumpEvacStamp();
+      const provArr = this._evacProvArr;
+      const queue = this._evacQueue;
+      const depth = this._evacDepth;
+      const evacStamp = this._evacStamp;
+      const conn = stopOpts?.conn || null;
+      const stopMode = stopOpts?.mode || null;
+      const blocked = stopOpts?.blocked || null;
+      let foundDry4 = false;
+
+      let head = 0;
+      let tail = 0;
+      evacStamp[originId] = stamp;
+      depth[originId] = 0;
+      queue[tail++] = originId;
+      const list = [];
+      const originP = provArr[originId];
+      if (originP && originP.passable && originP.kind !== 'wasteland' && !originP.isFloodedNow) {
+        list.push(originId);
+        if (stopMode === 'non_refugee' && conn && originId < conn.footSize.length && conn.footSize[originId] >= 2) {
+          return list;
+        }
+        if (stopMode === 'refugee' && !blocked?.has(originId) && conn && originId < conn.footSize.length && conn.footSize[originId] >= 4) {
+          foundDry4 = true;
+        }
+      }
+
+      while (head < tail) {
+        const u = queue[head++];
+        const d = depth[u];
+        if (d >= 32) continue;
+        const pu = provArr[u];
+        const nbs = pu?.neighbors;
+        if (!nbs) continue;
+        let stopNow = false;
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i];
+          const vid = nb.id;
+          if (evacStamp[vid] === stamp) continue;
+          if (!allowRiver && nb.crossing === 'river') continue;
+          const pv = provArr[vid];
+          if (!pv || !pv.passable) continue;
+          evacStamp[vid] = stamp;
+          depth[vid] = d + 1;
+          queue[tail++] = vid;
+          if (pv.kind !== 'wasteland' && !pv.isFloodedNow) {
+            list.push(vid);
+            if (stopMode === 'non_refugee' && conn && vid < conn.footSize.length && conn.footSize[vid] >= 2) {
+              stopNow = true;
+              break;
+            }
+            if (stopMode === 'refugee') {
+              if (!foundDry4 && !blocked?.has(vid) && conn && vid < conn.footSize.length && conn.footSize[vid] >= 4) {
+                foundDry4 = true;
+              }
+              if (list.length >= 40 && foundDry4) {
+                stopNow = true;
+                break;
+              }
+            }
+          }
+        }
+        if (stopNow) break;
+      }
+      return list;
+    }
+
+    _dryComponentSize(startTileId, limit = 6) {
+      const conn = this.sim.getDryConnectivity?.();
+      if (conn && Number.isInteger(startTileId) && startTileId >= 0 && startTileId < conn.footSize.length) {
+        const startP = this.sim.provById.get(startTileId);
+        if (!startP || !startP.passable || startP.isFloodedNow) return 0;
+        return Math.min(limit, conn.footSize[startTileId] || 0);
+      }
+      const startP = this.sim.provById.get(startTileId);
+      if (!startP || !startP.passable || startP.isFloodedNow) return 0;
+      const seen = new Set([startTileId]);
+      const queue = [startTileId];
+      for (let i = 0; i < queue.length && seen.size < limit; i++) {
+        const cur = queue[i];
+        const cp = this.sim.provById.get(cur);
+        for (const edge of cp?.neighbors || []) {
+          if (seen.has(edge.id) || !this._canCrossDryEdge(cur, edge.id)) continue;
+          seen.add(edge.id);
+          queue.push(edge.id);
+          if (seen.size >= limit) break;
+        }
+      }
+      return seen.size;
+    }
+
+    _findNearestFloodSafeTile(originId, opts = {}) {
+      if (originId == null) return null;
+      const blocked = opts.blocked || null;
+      const forRefugee = Boolean(opts.forRefugee);
+      let memoKey = null;
+      if (this._floodSafeMemo) {
+        let actorSig = '';
+        if (forRefugee) {
+          const a = opts.probeActor;
+          if (a) {
+            let minCash = 0;
+            if (Array.isArray(a.refugeeCohorts) && a.refugeeCohorts.length > 0) {
+              minCash = Infinity;
+              for (let i = 0; i < a.refugeeCohorts.length; i++) {
+                const c = a.refugeeCohorts[i].cash;
+                if (c < minCash) minCash = c;
+              }
+            }
+            actorSig = `${a.sourceSettlementId || ''}|${a.refugeeRationDays ?? 24}|${minCash}|${a.households ?? 5}`;
+          } else {
+            actorSig = 'default';
+          }
+        }
+        const blockedSig = blocked && blocked.size > 0
+          ? [...blocked].sort((x, y) => Number(x) - Number(y)).join(',')
+          : '';
+        memoKey = `${originId}|${forRefugee ? 1 : 0}|${actorSig}|${blockedSig}`;
+        if (this._floodSafeMemo.has(memoKey)) return this._floodSafeMemo.get(memoKey);
+      }
+
+      const finish = (res) => {
+        if (memoKey !== null && this._floodSafeMemo) this._floodSafeMemo.set(memoKey, res);
+        return res;
+      };
+
+      const conn = this.sim.getDryConnectivity?.() || null;
+      const stopOpts = forRefugee
+        ? { mode: 'refugee', conn, blocked }
+        : { mode: 'non_refugee', conn };
+      let cands = this._floodSafeCandidates(originId, false, stopOpts);
+      if (cands.length === 0) cands = this._floodSafeCandidates(originId, true, stopOpts);
+      if (cands.length === 0) return finish(null);
+
+      if (forRefugee) {
+        const probeBase = opts.probeActor || {
+          id: 'probe_refugee',
+          role: 'refugee',
+          households: 5,
+          refugeeRationDays: 24,
+          refugeeCohorts: [{ households: 5, rations: 24, cash: 0, departedDay: this.sim.totalDays || 1 }],
+          sourceSettlementId: null,
+        };
+        const hasRations = !Number.isFinite(probeBase.refugeeRationDays) || probeBase.refugeeRationDays >= 0;
+        if (hasRations) {
+          const eligibleByComp = conn ? new Map() : null;
+          const eligibleAll = conn ? null : [];
+          for (const s of this.sim.settlements) {
+            if (!s || blocked?.has(s.anchor_id)) continue;
+            const stock = this._getRefugeeAsylumStock(s, probeBase.sourceSettlementId);
+            if (!stock || !this._canUseRefugeeAsylum(probeBase, s, 0)) continue;
+            if (conn) {
+              const cid = s.anchor_id < conn.footId.length ? conn.footId[s.anchor_id] : -1;
+              if (cid < 0) continue;
+              let bucket = eligibleByComp.get(cid);
+              if (!bucket) {
+                bucket = [];
+                eligibleByComp.set(cid, bucket);
+              }
+              bucket.push({ s, stock });
+            } else {
+              eligibleAll.push({ s, stock });
+            }
+          }
+          const hasAnyEligible = conn ? eligibleByComp.size > 0 : eligibleAll.length > 0;
+          if (hasAnyEligible) {
+            const maxProbe = Math.min(cands.length, 40);
+            for (let i = 0; i < maxProbe; i++) {
+              const tid = cands[i];
+              if (blocked?.has(tid)) continue;
+              const pre = conn
+                ? (tid < conn.footId.length ? eligibleByComp.get(conn.footId[tid]) : null)
+                : eligibleAll;
+              if (!pre || pre.length === 0) continue;
+              const host = this._pickRefugeeAsylumTarget(
+                { ...probeBase, provId: tid, path: [], stepProgress: 0 },
+                blocked,
+                null,
+                { anyMatch: true, prefiltered: pre }
+              );
+              if (host) return finish(tid);
+            }
+          }
+        }
+        for (const tid of cands) {
+          if (!blocked?.has(tid) && this._dryComponentSize(tid, 4) >= 4) return finish(tid);
+        }
+      } else {
+        for (const tid of cands) {
+          if (this._dryComponentSize(tid, 2) >= 2) return finish(tid);
+        }
+      }
+      return finish(cands[0]);
+    }
+
+    evacuateFloodedActors() {
+      let movedCount = 0;
+      const blocked = this._getHostileRedZoneTiles();
+      const prevMemo = this._floodSafeMemo;
+      this._floodSafeMemo = prevMemo || new Map();
+      try {
+        for (const a of this.actors) {
+          const p = this.sim.provById.get(a.provId);
+          if (!p || !p.isFloodedNow) continue;
+          const safeId = this._findNearestFloodSafeTile(a.provId, {
+            forRefugee: a.role === 'refugee',
+            blocked: a.role === 'refugee' ? blocked : null,
+            probeActor: a,
+          });
+          if (safeId) {
+            a.provId = safeId;
+            a.path = [];
+            a.stepProgress = 0;
+            if (a.role === 'refugee') {
+              this._planRefugeeTravel(a, blocked);
+            }
+            movedCount += 1;
+          }
+        }
+      } finally {
+        this._floodSafeMemo = prevMemo;
+      }
+      return movedCount;
+    }
+
+    computeFriendlyAnchorDistMap() {
+      const seeds = [];
+      for (const s of this.sim.settlements) {
+        if (s.is_reserved_slot || !s.anchor_id) continue;
+        if (s.owner === 'player') {
+          seeds.push(s.anchor_id);
+          continue;
+        }
+        if (!this.sim.isSettlementHostile(s) && (s.discoveredByPlayer || this.sim.isExplored(s.anchor_id))) {
+          const relScore = this.sim.settlementRelations?.[s.id] || 0;
+          const isFriendlyTown = (s.id === 'cap_jieyi' && this.sim.diplomacy.jieyi === 'friendly')
+            || (s.id === 'town_quwo' && this.sim.diplomacy.quwo === 'friendly');
+          const activePact = Boolean(this.sim.getNpcAlliance(s.id))
+            || ((this.sim.marriagePacts?.[s.id] || 0) > this.sim.totalDays);
+          if (isFriendlyTown || relScore >= 40 || activePact) {
+            seeds.push(s.anchor_id);
+          }
+        }
+      }
+      for (const a of this.actors) {
+        if (a.faction === 'player' && a.role === 'player_army' && a.provId) {
+          seeds.push(a.provId);
+        }
+      }
+      if (seeds.length === 0 && this.sim.playerSettlementId) {
+        const ps = this.sim.settlementById.get(this.sim.playerSettlementId);
+        if (ps) seeds.push(ps.anchor_id);
+      }
+      return this.sim.bfsGraphDist(seeds, false, 999);
+    }
+
+    _isFrontierTile(pid) {
+      const p = this.sim.provById.get(pid);
+      if (!p || !p.passable || p.kind === 'wasteland' || !this.sim.isExplored(pid)) return false;
+      for (const nb of p.neighbors) {
+        if (nb.crossing === 'river') continue;
+        const np = this.sim.provById.get(nb.id);
+        if (np && np.passable && np.kind !== 'wasteland' && !this.sim.isExplored(nb.id)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    findBestFrontierTile(scout) {
+      if (!scout) return null;
+      this.syncPlayerReconTier(true);
+      const nowDay = this.sim.totalDays || 1;
+      scout.tempBlacklist = scout.tempBlacklist || {};
+      for (const k of Object.keys(scout.tempBlacklist)) {
+        if (scout.tempBlacklist[k] <= nowDay) delete scout.tempBlacklist[k];
+      }
+
+      const maxR = scout.maxExploreRadius ?? 14;
+      const hasRadiusCap = Number.isFinite(maxR);
+      const friendlyDist = this.computeFriendlyAnchorDistMap();
+      let allowedSet = null;
+      if (hasRadiusCap) {
+        allowedSet = new Set();
+        for (const [tid, fd] of friendlyDist.entries()) {
+          if (fd <= maxR) allowedSet.add(tid);
+        }
+      }
+
+      // 规避敌对强军 1 格警戒范围
+      const dangerTiles = new Set();
+      for (const h of this.actors) {
+        if (h.role === 'hostile' && h.hp >= 15) {
+          dangerTiles.add(h.provId);
+          const hp = this.sim.provById.get(h.provId);
+          if (hp) {
+            for (const nb of hp.neighbors) {
+              if (nb.crossing !== 'river') dangerTiles.add(nb.id);
+            }
+          }
+        }
+      }
+
+      const distMap = new Map([[scout.provId, 0]]);
+      const cameFrom = new Map([[scout.provId, null]]);
+      const q = [scout.provId];
+      let head = 0;
+      const frontiers = [];
+
+      while (head < q.length) {
+        const u = q[head++];
+        const d = distMap.get(u);
+        const pu = this.sim.provById.get(u);
+        if (!pu) continue;
+        const fdu = friendlyDist.get(u) ?? 9999;
+
+        if ((!hasRadiusCap || fdu <= maxR) && d >= 1 && !scout.tempBlacklist[u] && !dangerTiles.has(u) && this._isFrontierTile(u)) {
+          frontiers.push({ id: u, dist: d, friendlyDist: fdu });
+        }
+
+        for (const nb of pu.neighbors) {
+          if (nb.crossing === 'river' || distMap.has(nb.id)) continue;
+          const np = this.sim.provById.get(nb.id);
+          if (!np || !np.passable || np.kind === 'wasteland' || np.isFloodedNow) continue;
+          if (dangerTiles.has(nb.id) && !dangerTiles.has(u)) continue;
+          const fdNb = friendlyDist.get(nb.id) ?? 9999;
+          // 严格限制在半径内寻路（若斥候当前在圈外则仅允许向圈内贴近）
+          if (hasRadiusCap && fdNb > maxR && fdNb >= fdu) continue;
+          distMap.set(nb.id, d + 1);
+          cameFrom.set(nb.id, u);
+          q.push(nb.id);
+        }
+      }
+
+      if (frontiers.length === 0) return null;
+
+      // 优先近距离且周围 3 格内未探迷雾密度 >= 2 的前沿格，杜绝贴边打转
+      const candidates = frontiers.slice(0, 42);
+      const scored = [];
+      for (const f of candidates) {
+        const localMap = this.sim.bfsGraphDist([f.id], true, 3);
+        let fogCount3 = 0;
+        for (const nid of localMap.keys()) {
+          const np = this.sim.provById.get(nid);
+          if (np && np.passable && np.kind !== 'wasteland' && !this.sim.isExplored(nid)) {
+            fogCount3 += 1;
+          }
+        }
+        const penalty = fogCount3 >= 2 ? 0 : 12;
+        const moveDist = f.dist === 0 ? 1.5 : f.dist;
+        const score = moveDist * 1.4 - Math.min(20, fogCount3) * 0.45 + penalty;
+        scored.push({ id: f.id, dist: f.dist, fogCount3, score });
+      }
+      scored.sort((a, b) => a.score - b.score);
+
+      for (const cand of scored.slice(0, 12)) {
+        const bfsPath = [];
+        let cur = cand.id;
+        while (cur !== null && cur !== scout.provId) {
+          bfsPath.push(cur);
+          cur = cameFrom.get(cur) ?? null;
+        }
+        bfsPath.reverse();
+        if (cur === scout.provId && bfsPath.length > 0) {
+          return { tileId: cand.id, path: bfsPath, fogCount3: cand.fogCount3 };
+        }
+      }
+      return null;
+    }
+
+    autoExploreWithScout(quiet = false, targetScoutId = null) {
+      if ((this.sim.labor?.recon || 0) <= 0) {
+        return { ok: false, noReconLabor: true, msg: '尚未编组斥候人户（请先于主邑「人力分配」调拨 1–2 户充任斥候）。' };
+      }
+      this.syncPlayerReconUnits({ quiet: true });
+      const scouts = this.actors.filter((a) => a.faction === 'player' && a.role === 'player_scout' && (a.hp ?? 0) > 0);
+      const scout = (targetScoutId ? scouts.find((s) => s.id === targetScoutId) : null)
+        || (this.selectedActorId ? scouts.find((s) => s.id === this.selectedActorId) : null)
+        || scouts.find((s) => !s.autoExplore)
+        || scouts[0]
+        || this.ensurePlayerStarterScout();
+      if (!scout) return { ok: false, msg: '需先立社定居并分配斥候人户方能自动探雾。' };
+      if ((scout.hp ?? 0) <= 0) return { ok: false, msg: '侦察人员已溃散。' };
+      const best = this.findBestFrontierTile(scout);
+      if (!best) {
+        scout.autoExplore = false;
+        scout.exploreTargetTile = null;
+        scout.stuckDays = 0;
+        scout.reportBadge = null;
+        const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+        if (ps && scout.provId !== ps.anchor_id) {
+          this.orderMove(scout.id, ps.anchor_id, { keepAuto: false, quiet: true });
+        }
+        let msg;
+        if (scout.reconTier === 'hunter') {
+          msg = '【猎户】已探明方圆 14 格周边地域，点亮《斥候烽火与山地战法》（tech_pol_2）解锁「宗社斥候」后方可远探河东（35 格）';
+        } else if (Number.isFinite(scout.maxExploreRadius)) {
+          msg = `【宗社斥候】已探明方圆 ${scout.maxExploreRadius} 格远野地域，筑城立邑（T5）或向外分封附庸后方可继续远探！`;
+        } else {
+          msg = '【河东探明】河东疆域已尽数探明，宗社斥候正返回主邑待命！';
+        }
+        this.sim.pushEvent(msg);
+        this.sim.emitToast(msg);
+        return { ok: false, radiusCapped: Number.isFinite(scout.maxExploreRadius), msg };
+      }
+
+      const keepProgress = Boolean(quiet && scout.autoExplore && scout.path && scout.path.length > 0);
+      const res = this.orderMove(scout.id, best.tileId, {
+        keepAuto: true,
+        quiet,
+        precomputedPath: best.path,
+        preserveProgress: keepProgress,
+      });
+      if (!res.ok) {
+        scout.tempBlacklist[best.tileId] = (this.sim.totalDays || 1) + 30;
+        return { ok: false, msg: res.reason };
+      }
+      scout.autoExplore = true;
+      scout.exploreTargetTile = best.tileId;
+      scout.stuckDays = 0;
+      scout.lastProvId = scout.provId;
+      scout.reportBadge = '探';
+      this.selectedActorId = scout.id;
+      if (!quiet) {
+        const radiusNote = Number.isFinite(scout.maxExploreRadius) ? `（方圆 ${scout.maxExploreRadius} 格内）` : '';
+        this.sim.pushEvent(`【Frontier 探雾】${scout.name}锁定前沿迷雾区${radiusNote}，附近 ${best.fogCount3} 未探格，阔步推进！`);
+      }
+      return { ok: true, targetId: best.tileId, scoutId: scout.id };
+    }
+
+    stopAutoExplore(targetScoutId = null) {
+      const targets = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_scout'
+        && (!targetScoutId || a.id === targetScoutId)
+      ));
+      if (targets.length === 0) return false;
+      for (const scout of targets) {
+        scout.autoExplore = false;
+        scout.exploreTargetTile = null;
+        scout.stuckDays = 0;
+        scout.reportBadge = null;
+        scout.path = [];
+      }
+      this.sim.pushEvent(`【召回待命】${targets.map((s) => s.name).join('、')}已停止自动探雾，原地待命。`);
+      return true;
+    }
+
+    _getCampAnchorById(campId, fallbackType = null) {
+      const camps = this.sim.nomadCamps || [];
+      const exact = campId ? camps.find((c) => c.id === campId) : null;
+      if (exact?.anchor_id) return exact.anchor_id;
+      const byType = fallbackType ? camps.find((c) => c.nomadType === fallbackType) : null;
+      if (byType?.anchor_id) return byType.anchor_id;
+      return camps[0]?.anchor_id || 1;
+    }
+
+    _getExpansionStandingSpecs() {
+      return [
+        {
+          id: 'ai_yi_patrol',
+          townId: 'cap_yi',
+          faction: 'jin_yi',
+          name: '翼城宗军',
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          hp: 26,
+          morale: 85,
+          chariot: false,
+          facing: -1,
+          routeSids: ['cap_yi', 'v_tianma_qucun', 'v_jiangyi', 'v_fushan'],
+        },
+        {
+          id: 'ai_huo_patrol',
+          townId: 'town_huo',
+          faction: 'state_huo',
+          name: '霍邑防戍兵',
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          hp: 16,
+          morale: 80,
+          chariot: false,
+          facing: -1,
+          routeSids: ['town_huo', 'v_yangyi', 'v_linfen_gu'],
+        },
+        {
+          id: 'ai_yu_patrol',
+          townId: 'town_yu',
+          faction: 'state_yu',
+          name: '虞邑渡口卫',
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          hp: 16,
+          morale: 78,
+          chariot: false,
+          facing: 1,
+          routeSids: ['town_yu', 'town_guo', 'v_maojin'],
+        },
+        {
+          id: 'ai_henei_patrol',
+          townId: 'town_henei',
+          faction: 'state_zhou',
+          name: '河内温邑守卫',
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          hp: 18,
+          morale: 80,
+          chariot: false,
+          facing: -1,
+          routeSids: ['town_henei', 'v_henei_huai', 'v_henei_zhiguan'],
+        },
+        {
+          id: 'ai_qin_border_patrol',
+          townId: 'town_qin_border',
+          faction: 'state_qin',
+          name: '彭衙秦戍',
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          hp: 16,
+          morale: 78,
+          chariot: false,
+          facing: 1,
+          routeSids: ['town_qin_border', 'v_beizheng', 'v_pujin'],
+        },
+        ...[
+          ['ai_luoyi_guard', 'cap_luoyi', 'state_zhou', '王城禁卫', 42, 90, 'v_luoyi_west'],
+          ['ai_liang_patrol', 'town_liang', 'state_liang', '少梁巡部', 18, 78, 'v_hanyuan'],
+          ['ai_rui_patrol', 'town_rui', 'state_rui', '大荔巡部', 16, 76, 'v_dali_wang'],
+        ].map(([id, townId, faction, name, hp, morale, villageId]) => ({
+          id, townId, faction, name, hp, morale, unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+          chariot: false, facing: 1, routeSids: [townId, villageId],
+        })),
+      ];
+    }
+
+    _ensureExpansionActorsOnce() {
+      const hasYi = Boolean(this.sim.settlementById.get('cap_yi') && !this.sim.settlementById.get('cap_yi').is_reserved_slot);
+      if (!hasYi) return;
+      for (const spec of this._getExpansionStandingSpecs()) {
+        if (this.actors.some((a) => a.id === spec.id)) continue;
+        const town = this.sim.settlementById.get(spec.townId);
+        if (!town || town.is_reserved_slot || town.owner !== spec.faction) continue;
+        const targets = spec.routeSids.map((sid) => this.sim.settlementById.get(sid)?.anchor_id).filter(Boolean);
+        if (targets.length < 2) continue;
+        this.actors.push({
+          id: spec.id,
+          name: spec.name,
+          faction: spec.faction,
+          role: 'patrol',
+          sourceSettlementId: spec.townId,
+          homeSettlementId: spec.townId,
+          unitKey: spec.unitKey,
+          spriteType: spec.spriteType,
+          provId: town.anchor_id,
+          hp: spec.hp,
+          maxHp: spec.hp,
+          morale: spec.morale,
+          maxMorale: spec.morale,
+          chariot: spec.chariot,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: spec.facing,
+          path: [],
+          stepProgress: 0,
+          patrolTargets: targets,
+          patrolIdx: 0,
+        });
+      }
+      if (!this.actors.some((a) => a.id === 'ai_jin_north_caravan')) {
+        const stops = ['cap_jieyi', 'town_quwo', 'cap_yi', 'town_huo', 'v_jinzhong']
+          .map((sid) => this.sim.settlementById.get(sid)?.anchor_id)
+          .filter(Boolean);
+        if (stops.length >= 3) {
+          this.actors.push({
+            id: 'ai_jin_north_caravan',
+            name: '汾谷晋南北行商队',
+            faction: 'neutral',
+            role: 'caravan',
+            unitKey: 'unit_supply',
+            spriteType: 'actor_caravan',
+            provId: stops[1],
+            hp: 18,
+            maxHp: 18,
+            morale: 45,
+            maxMorale: 45,
+            chariot: true,
+            ambush: false,
+            ambushDaysLeft: 0,
+            ambushMoving: false,
+            facing: 1,
+            path: [],
+            stepProgress: 0,
+            patrolTargets: stops,
+            patrolIdx: 0,
+          });
+        }
+      }
+      if (!this.actors.some((a) => a.id === 'ai_henei_caravan')) {
+        const hStops = ['cap_yi', 'v_taihang_east', 'town_henei', 'v_henei_huai', 'v_henei_zhiguan', 'town_quwo']
+          .map((sid) => this.sim.settlementById.get(sid)?.anchor_id)
+          .filter(Boolean);
+        if (hStops.length >= 3) {
+          this.actors.push({
+            id: 'ai_henei_caravan',
+            name: '太行河内通商队',
+            faction: 'neutral',
+            role: 'caravan',
+            unitKey: 'unit_supply',
+            spriteType: 'actor_caravan',
+            provId: hStops[2] || hStops[0],
+            hp: 18,
+            maxHp: 18,
+            morale: 45,
+            maxMorale: 45,
+            chariot: true,
+            ambush: false,
+            ambushDaysLeft: 0,
+            ambushMoving: false,
+            facing: -1,
+            path: [],
+            stepProgress: 0,
+            patrolTargets: hStops,
+            patrolIdx: 0,
+          });
+        }
+      }
+    }
+
+    _initWorldActors() {
+      const sidAnchor = (sid, fallbackName) => (
+        this.sim.settlementById.get(sid)?.anchor_id || this._findProv(fallbackName)?.id || 1
+      );
+      const jieyi = sidAnchor('cap_jieyi', '解邑');
+      const quwoTown = sidAnchor('town_quwo', '曲沃镇');
+      const xuncheng = sidAnchor('v_xuncheng', '郇城');
+      const yishi = sidAnchor('v_yishi', '猗氏');
+      const sangquan = sidAnchor('v_sangquan', '桑泉');
+      const pingyang = sidAnchor('v_pingyang', '平阳');
+      const gujiang = sidAnchor('v_gujiang', '古绛');
+      const ruijin = sidAnchor('v_ruijin', '芮津');
+      const hanpo = sidAnchor('v_hanpo', '韩坡');
+      const pujin = sidAnchor('v_pujin', '蒲津渡');
+      const hezhong = sidAnchor('v_hezhong', '河中官渡');
+      const yuqiu = sidAnchor('v_yuqiu', '榆丘坞');
+      const yuban = this._findProv('虞坂古道')?.id || jieyi;
+      const campWest = this._getCampAnchorById('camp_22', 'nomad_tribe');
+      const campGreat = this._getCampAnchorById('camp_605', 'nomad_great') || this._getCampAnchorById('camp_23', 'nomad_band') || campWest;
+      const fenglingValley = this._findProv('风陵匪谷')?.id || 1;
+      const yandaoPass = this._findProv('盐道匪隘')?.id || fenglingValley;
+
+      // 1. 国都【解邑城】官道斥候
+      this.actors.push({
+        id: 'ai_jieyi_town_scout',
+        name: '解邑官道斥候',
+        faction: 'jieyi',
+        role: 'town_scout',
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        provId: xuncheng,
+        hp: 6,
+        maxHp: 6,
+        morale: 75,
+        maxMorale: 75,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        scoutRange: 5,
+        scoutState: 'patrolling',
+        reportBadge: '巡',
+        monitoredEnemyId: null,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [jieyi, xuncheng, yuqiu, quwoTown, yuqiu, sangquan, jieyi, yishi, pujin, yishi],
+        patrolIdx: 0,
+      });
+
+      // 2. 国都【解邑城】直辖巡军与亲卫战车（受城邑 0.5× 现役兵力池联动约束）
+      this.actors.push({
+        id: 'ai_jieyi_patrol',
+        name: '解邑巡逻队',
+        faction: 'jieyi',
+        role: 'patrol',
+        sourceSettlementId: 'cap_jieyi',
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        provId: sangquan,
+        hp: 24,
+        maxHp: 24,
+        morale: 75,
+        maxMorale: 75,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: -1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [jieyi, sangquan, pingyang, xuncheng],
+        patrolIdx: 0,
+      });
+
+      this.actors.push({
+        id: 'ai_jieyi_chariot',
+        name: '解邑亲卫战车',
+        faction: 'jieyi',
+        role: 'patrol',
+        sourceSettlementId: 'cap_jieyi',
+        unitKey: 'unit_chariot_town',
+        spriteType: 'unit_chariot',
+        provId: yuban,
+        hp: 30,
+        maxHp: 30,
+        morale: 90,
+        maxMorale: 90,
+        chariot: true,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: -1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [jieyi, yuban],
+        patrolIdx: 0,
+      });
+
+      // 2B. 重镇【曲沃镇】常备巡防精锐
+      this.actors.push({
+        id: 'ai_quwo_patrol',
+        name: '曲沃精锐',
+        faction: 'quwo',
+        role: 'patrol',
+        sourceSettlementId: 'town_quwo',
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        provId: ruijin,
+        hp: 18,
+        maxHp: 18,
+        morale: 85,
+        maxMorale: 85,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: -1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [quwoTown, gujiang, ruijin, hanpo],
+        patrolIdx: 0,
+      });
+
+      // 3. 中立盐商车队
+      this.actors.push({
+        id: 'ai_salt_caravan',
+        name: '晋南盐商车队',
+        faction: 'neutral',
+        role: 'caravan',
+        unitKey: 'unit_supply',
+        spriteType: 'actor_caravan',
+        provId: pujin,
+        hp: 16,
+        maxHp: 16,
+        morale: 40,
+        maxMorale: 40,
+        chariot: true,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [jieyi, pujin],
+        patrolIdx: 0,
+      });
+
+      // 4. 北境游牧游骑 + 中条山匪掠队（按 V7.0 早期战力规模校准，绑定稳定营寨 ID）
+      const mainTribeCampId = this.sim.nomadCamps?.find((c) => c.id === 'camp_22')?.id
+        || this.sim.nomadCamps?.find((c) => c.nomadType === 'nomad_tribe')?.id
+        || this.sim.nomadCamps?.[0]?.id
+        || null;
+      this.actors.push({
+        id: 'ai_di_raider',
+        name: '北岭游骑',
+        faction: 'di_tribes',
+        role: 'hostile',
+        sourceCampId: mainTribeCampId,
+        unitKey: 'unit_nomad',
+        spriteType: 'unit_nomad',
+        provId: campWest,
+        hp: 10,
+        maxHp: 10,
+        morale: this.sim.keyIndex.unit_nomad['基础士气'],
+        maxMorale: this.sim.keyIndex.unit_nomad['基础士气'],
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [campGreat, campWest],
+        patrolIdx: 0,
+      });
+
+      this._ensureExpansionActorsOnce();
+
+      const isBanditPlayer = this.sim.route === 'bandit';
+      this.actors.push({
+        id: 'ai_bandit_raider',
+        name: isBanditPlayer ? '中条野盗散匪' : '中条山匪掠队',
+        faction: 'bandits',
+        role: 'hostile',
+        sourceSettlementId: isBanditPlayer ? null : 'v_zhongzuo',
+        unitKey: 'unit_militia_wood',
+        spriteType: 'unit_militia_wood',
+        provId: fenglingValley,
+        hp: 8,
+        maxHp: 8,
+        morale: 62,
+        maxMorale: 62,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        path: [],
+        stepProgress: 0,
+        patrolTargets: [yandaoPass, fenglingValley],
+        patrolIdx: 0,
+      });
+
+      // 5. 巡边猎户（仅直辖核心村配置防匪哨探；口头庇护村永不报官索贿）
+      const vYishi = this.sim.settlementById.get('v_yishi');
+      if (vYishi) this._createHunterScout(vYishi);
+
+      for (const a of this.actors) {
+        if (!a.path || a.path.length === 0) {
+          this._assignNextPatrolPath(a);
+        }
+      }
+    }
+
+    computeUnitMoraleSpec(unitKey, leaderId = null, isPatrolGuard = false) {
+      const mStats = this.sim.keyIndex[unitKey] || this.sim.keyIndex.unit_militia_wood || {};
+      const baseMor = (Number(mStats['基础士气']) || 55) + (this.sim.flags?.armyMoraleBonus || 0);
+      const milStat = Math.max(0, Number(this.sim.lord?.military ?? 5));
+      const spec = leaderId ? this.getLeaderSpec(leaderId) : null;
+      const milBonus = spec ? Math.max(0, Number(spec.moraleBonus) || 0) : 0;
+      const allowBreak110 = Boolean(spec?.allowBreak110);
+      const prestigeAura = typeof this.sim.getPrestigeAuraBonus === 'function'
+        ? this.sim.getPrestigeAuraBonus()
+        : Math.min(20, Math.floor(Math.max(0, Number(this.sim.prestige) || 0) / 100) * 4);
+      const rawTotal = baseMor + milBonus + prestigeAura;
+      const inRally = (this.sim.rallyCrusadeActiveSeasons || 0) > 0;
+      const cap = inRally ? 120 : ((allowBreak110 && (milStat >= 6 || prestigeAura >= 8 || rawTotal > 100)) ? 110 : 100);
+      const maxMorale = Math.min(cap, Math.max(40, Math.round(rawTotal)));
+      return {
+        baseMor,
+        milBonus,
+        prestigeAura,
+        maxMorale,
+        cap,
+        leaderId: leaderId || null,
+        leaderName: spec ? spec.name : '无将领',
+        leaderBonusLabel: spec ? `${spec.name} (+${milBonus})` : '无将领 (+0)',
+      };
+    }
+
+    getMoraleCombatMultipliers(morale) {
+      const m = Math.max(0, Math.min(120, Number(morale) || 0));
+      if (m >= 100) {
+        const t = (m - 100) / 20;
+        return {
+          bracket: 'high',
+          label: '气贯长虹',
+          atkMult: Number((1.25 + 0.15 * t).toFixed(3)),
+          defTakenMult: 0.90,
+        };
+      }
+      if (m >= 70) {
+        const t = (m - 70) / 29;
+        return {
+          bracket: 'vigorous',
+          label: '军心振作',
+          atkMult: Number((1.00 + 0.20 * t).toFixed(3)),
+          defTakenMult: 1.00,
+        };
+      }
+      if (m >= 40) {
+        const t = (m - 40) / 29;
+        return {
+          bracket: 'fatigued',
+          label: '苦战疲惫',
+          atkMult: Number((0.75 + 0.20 * t).toFixed(3)),
+          defTakenMult: 1.10,
+        };
+      }
+      if (m >= 1) {
+        const t = (m - 1) / 38;
+        return {
+          bracket: 'shaken',
+          label: '军心摇动',
+          atkMult: Number((0.45 + 0.25 * t).toFixed(3)),
+          defTakenMult: 1.25,
+        };
+      }
+      return {
+        bracket: 'routed',
+        label: '彻底溃散',
+        atkMult: 0.30,
+        defTakenMult: 1.45,
+      };
+    }
+
+    estimateActorCombatPower(a) {
+      if (!a) return 0;
+      const st = this.sim.keyIndex[a.unitKey] || {};
+      const atk = Number(st['单人攻击']) || (a.unitKey === 'unit_nomad' ? 11 : 7);
+      const morMul = this.getMoraleCombatMultipliers(a.morale ?? 65).atkMult;
+      return Math.max(1, (a.hp || 1) * atk * morMul);
+    }
+
+    syncPatrolGuardFromLabor() {
+      if (this._syncingPatrol) return this.getPatrolGuard();
+      this._syncingPatrol = true;
+      try {
+        const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+        const unlocked = Boolean(ps && (ps.tier || 1) >= 4);
+        const desired = unlocked ? Math.max(0, Math.round(Number(this.sim.labor?.patrol) || 0)) : 0;
+        const existing = this.getPatrolGuard();
+        if (!unlocked || desired <= 0) {
+          if (existing && !this.isActorInCombat(existing.id) && !existing.deployedInCombatId) {
+            this._removeActor(existing.id);
+          }
+          this._syncPatrolGuardStateMirror(null);
+          return null;
+        }
+        const unitKey = this.sim.hasTech('tech_build_3')
+          ? 'unit_guard_iron'
+          : (this.sim.hasTech('tech_build_2') ? 'unit_inf_bronze' : 'unit_militia_wood');
+        if (existing) {
+          if (this.isActorInCombat(existing.id) || existing.deployedInCombatId) return existing;
+          const cid = this._getDefaultCorpsIdForActor(existing);
+          const lid = this.corpsLeaders[cid] ?? existing.leaderId ?? null;
+          this.corpsLeaders[cid] = lid;
+          const isPat = (existing.patrolMode || 'patrol') !== 'campaign';
+          const morSpec = this.computeUnitMoraleSpec(unitKey, lid, isPat);
+          existing.unitKey = unitKey;
+          existing.spriteType = unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze';
+          existing.corpsId = cid;
+          existing.leaderId = lid;
+          existing.hp = desired;
+          existing.maxHp = desired;
+          existing.maxMorale = morSpec.maxMorale;
+          existing.morale = Math.max(15, Math.min(morSpec.maxMorale, existing.morale ?? morSpec.maxMorale));
+          this._syncPatrolGuardStateMirror(existing);
+          return existing;
+        }
+        const mode = this.sim.patrolGuardState?.mode === 'campaign' ? 'campaign' : 'patrol';
+        const attachedArmyId = (mode === 'campaign' && this.sim.patrolGuardState?.attachedArmyId && this.sim.patrolGuardState.attachedArmyId !== 'corps_patrol')
+          ? this.sim.patrolGuardState.attachedArmyId
+          : null;
+        const cid = attachedArmyId || 'corps_patrol';
+        const lid = this.corpsLeaders[cid] ?? null;
+        this.corpsLeaders[cid] = lid;
+        const morSpec = this.computeUnitMoraleSpec(unitKey, lid, mode === 'patrol');
+        const guard = {
+          id: 'player_patrol_guard',
+          name: '城镇巡逻卫队',
+          faction: 'player',
+          role: 'player_army',
+          levyKind: 'main',
+          corpsId: cid,
+          attachedArmyId,
+          leaderId: lid,
+          isPatrolGuard: true,
+          patrolMode: mode,
+          sourceSettlementId: 'player_main',
+          originSettlementId: 'player_main',
+          commanderId: null,
+          unitKey,
+          spriteType: unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze',
+          provId: ps.anchor_id,
+          hp: desired,
+          maxHp: desired,
+          morale: morSpec.maxMorale,
+          maxMorale: morSpec.maxMorale,
+          chariot: false,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: 1,
+          path: [],
+          stepProgress: 0,
+        };
+        this.actors.push(guard);
+        this._syncPatrolGuardStateMirror(guard);
+        return guard;
+      } finally {
+        this._syncingPatrol = false;
+      }
+    }
+
+    recruitOrUpdatePatrolGuard(requestedMen = null) {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!ps || (ps.tier || 1) < 4) {
+        return { ok: false, msg: '主邑晋升 T4「重镇大邑」后方可组建常驻「城镇巡逻卫队」。' };
+      }
+      const existing = this.getPatrolGuard();
+      if (existing && (this.isActorInCombat(existing.id) || existing.deployedInCombatId)) {
+        return { ok: false, msg: '巡卫正在阵前交战，休战后方可调整常驻人数。' };
+      }
+      const totalHh = this.sim.totalHouseholds();
+      const usedLabor = Object.values(this.sim.labor || {}).reduce((acc, val) => acc + Math.max(0, Number(val) || 0), 0);
+      const freeIdle = Math.max(0, totalHh - (this.sim.expeditionLaborLocked || 0) - usedLabor);
+      const addTarget = requestedMen != null
+        ? Math.max(0, Math.round(Number(requestedMen) || 0))
+        : Math.min(freeIdle, Math.max(10, Math.round(this.sim.totalHouseholds() * 0.20)));
+      if (addTarget <= 0) {
+        return { ok: false, msg: freeIdle <= 0 ? '暂无空闲民户，请先于「治邑」腾出人手再调入【🛡 巡逻卫队】槽位。' : '请指定有效增编人数。' };
+      }
+      const actualAdd = Math.min(freeIdle, addTarget);
+      if (actualAdd <= 0) {
+        return { ok: false, msg: '暂无空闲民户，请先于「治邑」调整人力槽再编入巡卫。' };
+      }
+      const ok = this.sim.adjustLabor('patrol', actualAdd);
+      if (!ok) {
+        return { ok: false, msg: '调入【巡逻卫队】常驻槽失败（可能无闲置人口或巡卫交战中）。' };
+      }
+      const guard = this.getPatrolGuard();
+      this.sim.pushEvent(`【编制城镇巡逻卫队】由「治邑」拨入 +${actualAdd} 户常驻脱产巡卫（现 ${guard?.hp || actualAdd} 人，不占征兵名额亦不折减全邑劳作）。`);
+      this.audio?.play('march');
+      return { ok: true, army: guard, added: actualAdd };
+    }
+
+    setPatrolGuardMode(mode, optArg = undefined) {
+      const guard = this.getPatrolGuard();
+      if (!guard) return { ok: false, msg: '尚未组建城镇巡逻卫队。' };
+      if (this.isActorInCombat(guard.id) || guard.deployedInCombatId) {
+        return { ok: false, msg: '「城镇巡逻卫队」正在阵前交战，休战或撤出战斗后方可切换编制！' };
+      }
+      const validMode = mode === 'campaign' ? 'campaign' : 'patrol';
+      let targetCorpsOpt = undefined;
+      let leaderOpt = undefined;
+      let quietOpt = false;
+      if (optArg && typeof optArg === 'object') {
+        targetCorpsOpt = optArg.targetCorpsId;
+        leaderOpt = optArg.leaderId;
+        quietOpt = Boolean(optArg.quiet);
+      } else if (typeof optArg === 'string') {
+        if (optArg === 'INDEPENDENT' || optArg === 'corps_patrol') {
+          targetCorpsOpt = 'INDEPENDENT';
+        } else if (optArg.startsWith('corps_')) {
+          targetCorpsOpt = optArg;
+        } else if (optArg === 'cmd_1' || optArg === 'cmd_2') {
+          targetCorpsOpt = undefined;
+        } else {
+          leaderOpt = optArg;
+        }
+      }
+
+      const oldCid = this._getDefaultCorpsIdForActor(guard);
+      const oldLid = this.corpsLeaders[oldCid] ?? guard.leaderId ?? null;
+
+      if (validMode === 'campaign') {
+        let attachCid = null;
+        if (targetCorpsOpt === 'INDEPENDENT' || targetCorpsOpt === 'corps_patrol') {
+          attachCid = null;
+        } else if (targetCorpsOpt) {
+          attachCid = this._resolveCorpsIdFromCmdOrId(targetCorpsOpt);
+          if (attachCid === 'corps_patrol') attachCid = null;
+        } else {
+          attachCid = this._findDefaultLevyCorpsId();
+        }
+        guard.patrolMode = 'campaign';
+        guard.attachedArmyId = attachCid;
+        guard.corpsId = attachCid || 'corps_patrol';
+        guard.targetActorId = null;
+        guard.retreatingToAnchor = null;
+
+        if (!attachCid && leaderOpt !== undefined && leaderOpt !== 'cmd_1') {
+          const res = this.assignCorpsLeader('corps_patrol', leaderOpt || null);
+          if (!res.ok) return res;
+        }
+        const newCid = guard.corpsId;
+        const newLid = this.corpsLeaders[newCid] ?? null;
+        this.corpsLeaders[newCid] = newLid;
+        this._recalcUnitMoraleForLeaderChange(guard, oldLid, newLid);
+        if (oldCid !== newCid) {
+          this._vacateCorpsLeaderIfEmpty(oldCid);
+          if (this.selectedCorpsId === oldCid) {
+            this.selectedCorpsId = newCid;
+            this.selectedCommanderId = newCid;
+            this.activeCorpsId = newCid;
+          }
+        }
+        this._syncPatrolGuardStateMirror(guard);
+        this.syncMobilizedLabor();
+        guard.orderStatusText = this.getActorOrderMeta(guard).statusText;
+        if (!quietOpt) {
+          if (attachCid) {
+            this.sim.pushEvent(`【巡卫并入军团】「城镇巡逻卫队」已转为征战编制并并入【${this.getCorpsDefaultName(attachCid)}】统一指挥（暂停本土稳盘加成）。`);
+          } else {
+            this.sim.pushEvent('【巡卫编入征战】「城镇巡逻卫队」独立转为野战编制出征（暂停本土巡防稳盘加成）。');
+          }
+        }
+      } else {
+        guard.patrolMode = 'patrol';
+        guard.attachedArmyId = null;
+        guard.corpsId = 'corps_patrol';
+        guard.targetAttackSettlementId = null;
+        guard.targetActorId = null;
+        guard.interceptTargetId = null;
+        const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+        if (ps && guard.provId !== ps.anchor_id && !this.isActorInCombat(guard.id)) {
+          guard.path = this.findPathAStar(guard.provId, ps.anchor_id, guard.chariot);
+          this._updateActorFacing(guard);
+        }
+        if (leaderOpt !== undefined && leaderOpt !== 'cmd_1') {
+          const res = this.assignCorpsLeader('corps_patrol', leaderOpt || null);
+          if (!res.ok) return res;
+        }
+        const patLid = this.corpsLeaders['corps_patrol'] ?? null;
+        this._recalcUnitMoraleForLeaderChange(guard, oldLid, patLid);
+        if (oldCid !== 'corps_patrol') {
+          this._vacateCorpsLeaderIfEmpty(oldCid);
+        }
+        this._syncPatrolGuardStateMirror(guard);
+        this.syncMobilizedLabor();
+        guard.orderStatusText = this.getActorOrderMeta(guard).statusText;
+        if (!quietOpt) {
+          this.sim.pushEvent('【脱离归城巡防】「城镇巡逻卫队」恢复本土巡防：按编制比例提供稳定度均衡加成并自动清剿境内游匪。');
+        }
+      }
+      this.audio?.play('policy');
+      return {
+        ok: true,
+        mode: guard.patrolMode,
+        attachedArmyId: guard.attachedArmyId || null,
+        corpsId: guard.corpsId,
+        patrolBonus: this.sim.computeStabilityEquilibrium().patrolBonus,
+        orderMeta: this.getActorOrderMeta(guard),
+      };
+    }
+
+    activateRallyCrusade() {
+      const r = this.sim.applyPolicy('rally_crusade');
+      if (!r.ok) return r;
+      const seenRefs = new WeakSet();
+      const seenIds = new Set();
+      for (const cb of this.combats || []) {
+        if (cb.player && !seenRefs.has(cb.player)) {
+          seenRefs.add(cb.player);
+          if (cb.player.id) seenIds.add(cb.player.id);
+          cb.player.maxMorale = 120;
+          cb.player.morale = Math.min(120, Math.round((cb.player.morale ?? 55) + 20));
+        }
+        for (const pu of cb.playerUnits || []) {
+          if (pu.id) seenIds.add(pu.id);
+        }
+      }
+      for (const a of this.actors) {
+        if (a.faction !== 'player' || a.role !== 'player_army' || (a.hp ?? 0) <= 0) continue;
+        if (seenRefs.has(a) || seenIds.has(a.id) || a.deployedInCombatId || this.isActorInCombat(a.id)) continue;
+        seenRefs.add(a);
+        seenIds.add(a.id);
+        a.maxMorale = 120;
+        a.morale = Math.min(120, Math.round((a.morale ?? 55) + 20));
+      }
+      this.audio?.play('march');
+      return { ok: true, msg: r.msg };
+    }
+
+    _stepPatrolGuardAI() {
+      const guard = this.getPatrolGuard();
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!guard || !ps || (ps.tier || 1) < 4 || (guard.patrolMode || 'patrol') !== 'patrol') return;
+      if (this.isActorInCombat(guard.id) || guard.deployedInCombatId) return;
+
+      const ownedAnchors = [ps.anchor_id];
+      for (const s of this.sim.settlements) {
+        if (!s.is_reserved_slot && s.owner === 'player' && s.id !== ps.id) ownedAnchors.push(s.anchor_id);
+      }
+      const patZone = this.sim.bfsGraphDist(ownedAnchors, false, 3);
+      const guardPower = this.estimateActorCombatPower(guard);
+
+      let nearestEnemy = null;
+      let bestDist = Infinity;
+      for (const e of this.actors) {
+        if (this.isActorInCombat(e.id) || !this._isFieldHostileActor(e)) continue;
+        if (!patZone.has(e.provId)) continue;
+        const pE = this.sim.provById.get(e.provId);
+        const pG = this.sim.provById.get(guard.provId);
+        if (!pE || !pG) continue;
+        const d = Math.hypot(pE.centroid_px[0] - pG.centroid_px[0], pE.centroid_px[1] - pG.centroid_px[1]);
+        if (d < bestDist) {
+          bestDist = d;
+          nearestEnemy = e;
+        }
+      }
+
+      if (nearestEnemy) {
+        const enemyPower = this.estimateActorCombatPower(nearestEnemy);
+        if (enemyPower <= guardPower * 1.15) {
+          guard.retreatingToAnchor = null;
+          guard.targetActorId = nearestEnemy.id;
+          if (guard.provId === nearestEnemy.provId) {
+            const existingCb = this.getCombatAtProv(guard.provId);
+            if (existingCb) this._joinExistingCombat(existingCb, guard, true);
+            else this._startCombat(guard, nearestEnemy, { _fromStep: true });
+            return;
+          }
+          const path = this.findPathAStar(guard.provId, nearestEnemy.provId, guard.chariot);
+          if (path.length > 0) guard.path = path;
+        } else {
+          guard.targetActorId = null;
+          const allyHero = this.actors.find(
+            (a) => a.faction === 'player' && a.role === 'player_army' && !a.isPatrolGuard && (a.hp ?? 0) >= nearestEnemy.hp * 0.7 && patZone.has(a.provId)
+          );
+          const retreatDest = allyHero ? allyHero.provId : ps.anchor_id;
+          if (guard.provId !== retreatDest) {
+            const retPath = this.findPathAStar(guard.provId, retreatDest, guard.chariot);
+            if (retPath.length > 0) guard.path = retPath;
+            if (!guard.retreatingToAnchor) {
+              guard.retreatingToAnchor = retreatDest;
+              this.sim.pushEvent(`【巡卫避锋回撤】侦见强敌【${nearestEnemy.name}】(${nearestEnemy.hp}人)，「城镇巡逻卫队」暂避其锋撤往${allyHero ? '主力军团汇合' : '主城固守'}！`);
+            }
+          }
+        }
+        return;
+      }
+
+      guard.retreatingToAnchor = null;
+      if ((!guard.path || guard.path.length === 0) && ownedAnchors.length > 1) {
+        const nextStop = ownedAnchors.find((aid) => aid !== guard.provId) || ps.anchor_id;
+        if (nextStop && nextStop !== guard.provId) {
+          guard.path = this.findPathAStar(guard.provId, nextStop, guard.chariot);
+        }
+      }
+    }
+
+    /**
+     * 集结低战力「木石乡勇」（unit_militia_wood：攻6 防6 士气55）
+     * 开局立村时默认无常备军，仅在敌迫近告警或玩家手动征发时集结。
+     */
+    _nextFreeLevyCorpsId() {
+      for (let i = 1; i <= 12; i++) {
+        const cid = `corps_levy_${i}`;
+        const used = this.actors.some(
+          (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === cid
+        );
+        if (!used) return cid;
+      }
+      return `corps_levy_${Date.now().toString(36).slice(-4)}`;
+    }
+
+    mobilizeMilitia(provId, count = 15, emergency = false, opts = {}) {
+      const originSid = opts.originSettlementId || opts.sourceSettlementId || 'player_main';
+      const isMain = originSid === 'player_main' || originSid === 'player' || originSid === this.sim.playerSettlementId;
+      const srcS = isMain
+        ? (this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null)
+        : this.sim.settlementById.get(originSid);
+      const maxCap = srcS ? this.sim.getSettlementMaxArmyCap(srcS) : Math.floor((this.sim.getMainLevyBaseHouseholds?.() || this.sim.totalHouseholds?.() || 15) * 0.5);
+      const deployed = this.getDeployedMenForSettlement(isMain ? 'player_main' : originSid);
+      const room = Math.max(0, maxCap - deployed);
+      if (room <= 0) return null;
+      const addCount = Math.min(room, Math.max(1, Math.round(count || 1)));
+      const unitKey = opts.unitKey || (this.sim.hasTech('tech_build_3')
+        ? 'unit_guard_iron'
+        : (this.sim.hasTech('tech_build_2') ? 'unit_inf_bronze' : 'unit_militia_wood'));
+      const unitName = opts.customName || (
+        unitKey === 'unit_guard_iron'
+          ? (emergency ? '铁器亲卫（急援）' : '主邑铁器亲卫')
+          : (unitKey === 'unit_inf_bronze'
+            ? (emergency ? '青铜轻步（急援）' : '主邑青铜轻步')
+            : (emergency ? '主邑乡勇（鸣锣守御）' : '主邑乡勇'))
+      );
+      const sourceSid = opts.sourceSettlementId || 'player_main';
+      const levyKind = opts.levyKind || (sourceSid === 'player_main' ? 'main' : 'vassal');
+      const reqCorpsId = opts.corpsId
+        || (opts.commanderId === 'cmd_2' ? 'corps_levy_2' : (opts.commanderId === 'cmd_1' ? 'corps_levy_1' : null));
+
+      const existing = opts.campaignId || opts.separate ? null : sourceSid === 'player_main'
+        ? this.actors.find((a) => (
+          a.faction === 'player'
+          && a.role === 'player_army'
+          && !a.isPatrolGuard
+          && (a.unitKey === 'unit_archer') === (unitKey === 'unit_archer')
+          && !a.deployedInCombatId
+          && !this.isActorInCombat(a.id)
+          && a.provId === provId
+          && (!a.sourceSettlementId || a.sourceSettlementId === 'player_main' || String(a.sourceSettlementId).startsWith('player'))
+          && (!reqCorpsId || this._getDefaultCorpsIdForActor(a) === reqCorpsId)
+        ))
+        : this.actors.find((a) => (
+          a.faction === 'player'
+          && a.role === 'player_army'
+          && !a.isPatrolGuard
+          && !a.deployedInCombatId
+          && !this.isActorInCombat(a.id)
+          && (a.unitKey === 'unit_archer') === (unitKey === 'unit_archer')
+          && a.sourceSettlementId === sourceSid && !a.campaignId
+        ));
+      if (existing) {
+        const cid = this._getDefaultCorpsIdForActor(existing);
+        const curLid = this.corpsLeaders[cid] ?? existing.leaderId ?? null;
+        this.corpsLeaders[cid] = curLid;
+        existing.corpsId = cid;
+        existing.leaderId = curLid;
+        existing.unitKey = unitKey;
+        existing.name = unitName;
+        existing.sourceSettlementId = sourceSid;
+        existing.originSettlementId = originSid;
+        existing.levyKind = levyKind;
+        const oldHp = Math.max(0, existing.hp || 0);
+        const mSpecEx = this.computeUnitMoraleSpec(unitKey, curLid, false);
+        const oldMor = Number.isFinite(existing.morale) ? existing.morale : mSpecEx.maxMorale;
+        existing.hp = oldHp + addCount;
+        existing.maxHp = Math.max(existing.maxHp, existing.hp);
+        existing.maxMorale = mSpecEx.maxMorale;
+        const blendedMor = Math.round(((oldHp * oldMor) + (addCount * mSpecEx.maxMorale)) / Math.max(1, existing.hp));
+        existing.morale = Math.max(15, Math.min(mSpecEx.maxMorale, blendedMor));
+        this.selectedActorId = existing.id;
+        this.syncMobilizedLabor();
+        return existing;
+      }
+
+      const assignedCorpsId = opts.campaignId ? 'corps_' + opts.campaignId : reqCorpsId || (
+        sourceSid === 'player_main'
+          ? (this.actors.some((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === 'corps_levy_1')
+            ? this._nextFreeLevyCorpsId()
+            : 'corps_levy_1')
+          : `corps_vassal_${originSid}`
+      );
+      const corpsExists = this.actors.some(
+        (a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0 && this._getDefaultCorpsIdForActor(a) === assignedCorpsId
+      );
+      const lid = opts.leaderId !== undefined
+        ? (opts.leaderId || null)
+        : (corpsExists ? (this.corpsLeaders[assignedCorpsId] ?? null) : null);
+      this.corpsLeaders[assignedCorpsId] = lid;
+
+      const hp = addCount;
+      const mSpec = this.computeUnitMoraleSpec(unitKey, lid, false);
+      const mor = mSpec.maxMorale;
+      const armyId = opts.campaignId ? 'army_' + opts.campaignId + '_' + sourceSid : sourceSid === 'player_main'
+        ? (this.actors.some((a) => a.id === 'player_militia') ? `player_militia_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}` : 'player_militia')
+        : `army_levy_${sourceSid}_${Date.now().toString(36).slice(-4)}`;
+      const army = {
+        ...(opts.campaignId ? { campaignId: opts.campaignId } : {}),
+        id: armyId,
+        name: unitName,
+        faction: 'player',
+        role: 'player_army',
+        levyKind,
+        corpsId: assignedCorpsId,
+        leaderId: lid,
+        sourceSettlementId: sourceSid,
+        originSettlementId: originSid,
+        commanderId: null,
+        unitKey,
+        spriteType: unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze',
+        provId,
+        hp,
+        maxHp: hp,
+        morale: mor,
+        maxMorale: mor,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        path: [],
+        stepProgress: 0,
+      };
+      this.actors.push(army);
+      if (!opts.campaignId) {
+        this.selectedActorId = army.id;
+        this.selectedCorpsId = null;
+      }
+      this.syncMobilizedLabor();
+      return army;
+    }
+
+    getArcherRecruitment(settlementId = this.sim.playerSettlementId, requested = 1) {
+      const s = this.sim.settlementById.get(settlementId);
+      const main = s?.id === this.sim.playerSettlementId;
+      const treasury = this.sim.resources;
+      if (this.sim.phase !== 'playing' || !s || s.is_reserved_slot || (s.owner !== 'player' && s.owner !== 'player_bandit'))
+        return { ok: false, msg: '请选择我方已建聚落。' };
+      if ((s.tier || 1) < 3) return { ok: false, msg: 'T3 豪强坞堡解锁' };
+      const room = Math.max(0, this.sim.getSettlementMaxArmyCap(s) - this.getDeployedMenForSettlement(s.id));
+      const count = Math.min(room, Math.max(1, Math.round(Number(requested) || 1)));
+      const wood = count * 3, wealth = count * 2;
+      if (!count) return { ok: false, msg: '征召兵额已满' };
+      if (treasury.wood < wood || treasury.wealth < wealth) return { ok: false, msg: `需 ${wood} 木石、${wealth} 财` };
+      return { ok: true, count, wood, wealth, s, main };
+    }
+
+    recruitArchers(settlementId, count) {
+      const quote = this.getArcherRecruitment(settlementId, count);
+      if (!quote.ok) return quote;
+      const { s, main, wood, wealth } = quote;
+      const source = main ? 'player_main' : s.id;
+      const army = this.mobilizeMilitia(s.anchor_id, quote.count, false, {
+        sourceSettlementId: source, originSettlementId: source, unitKey: 'unit_archer', customName: '弓箭手',
+      });
+      if (!army) return { ok: false, msg: '征召兵额已满' };
+      this.sim.resources.wood -= wood;
+      this.sim.resources.wealth -= wealth;
+      const msg = `【募集弓箭手】${s.name}募 ${quote.count} 人，耗 ${wood} 木石、${wealth} 财。`;
+      this.sim.pushEvent(msg);
+      return { ...quote, army, msg };
+    }
+
+    draftMilitiaPolicy(requestedCount = null) {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!ps) return { ok: false, mode: 'none', msg: '尚未立村定居。' };
+      const isObjReq = requestedCount && typeof requestedCount === 'object';
+      const rawCount = isObjReq ? requestedCount.count : requestedCount;
+      const rawArcher = isObjReq ? Math.round(Number(requestedCount.archerCount) || 0) : 0;
+      const targetCorpsId = isObjReq ? (requestedCount.corpsId || null) : null;
+      const maxCap = this.sim.getSettlementMaxArmyCap(ps);
+      const deployed = this.getDeployedMenForSettlement('player_main');
+      const room = Math.max(0, maxCap - deployed);
+      if (room <= 0) {
+        return {
+          ok: false,
+          mode: 'full',
+          msg: `主邑现役征兵已满（${deployed}/${maxCap} 人），请先增户或于下方「解甲归农」后再征。`,
+        };
+      }
+      if (rawArcher > 0 && (ps.tier || 1) < 3) {
+        return { ok: false, mode: 'locked', msg: 'T3 豪强坞堡解锁弓箭手。' };
+      }
+      const parsedReq = rawCount == null ? NaN : Math.round(Number(rawCount));
+      const reqCount = Number.isFinite(parsedReq) && parsedReq > 0
+        ? Math.min(room, Math.max(1, parsedReq))
+        : room;
+      const archerCount = Math.max(0, Math.min(reqCount, rawArcher));
+      const frontCount = Math.max(0, reqCount - archerCount);
+      const st = this.sim.getDraftStatus(deployed > 0, deployed, reqCount, archerCount);
+      if (!st.ok) return { ok: false, mode: st.mode, msg: st.label };
+
+      let frontArmy = null;
+      let archerArmy = null;
+      if (frontCount > 0) {
+        frontArmy = this.mobilizeMilitia(ps.anchor_id, frontCount, false, {
+          sourceSettlementId: 'player_main',
+          originSettlementId: 'player_main',
+          levyKind: 'main',
+          corpsId: targetCorpsId,
+        });
+      }
+      const sharedCorpsId = frontArmy ? this._getDefaultCorpsIdForActor(frontArmy) : targetCorpsId;
+      if (archerCount > 0) {
+        archerArmy = this.mobilizeMilitia(ps.anchor_id, archerCount, false, {
+          sourceSettlementId: 'player_main',
+          originSettlementId: 'player_main',
+          levyKind: 'main',
+          unitKey: 'unit_archer',
+          customName: '弓箭手',
+          corpsId: sharedCorpsId,
+        });
+      }
+      const mainArmy = frontArmy || archerArmy;
+      if (!mainArmy) {
+        return { ok: false, mode: 'full', msg: '征发受限于非脱产民户征召上限。' };
+      }
+      if (frontArmy && archerArmy) {
+        this.selectedCorpsId = this._getDefaultCorpsIdForActor(frontArmy);
+        this.selectedActorId = frontArmy.id;
+      }
+      const grainCost = st.grainCost || 1;
+      const stabCost = st.stabCost || 1;
+      const woodCost = st.woodCost || 0;
+      const wealthCost = st.wealthCost || 0;
+      this.sim.resources.grain = Math.max(0, this.sim.resources.grain - grainCost);
+      this.sim.resources.wood = Math.max(0, (this.sim.resources.wood || 0) - woodCost);
+      this.sim.resources.wealth = Math.max(0, (this.sim.resources.wealth || 0) - wealthCost);
+      this.sim.stability = Math.max(0, Number((this.sim.stability - stabCost).toFixed(2)));
+      const nowDep = this.getDeployedMenForSettlement('player_main');
+      const effPct = Math.round((this.sim.getWorkEfficiency ? this.sim.getWorkEfficiency() : 1) * 100);
+      const compTxt = frontCount > 0 && archerCount > 0
+        ? `前排 ${frontCount} 人 + 弓箭手 ${archerCount} 人`
+        : (archerCount > 0 ? `弓箭手 ${archerCount} 人` : `前排 ${frontCount} 人`);
+      const extraCostTxt = `${woodCost > 0 ? `、木石 ${woodCost}` : ''}${wealthCost > 0 ? `、财货 ${wealthCost}` : ''}`;
+      this.sim.pushEvent(`【征召】耗粮 ${grainCost}${extraCostTxt}、稳 -${stabCost}，于 ${ps.name} 集结 ${compTxt}（征召兵现 ${nowDep}/${maxCap} 人 · 全邑劳作效率 ${effPct}%）。`);
+      return {
+        ok: true,
+        mode: 'draft',
+        added: reqCount,
+        frontCount,
+        archerCount,
+        deployed: nowDep,
+        cap: maxCap,
+        grainCost,
+        stabCost,
+        woodCost,
+        wealthCost,
+        army: mainArmy,
+        frontArmy,
+        archerArmy,
+        msg: `已征召 ${compTxt}（征召现 ${nowDep}/${maxCap} · 全邑效率 ${effPct}%）。`,
+      };
+    }
+
+    _detachPatrolFromLevyCorpsIfEmpty(corpsId) {
+      if (!corpsId || corpsId === 'corps_patrol') return;
+      const hasOtherUnits = this.actors.some((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && !a.isPatrolGuard
+        && (a.hp ?? 0) > 0
+        && this._getDefaultCorpsIdForActor(a) === corpsId
+      ));
+      if (hasOtherUnits) return;
+      const guard = this.getPatrolGuard();
+      if (guard && guard.attachedArmyId === corpsId) {
+        const oldLid = this.corpsLeaders[corpsId] ?? guard.leaderId ?? null;
+        guard.attachedArmyId = null;
+        guard.corpsId = 'corps_patrol';
+        this.corpsLeaders[corpsId] = null;
+        this._recalcUnitMoraleForLeaderChange(guard, oldLid, this.corpsLeaders['corps_patrol'] ?? null);
+        this._syncPatrolGuardStateMirror(guard);
+        if (this.selectedCorpsId === corpsId) {
+          this.selectedCorpsId = 'corps_patrol';
+          this.selectedCommanderId = 'corps_patrol';
+        }
+      }
+    }
+
+    disbandMainLevies() {
+      const units = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && !a.isPatrolGuard
+        && !a.deployedInCombatId
+        && !this.isActorInCombat(a.id)
+        && this._matchSourceSid(a.originSettlementId || a.sourceSettlementId || 'player_main', 'player_main')
+      ));
+      if (units.length === 0) {
+        return { ok: false, mode: 'none', count: 0, msg: '主邑当前暂无可解甲的未交战征召乡勇。' };
+      }
+      const touchedCorps = new Set();
+      let releasedMen = 0;
+      for (const u of units) {
+        touchedCorps.add(this._getDefaultCorpsIdForActor(u));
+        releasedMen += Math.max(0, u.hp || 0);
+        this._removeActor(u.id);
+      }
+      for (const cid of touchedCorps) this._detachPatrolFromLevyCorpsIfEmpty(cid);
+      this.syncMobilizedLabor();
+      this.sim.stability = Math.min(100, Number(((this.sim.stability || 0) + 2).toFixed(2)));
+      this.sim.pushEvent(`【全部解甲归农】解散主邑在野 ${units.length} 支征召兵队（${releasedMen} 人），全邑恢复 100% 劳作效率，稳定度 +2。`);
+      this.audio?.play('policy');
+      return { ok: true, mode: 'disband', count: units.length, men: releasedMen, msg: `主邑 ${releasedMen} 名征召兵已解甲归农（稳 +2）。` };
+    }
+
+    disbandVassalLevies(settlementId) {
+      if (!settlementId || this._matchSourceSid(settlementId, 'player_main')) {
+        return this.disbandMainLevies();
+      }
+      const s = this.sim.settlementById.get(settlementId);
+      const units = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && !a.isPatrolGuard
+        && !a.campaignId
+        && !this._isAllianceUnitLocked(a)
+        && !a.deployedInCombatId
+        && !this.isActorInCombat(a.id)
+        && this._matchSourceSid(a.originSettlementId || a.sourceSettlementId, settlementId)
+      ));
+      if (units.length === 0) {
+        return { ok: false, mode: 'none', count: 0, msg: '该属邑当前暂无可遣散的未交战协军。' };
+      }
+      const touchedCorps = new Set();
+      let releasedMen = 0;
+      for (const u of units) {
+        touchedCorps.add(this._getDefaultCorpsIdForActor(u));
+        releasedMen += Math.max(0, u.hp || 0);
+        this._removeActor(u.id);
+      }
+      for (const cid of touchedCorps) this._detachPatrolFromLevyCorpsIfEmpty(cid);
+      this.syncMobilizedLabor();
+      this.audio?.play('policy');
+      this.sim.pushEvent(`【属邑解甲】遣散【${s?.name || settlementId}】在外协军 ${units.length} 支（${releasedMen} 人），释还该邑兵额。`);
+      return { ok: true, mode: 'disband_vassal', count: units.length, men: releasedMen, msg: `已遣散【${s?.name || settlementId}】协军 ${releasedMen} 人。` };
+    }
+
+    disbandMilitia(targetActorId = null) {
+      if (!targetActorId) {
+        const res = this.disbandMainLevies();
+        return res.ok;
+      }
+      const army = this.actors.find((a) => a.id === targetActorId && a.faction === 'player' && a.role === 'player_army' && !a.isPatrolGuard && !a.campaignId);
+      if (!army) return false;
+      if (this.isActorInCombat(army.id) || army.deployedInCombatId) return false;
+      const oldCid = this._getDefaultCorpsIdForActor(army);
+      this._removeActor(army.id);
+      this._detachPatrolFromLevyCorpsIfEmpty(oldCid);
+      this.syncMobilizedLabor();
+      this.sim.stability = Math.min(100, this.sim.stability + 2);
+      this.sim.pushEvent(`【解甲归农】${army.name} 散归四槽农桑，占役解除，稳定度 +2。`);
+      return true;
+    }
+
+    disbandCommanderArmies(corpsOrCmdId) {
+      const targetCorpsId = this._resolveCorpsIdFromCmdOrId(corpsOrCmdId);
+      if (targetCorpsId === 'corps_patrol') {
+        return { ok: false, msg: '常驻巡逻卫队请在「治邑 → 🛡 巡逻卫队」下调编制户数归田。' };
+      }
+      const units = this.getCommanderArmies(targetCorpsId).filter((u) => (
+        !u.isPatrolGuard
+        && !u.campaignId
+        && !this._isAllianceUnitLocked(u)
+        && !this.isActorInCombat(u.id)
+        && !u.deployedInCombatId
+      ));
+      if (units.length === 0) return { ok: false, msg: '该军团暂无未交战征召部队可解甲。' };
+      let releasedMen = 0;
+      const isVassalCorps = String(targetCorpsId).startsWith('corps_vassal_')
+        || units.every((u) => !this._matchSourceSid(u.originSettlementId || u.sourceSettlementId || 'player_main', 'player_main'));
+      for (const u of units) {
+        releasedMen += Math.max(0, u.hp || 0);
+        this._removeActor(u.id);
+      }
+      this._detachPatrolFromLevyCorpsIfEmpty(targetCorpsId);
+      this.syncMobilizedLabor();
+      if (isVassalCorps) {
+        this.sim.pushEvent(`【属邑解甲】解散【${this.getCorpsDefaultName(targetCorpsId)}】${units.length} 支协军（${releasedMen} 人），释还属邑兵额。`);
+        return { ok: true, count: units.length, men: releasedMen, isVassal: true };
+      }
+      this.sim.stability = Math.min(100, this.sim.stability + 2);
+      this.sim.pushEvent(`【军团解甲】解散【${this.getCorpsDefaultName(targetCorpsId)}】${units.length} 支征召军伍归农，稳定度 +2。`);
+      return { ok: true, count: units.length, men: releasedMen, isVassal: false };
+    }
+
+    rallyCommanderArmies(corpsOrCmdId, targetProvId = null) {
+      const targetCorpsId = this._resolveCorpsIdFromCmdOrId(corpsOrCmdId);
+      const units = this.getCommanderArmies(targetCorpsId, { includePatrol: true }).filter((u) => !this.isActorInCombat(u.id));
+      if (units.length === 0) return { ok: false, msg: '军团暂无可调动分队。' };
+      const rallyId = targetProvId || units[0].provId;
+      let moved = 0;
+      for (const u of units) {
+        if (u.provId === rallyId) {
+          u.path = [];
+          continue;
+        }
+        const res = this.orderMove(u.id, rallyId, { singleOnly: true, quiet: true });
+        if (res.ok) moved += 1;
+      }
+      const p = this.sim.provById.get(rallyId);
+      this.sim.pushEvent(`【🚩 军团集结】下令【${this.getCorpsDefaultName(targetCorpsId)}】${units.length} 支分队向【${p?.name || rallyId}】集结会师！`);
+      return { ok: true, rallyId, moved, total: units.length };
+    }
+
+    mergeSameTileArmies(corpsOrCmdId = null) {
+      const filterCorpsId = corpsOrCmdId ? this._resolveCorpsIdFromCmdOrId(corpsOrCmdId) : null;
+      const targetUnits = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && !a.isPatrolGuard
+        && (a.hp ?? 0) > 0
+        && !a.deployedInCombatId
+        && !this.isActorInCombat(a.id)
+        && (!filterCorpsId || this._getDefaultCorpsIdForActor(a) === filterCorpsId)
+      ));
+      const normOriginOf = (u) => {
+        const raw = String(u.originSettlementId || u.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
+        if (raw === 'player' || raw === 'player_main' || (this.sim.playerSettlementId && raw === this.sim.playerSettlementId)) {
+          return 'player_main';
+        }
+        return raw;
+      };
+      const byTileOnly = new Map();
+      const byTileAndOrigin = new Map();
+      for (const u of targetUnits) {
+        if (!byTileOnly.has(u.provId)) byTileOnly.set(u.provId, []);
+        byTileOnly.get(u.provId).push(u);
+        const key = `${u.provId}::${normOriginOf(u)}::${u.unitKey || 'unit_militia_wood'}`;
+        if (!byTileAndOrigin.has(key)) byTileAndOrigin.set(key, []);
+        byTileAndOrigin.get(key).push(u);
+      }
+      let mergedGroups = 0;
+      for (const [key, list] of byTileAndOrigin.entries()) {
+        if (list.length < 2) continue;
+        const originSid = key.split('::')[1] || 'player_main';
+        list.sort((a, b) => ((a.id === 'player_militia') ? -1 : (b.id === 'player_militia' ? 1 : b.hp - a.hp)));
+        const anchor = list[0];
+        const totalHp = list.reduce((s, u) => s + (u.hp || 0), 0);
+        const totalMorWeighted = list.reduce((s, u) => s + (u.hp || 0) * (u.morale || 55), 0);
+        const avgMor = Math.round(totalMorWeighted / Math.max(1, totalHp));
+        const srcS = originSid === 'player_main'
+          ? (this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null)
+          : this.sim.settlementById.get(originSid);
+        const singleCap = Math.max(1, (srcS ? this.sim.getSettlementMaxArmyCap(srcS) : totalHp) || totalHp);
+        const takeMain = Math.min(singleCap, totalHp);
+        anchor.originSettlementId = originSid;
+        anchor.sourceSettlementId = originSid;
+        anchor.hp = takeMain;
+        anchor.maxHp = Math.max(anchor.maxHp || takeMain, takeMain);
+        anchor.morale = Math.min(anchor.maxMorale || 100, avgMor);
+        let leftover = totalHp - takeMain;
+        for (let i = 1; i < list.length; i++) {
+          const other = list[i];
+          if (leftover > 0) {
+            const sub = Math.min(singleCap, leftover);
+            other.originSettlementId = originSid;
+            other.hp = sub;
+            other.maxHp = Math.max(other.maxHp || sub, sub);
+            other.morale = anchor.morale;
+            leftover -= sub;
+          } else {
+            this._removeActor(other.id);
+          }
+        }
+        mergedGroups += 1;
+      }
+      if (mergedGroups > 0) {
+        this.syncMobilizedLabor();
+        this.sim.pushEvent(`【⚔ 同格合编】已将同地同兵源的 ${mergedGroups} 处分队合编整合，整肃战列！`);
+        this.audio?.play('march');
+        return { ok: true, mergedGroups };
+      }
+      const hasMixedSameTile = Array.from(byTileOnly.values()).some((arr) => arr.length >= 2);
+      return {
+        ok: false,
+        msg: hasMixedSameTile
+          ? '禁止跨母邑合编：主邑兵与不同属邑协军须各自独立编队以保兵额与战损归属。'
+          : '当前无处于同一细地、同兵源且未交战的己方多支分队可合编。',
+      };
+    }
+
+    splitArmyUnit(actorId, opts = {}) {
+      const makeNewCorps = Boolean(opts && opts.makeNewCorps);
+      const a = this.actors.find((it) => it.id === actorId && it.faction === 'player' && it.role === 'player_army' && !it.deployedInCombatId && !it.campaignId);
+      if (!a) return { ok: false, msg: '未选中己方在野分队。' };
+      if (a.alliedDeployment) return { ok: false, msg: '盟友援军须整队行动。' };
+      if (a.isPatrolGuard) return { ok: false, msg: '常驻巡逻卫队须整体行动，不可拆队。' };
+      if (this.isActorInCombat(a.id)) return { ok: false, msg: '交战中的分队不可直接拆队。' };
+      if ((a.hp || 0) < 12) return { ok: false, msg: `兵力不足 12 人（当前 ${a.hp} 人），难以对半分兵。` };
+      const secondHp = Math.floor(a.hp / 2);
+      const firstHp = a.hp - secondHp;
+      a.hp = firstHp;
+      a.maxHp = Math.max(firstHp, a.maxHp || firstHp);
+      const splitId = `army_split_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}`;
+      const baseName = a.name.replace(/·[甲乙两分偏]+队$/, '');
+      const targetCorpsId = makeNewCorps ? this._nextFreeLevyCorpsId() : this._getDefaultCorpsIdForActor(a);
+      const targetLid = makeNewCorps ? null : (this.corpsLeaders[targetCorpsId] ?? a.leaderId ?? null);
+      if (makeNewCorps) this.corpsLeaders[targetCorpsId] = null;
+      const splitUnit = {
+        ...JSON.parse(JSON.stringify(a)),
+        id: splitId,
+        name: `${baseName}·分队`,
+        hp: secondHp,
+        maxHp: secondHp,
+        corpsId: targetCorpsId,
+        leaderId: targetLid,
+        originSettlementId: a.originSettlementId || a.sourceSettlementId || 'player_main',
+        sourceSettlementId: a.sourceSettlementId ? `${a.sourceSettlementId}_split` : 'player_split',
+        levyKind: 'split',
+        path: [],
+        stepProgress: 0,
+        targetAttackSettlementId: null,
+        interceptTargetId: null,
+      };
+      if (makeNewCorps) {
+        const oldLid = this.corpsLeaders[this._getDefaultCorpsIdForActor(a)] ?? a.leaderId ?? null;
+        this._recalcUnitMoraleForLeaderChange(splitUnit, oldLid, null);
+      }
+      this.actors.push(splitUnit);
+      this.selectedActorId = a.id;
+      this.sim.pushEvent(`【✂ 分兵拆队】${a.name}（${firstHp + secondHp}人）对半拆分为两支独立偏师（${firstHp}人 + ${secondHp}人）${makeNewCorps ? '并新编为独立军团（将领槽空）' : ''}！`);
+      this.audio?.play('march');
+      return { ok: true, primary: a, splitUnit };
+    }
+
+    moveUnitToCorps(actorId, targetCorpsId = 'NEW') {
+      const a = this.actors.find((it) => it.id === actorId && it.faction === 'player' && it.role === 'player_army');
+      if (!a) return { ok: false, msg: '无效军团分队。' };
+      if (this.isActorInCombat(a.id) || a.deployedInCombatId) return { ok: false, msg: '交战中的分队休战后方可改隶军团。' };
+      const oldCid = this._getDefaultCorpsIdForActor(a);
+      if (a.isPatrolGuard) {
+        if (targetCorpsId === 'corps_patrol' || targetCorpsId === 'INDEPENDENT') {
+          if (oldCid === 'corps_patrol' && a.patrolMode === 'campaign') return { ok: true, corpsId: 'corps_patrol' };
+          return this.setPatrolGuardMode('campaign', { targetCorpsId: 'INDEPENDENT' });
+        }
+        const nextCidPat = (!targetCorpsId || targetCorpsId === 'NEW')
+          ? (this._findDefaultLevyCorpsId() || 'corps_patrol')
+          : this._resolveCorpsIdFromCmdOrId(targetCorpsId);
+        if (nextCidPat === oldCid && a.patrolMode === 'campaign') return { ok: true, corpsId: nextCidPat };
+        return this.setPatrolGuardMode('campaign', { targetCorpsId: nextCidPat });
+      }
+      const nextCid = (!targetCorpsId || targetCorpsId === 'NEW') ? this._nextFreeLevyCorpsId() : this._resolveCorpsIdFromCmdOrId(targetCorpsId);
+      if (nextCid === 'corps_patrol') return { ok: false, msg: '不可将征召兵调入独立常驻巡逻卫队。' };
+      if (nextCid === oldCid) return { ok: true, corpsId: nextCid };
+      const oldLid = this.corpsLeaders[oldCid] ?? a.leaderId ?? null;
+      const newLid = this.corpsLeaders[nextCid] ?? null;
+      this.corpsLeaders[nextCid] = newLid;
+      a.corpsId = nextCid;
+      this._recalcUnitMoraleForLeaderChange(a, oldLid, newLid);
+      this._vacateCorpsLeaderIfEmpty(oldCid);
+      this.sim.pushEvent(`【改隶编组】将【${a.name}】调拨至【${this.getCorpsDefaultName(nextCid)}】麾下（士气上限 ${a.maxMorale}）。`);
+      this.audio?.play('policy');
+      return { ok: true, corpsId: nextCid };
+    }
+
+    assignArmyCommander(actorId, targetCmdId) {
+      return this.moveUnitToCorps(actorId, targetCmdId);
+    }
+
+    /**
+     * 林野/山地掩体设伏 BUFF：仅密林、丘陵、山麓、险隘等有掩体地形可开启（纯开阔平地无掩体不可设伏）；
+     * 持续 15 日，一旦移动将在 2 日内快速消散，步入开阔平地则立即失效。
+     */
+    activateAmbush() {
+      const playerArmy = (this.selectedActorId
+        ? this.actors.find((a) => a.id === this.selectedActorId && a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0)
+        : null) || this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0);
+      const st = this.sim.getAmbushStatus(playerArmy);
+      if (!st.ok) {
+        return { ok: false, msg: st.label };
+      }
+      const curP = this.sim.provById.get(playerArmy.provId);
+      playerArmy.ambush = true;
+      playerArmy.ambushDaysLeft = 15;
+      playerArmy.ambushMoving = false;
+      this.sim.ambushCooldownDays = 18;
+      this.sim.pushEvent(`【依托掩体设伏】${playerArmy.name} 于【${curP.name}（${this.sim.getAmbushTerrainDesc(curP)}）】敛兵隐蔽（持续 15 日；移动后 2 日内快速消散）。`);
+      this.audio?.play('policy');
+      return { ok: true, msg: '已依托掩体设伏（持续15日，移动后2日内快速消散）' };
+    }
+
+
+    _pickRefugeeFoundingSite(actorId, origin = null, actor = null, blocked = new Set()) {
+      const sim = this.sim;
+      if (!sim.getSettlementCapacity(actorId).canFound) return null;
+      const index = sim._getTerritoryIndex();
+      const radius = actor ? this.sim.bfsGraphDist([origin], true, 15) : null;
+      const reachable = new Set(origin == null ? [] : [origin]);
+      if (origin != null) {
+        const queue = [origin];
+        for (let i = 0; i < queue.length; i++) {
+          for (const edge of sim.provById.get(queue[i])?.neighbors || []) {
+            const p = sim.provById.get(edge.id);
+            if (reachable.has(edge.id) || (radius && !radius.has(edge.id)) || blocked.has(edge.id) ||
+                !p?.passable || p.isFloodedNow ||
+                (edge.crossing === 'river' && !sim.hasBridgeBetween(queue[i], edge.id))) continue;
+            queue.push(edge.id);
+            reachable.add(edge.id);
+          }
+        }
+      }
+      const opts = { index, main: false, reservationId: actorId, capacityChecked: true };
+      const predefined = sim.settlements.filter((s) => s.is_reserved_slot).map((s) => s.anchor_id);
+      const predefinedIds = new Set(predefined);
+      const search = (anchorId, requireWater) => {
+        if ((origin != null && !reachable.has(anchorId)) || blocked.has(anchorId) || sim.provById.get(anchorId)?.isFloodedNow) return null;
+        const plan = sim.previewSettlementFounding(anchorId, requireWater, opts);
+        if (!plan.ok) return null;
+        const path = origin == null || origin === anchorId ? []
+          : this.findPathAStar(origin, anchorId, false, { avoidTiles: blocked, strictAvoid: true, avoidGoalToo: true });
+        if (origin != null && origin !== anchorId && !path.length) return null;
+        if (actor && !this._canFinanceRefugeeVillage(actor, this._estimateActorEtaDays({ ...actor, path, stepProgress: 0 }))) return null;
+        return { plan, path };
+      };
+      for (const id of predefined) {
+        const result = search(id, true);
+        if (result) return result;
+      }
+      const candidates = origin == null ? sim.provById.keys() : reachable;
+      for (const id of candidates) {
+        if (predefinedIds.has(id) || index.occupied.has(id)) continue;
+        const result = search(id, true);
+        if (result) return result;
+      }
+      return null;
+    }
+
+
+    _restoreRefugeeTerritories() {
+      this.sim.refugeeTerritoryPlans.clear();
+      for (const a of this.actors) {
+        if (a.role !== 'refugee' || a.hp <= 0) continue;
+        this._ensureRefugeeProvisions(a);
+        if (a.refugeeMode !== 'wild_settle') continue;
+        if (this._canFinanceRefugeeVillage(a, 0) && a.territoryPlan?.anchorId === a.targetSlotId &&
+            this.sim.reserveRefugeeTerritory(a.id, a.territoryPlan)) {
+          a.territoryPlan = this.sim.refugeeTerritoryPlans.get(a.id);
+        } else {
+          this._leaveRefugeesStranded(a);
+        }
+      }
+    }
+
+    spawnRefugeeBand({ foundingParty = false } = {}) {
+      if (!foundingParty) {
+        const entry = [...this.sim.provById.values()].find((p) => p.kind === 'border_exit' && p.passable && !p.isFloodedNow)
+          || [...this.sim.provById.values()].find((p) => p.is_official_road && p.passable && !p.isFloodedNow);
+        return entry ? this.spawnNpcCrisisRefugee({ anchorId: entry.id, households: 12, sourceName: '入晋流民' }) : null;
+      }
+      const id = 'ref_' + Date.now().toString(36) + '_' + this.sim.random().toString(36).slice(2, 7);
+      const site = this._pickRefugeeFoundingSite(id);
+      if (!site || !this.sim.reserveRefugeeTerritory(id, site.plan)) return null;
+      const anchor = site.plan.anchorId;
+      const start = [...this.sim.bfsGraphDist([anchor], false, 3)].find(([tileId, distance]) =>
+        distance === 3 && this.findPathAStar(tileId, anchor, false).length > 0)?.[0] || anchor;
+      const a = this._makeRefugeeActor(id, start, 12, '入晋流民', null, { rations: 24, cash: 10 });
+      a.path = this.findPathAStar(start, anchor, false);
+      this._updateActorFacing(a);
+      a.refugeeMode = 'wild_settle';
+      a.targetSlotId = site.plan.anchorId;
+      a.territoryPlan = this.sim.refugeeTerritoryPlans.get(id);
+      this.actors.push(a);
+      return a;
+    }
+
+    _getRefugeeDailyStep(prov) {
+      const terrain = this.sim.keyIndex[prov?.combat_terrain_key];
+      const speed = Math.max(0.15, Number(terrain?.['移速倍率']) || 1);
+      return 0.45 * speed * (prov?.is_official_road ? 1.35 : 1) * REFUGEE_SPEED_MULT;
+    }
+
+    _getRefugeeAsylumStock(s, sourceId) {
+      const sim = this.sim;
+      if (!s || s.id === sourceId || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') return null;
+      const anchor = sim.provById.get(s.anchor_id);
+      if (!anchor?.passable || anchor.isFloodedNow) return null;
+      const isPlayer = s.id === sim.playerSettlementId;
+      if (isPlayer ? !sim.canPlayerAcceptRefugeeCandidate().ok
+        : s.owner === 'player' || s.owner === 'player_bandit' || sim.isSettlementHostile(s) ||
+          (s.households || 0) >= sim.getSettlementPopCap(s)) return null;
+      const stock = isPlayer ? sim.resources : sim.ensureSettlementStock(s);
+      return stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40 ? stock : null;
+    }
+
+    _getRefugeePaidMeans(a, eta = 0) {
+      return {
+        wealthPerHousehold: a.refugeeCohorts?.length ? Math.min(...a.refugeeCohorts.map((group) => group.cash)) : 0,
+        grainPerHousehold: Math.max(0, a.refugeeRationDays - eta) / 10,
+      };
+    }
+
+    _canUseRefugeeAsylum(a, s, eta) {
+      if (eta > a.refugeeRationDays) return false;
+      if (s.id !== this.sim.playerSettlementId || this.sim.refugeePolicy !== 'paid_free') return true;
+      const funds = this._getRefugeePaidMeans(a, eta);
+      return funds.wealthPerHousehold >= 2 && funds.grainPerHousehold >= 0.2;
+    }
+
+    _pickRefugeeAsylumTarget(a, blocked, excludedId = null, opts = null) {
+      const hasFiniteRations = Number.isFinite(a.refugeeRationDays);
+      if (hasFiniteRations && a.refugeeRationDays < 0) return null;
+      const maxRationHops = hasFiniteRations ? Math.floor(a.refugeeRationDays) : Infinity;
+      const anyMatch = Boolean(opts?.anyMatch);
+      const prefiltered = opts?.prefiltered || null;
+
+      if (maxRationHops === 0) {
+        let best = null;
+        if (prefiltered) {
+          for (let i = 0; i < prefiltered.length; i++) {
+            const { s, stock } = prefiltered[i];
+            if (s.anchor_id !== a.provId || s.id === excludedId || blocked?.has(s.anchor_id)) continue;
+            if (!this._canUseRefugeeAsylum(a, s, 0)) continue;
+            if (anyMatch) return { settlement: s, path: [], stepProgress: 0, eta: 0, score: 0 };
+            const score = stock.grain * 3 + stock.salt * 2 + Number(stock.wealth);
+            if (!best || score > best.score || (score === best.score && (0 < best.eta ||
+                (0 === best.eta && s.id < best.settlement.id)))) {
+              best = { settlement: s, path: [], stepProgress: 0, eta: 0, score };
+            }
+          }
+        } else {
+          for (const s of this.sim.settlements) {
+            if (s.anchor_id !== a.provId || s.id === excludedId || blocked?.has(s.anchor_id)) continue;
+            const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId);
+            if (!stock || !this._canUseRefugeeAsylum(a, s, 0)) continue;
+            if (anyMatch) return { settlement: s, path: [], stepProgress: 0, eta: 0, score: 0 };
+            const score = stock.grain * 3 + stock.salt * 2 + Number(stock.wealth);
+            if (!best || score > best.score || (score === best.score && (0 < best.eta ||
+                (0 === best.eta && s.id < best.settlement.id)))) {
+              best = { settlement: s, path: [], stepProgress: 0, eta: 0, score };
+            }
+          }
+        }
+        return best;
+      }
+
+      let candidates;
+      if (prefiltered) {
+        candidates = prefiltered;
+      } else {
+        const conn = this.sim.getDryConnectivity?.() || null;
+        const startComp = (conn && Number.isInteger(a.provId) && a.provId >= 0 && a.provId < conn.footId.length)
+          ? conn.footId[a.provId]
+          : -1;
+        candidates = [];
+        for (const s of this.sim.settlements) {
+          if (s.id === excludedId || blocked?.has(s.anchor_id)) continue;
+          if (startComp >= 0 && Number.isInteger(s.anchor_id) && s.anchor_id >= 0 && s.anchor_id < conn.footId.length
+              && conn.footId[s.anchor_id] !== startComp) {
+            continue;
+          }
+          const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId);
+          if (!stock || !this._canUseRefugeeAsylum(a, s, 0)) continue;
+          candidates.push({ s, stock });
+        }
+      }
+      if (candidates.length === 0) return null;
+
+      let stampRes = null;
+      let nearbyFallback = null;
+      if (Number.isInteger(a.provId) && a.provId >= 0 && this._ensureEvacBuffers() && a.provId <= this._evacMaxId) {
+        stampRes = maxRationHops <= 15
+          ? this._bfsDryUnblockedStamp(a.provId, maxRationHops, blocked)
+          : this._bfsAllowRiverStamp(a.provId, 15);
+      } else {
+        nearbyFallback = this.sim.bfsGraphDist([a.provId], true, 15);
+      }
+
+      let best = null;
+      for (let i = 0; i < candidates.length; i++) {
+        const { s, stock } = candidates[i];
+        if (prefiltered && (s.id === excludedId || blocked?.has(s.anchor_id))) continue;
+        if (stampRes) {
+          if (s.anchor_id < 0 || s.anchor_id > this._evacMaxId || stampRes.evacStamp[s.anchor_id] !== stampRes.stamp) continue;
+        } else if (!nearbyFallback.has(s.anchor_id)) {
+          continue;
+        }
+        const path = this.findPathAStar(a.provId, s.anchor_id, false, { avoidTiles: blocked, strictAvoid: true, avoidGoalToo: true });
+        if (a.provId !== s.anchor_id && !path.length) continue;
+        const stepProgress = path[0] === a.path?.[0] ? a.stepProgress : 0;
+        const eta = this._estimateActorEtaDays({ ...a, path, stepProgress });
+        if (!this._canUseRefugeeAsylum(a, s, eta)) continue;
+        if (anyMatch) return { settlement: s, path, stepProgress, eta, score: 0 };
+        const score = stock.grain * 3 + stock.salt * 2 + Number(stock.wealth);
+        if (!best || score > best.score || (score === best.score && (eta < best.eta ||
+            (eta === best.eta && s.id < best.settlement.id)))) {
+          best = { settlement: s, path, stepProgress, eta, score };
+        }
+      }
+      return best;
+    }
+
+    _leaveRefugeesStranded(a) {
+      this.sim.releaseRefugeeTerritory(a.id);
+      a.refugeeMode = 'stranded';
+      a.asylumSettlementId = null;
+      a.targetSlotId = null;
+      a.territoryPlan = null;
+      a.path = [];
+      a.stepProgress = 0;
+    }
+
+    _canFinanceRefugeeVillage(a, eta) {
+      return a.households >= 5 && a.refugeeCohorts.every((group) => group.cash >= 6 && group.rations - eta >= 14);
+    }
+
+    _planRefugeeTravel(a, blocked, excludedId = null) {
+      const host = this._pickRefugeeAsylumTarget(a, blocked, excludedId);
+      const next = !host && this._canFinanceRefugeeVillage(a, 0)
+        ? this._pickRefugeeFoundingSite(a.id, a.provId, a, blocked) : null;
+      this._leaveRefugeesStranded(a);
+      if (host) {
+        a.refugeeMode = 'asylum';
+        a.asylumSettlementId = host.settlement.id;
+        a.targetSlotId = host.settlement.anchor_id;
+        a.stepProgress = host.stepProgress || 0;
+        a.path = host.path;
+        this._updateActorFacing(a);
+      } else if (next && this.sim.reserveRefugeeTerritory(a.id, next.plan)) {
+        a.refugeeMode = 'wild_settle';
+        a.targetSlotId = next.plan.anchorId;
+        a.territoryPlan = this.sim.refugeeTerritoryPlans.get(a.id);
+        a.path = next.path;
+        this._updateActorFacing(a);
+      }
+      return a.refugeeMode !== 'stranded';
+    }
+
+    _isOpenRefugeePath(a, blocked) {
+      if (blocked.has(a.targetSlotId)) return false;
+      if (a.provId === a.targetSlotId) return Boolean(this.sim.provById.get(a.provId)?.passable &&
+        !this.sim.provById.get(a.provId).isFloodedNow);
+      if (!a.path?.length || a.path[a.path.length - 1] !== a.targetSlotId) return false;
+      let from = a.provId;
+      for (const to of a.path) {
+        if (blocked.has(to) || !this._canCrossDryEdge(from, to)) return false;
+        from = to;
+      }
+      return true;
+    }
+
+    _canCrossDryEdge(from, to) {
+      const edge = this.sim.provById.get(from)?.neighbors?.find((neighbor) => neighbor.id === to);
+      const next = this.sim.provById.get(to);
+      return Boolean(edge && next?.passable && !next.isFloodedNow &&
+        (edge.crossing !== 'river' || this.sim.hasBridgeBetween(from, to)));
+    }
+
+    _syncRefugeeCohorts(a) {
+      a.households = a.refugeeCohorts.reduce((sum, group) => sum + group.households, 0);
+      a.hp = a.maxHp = a.households;
+      a.refugeeRationDays = a.households
+        ? Number(Math.min(...a.refugeeCohorts.map((group) => group.rations)).toFixed(2))
+        : 0;
+      a.refugeeDistressDays = a.households
+        ? Math.max(...a.refugeeCohorts.map((group) => group.distressDays || 0))
+        : 0;
+      a.name = `流民队（${a.households}户）`;
+    }
+
+    _ensureRefugeeProvisions(a) {
+      const today = this.sim.totalDays;
+      if (Array.isArray(a.refugeeCohorts)) {
+        for (const group of a.refugeeCohorts) {
+          group.rations = Math.max(0, Number(group.rations) || 0);
+          group.cash = Math.max(0, Number(group.cash) || 0);
+          group.distressDays = Math.max(0, Math.floor(Number(group.distressDays) || 0));
+          group.lastDistressDay = Number.isFinite(group.lastDistressDay) ? group.lastDistressDay : null;
+        }
+        if (!Number.isFinite(a.lastRationDay)) a.lastRationDay = today;
+        this._syncRefugeeCohorts(a);
+        return;
+      }
+      a.refugeeCohorts = [{
+        households: a.households || a.hp || 1,
+        departedDay: today,
+        rations: a.refugeeRationDays ?? LEGACY_REFUGEE_RATION_DAYS,
+        cash: 0,
+        distressDays: 0,
+        lastDistressDay: null,
+      }];
+      a.lastRationDay = today;
+      this._syncRefugeeCohorts(a);
+    }
+
+    _makeRefugeeActor(id, start, households, sourceName, sourceId, provisions) {
+      const today = this.sim.totalDays;
+      const a = {
+        id, faction: 'neutral', role: 'refugee', refugeeMode: 'stranded', provId: start,
+        sourceName, sourceSettlementId: sourceId, lastRationDay: today,
+        refugeeCohorts: [{
+          households,
+          departedDay: today,
+          rations: provisions.rations,
+          cash: provisions.cash,
+          distressDays: Math.max(0, Math.floor(Number(provisions?.distressDays) || 0)),
+          lastDistressDay: null,
+        }],
+        unitKey: 'unit_militia_wood', spriteType: 'actor_refugee', morale: 45, maxMorale: 45,
+        chariot: false, ambush: false, facing: 1, path: [], stepProgress: 0,
+      };
+      this._syncRefugeeCohorts(a);
+      return a;
+    }
+
+    spawnNpcCrisisRefugee(info) {
+      if (!info || !this.sim.provById.get(info.anchorId)?.passable) return null;
+      const households = Math.max(1, Math.round(info.households || 3));
+      const roll = this.sim.random();
+      const provisions = info.provisions || (roll < 0.78 ? { rations: 7, cash: Math.floor(this.sim.random() * 2) }
+        : roll < 0.95 ? { rations: 10 + Math.floor(this.sim.random() * 5), cash: 2 + Math.floor(this.sim.random() * 4) }
+          : { rations: 18 + Math.floor(this.sim.random() * 7), cash: 6 + Math.floor(this.sim.random() * 5) });
+      const sourceId = info.sourceId || this.sim.provById.get(info.anchorId)?.settlement_id || null;
+      const id = `ref_npc_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 7)}`;
+      const a = this._makeRefugeeActor(id, info.anchorId, households, info.sourceName || info.villageName || '邻村', sourceId, provisions);
+      const blocked = this._getHostileRedZoneTiles();
+      this.actors.push(a);
+      const originProv = this.sim.provById.get(info.anchorId);
+      const inFlood = Boolean(originProv?.isFloodedNow);
+      if (!inFlood) {
+        this._planRefugeeTravel(a, blocked);
+      }
+      if (inFlood || ((this.sim.floodActive || this.sim.floodPeakActive) && a.refugeeMode === 'stranded')) {
+        const safeId = this._findNearestFloodSafeTile(a.provId, { forRefugee: true, blocked, probeActor: a });
+        if (safeId && safeId !== a.provId) {
+          a.provId = safeId;
+          a.path = [];
+          a.stepProgress = 0;
+        }
+        this._planRefugeeTravel(a, blocked);
+      }
+      if (a.refugeeMode === 'asylum') {
+        const host = this.sim.settlementById.get(a.asylumSettlementId);
+        this.sim.pushEvent(`【饥民投奔】${a.sourceName} ${households} 户携 ${a.refugeeRationDays} 日口粮，赴【${host.name}】投附。`);
+      } else if (a.refugeeMode === 'wild_settle') {
+        this.sim.pushEvent(`【流民垦荒】${a.sourceName} ${households} 户携资赴荒地立社。`);
+      }
+      return a;
+    }
+
+    _spendRefugeeRation(a, days) {
+      if (!days) return;
+      for (const group of a.refugeeCohorts) group.rations = Math.max(0, group.rations - days);
+      this._syncRefugeeCohorts(a);
+    }
+
+    _isRefugeeFloodCutOff(a, blocked) {
+      if (!this.sim.floodActive && !this.sim.floodPeakActive) return false;
+      if (this._canFinanceRefugeeVillage(a, 0)) return true;
+      const nearby = this.sim.bfsGraphDist([a.provId], true, 18);
+      for (const s of this.sim.settlements) {
+        if (!s || s.id === a.sourceSettlementId || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') continue;
+        if (blocked?.has(s.anchor_id) || !nearby.has(s.anchor_id)) continue;
+        const anchor = this.sim.provById.get(s.anchor_id);
+        if (!anchor?.passable) continue;
+        const isPlayer = s.id === this.sim.playerSettlementId;
+        if (isPlayer) {
+          if (!this.sim.canPlayerAcceptRefugeeCandidate().ok) continue;
+        } else if (s.owner === 'player' || s.owner === 'player_bandit' || this.sim.isSettlementHostile(s) ||
+          (s.households || 0) >= this.sim.getSettlementPopCap(s)) {
+          continue;
+        }
+        const stock = isPlayer ? this.sim.resources : this.sim.ensureSettlementStock(s);
+        if (stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40) return true;
+      }
+      return false;
+    }
+
+    _updateRefugeeDistress(a, today, { frozen = false } = {}) {
+      for (const group of a.refugeeCohorts) {
+        if (frozen) {
+          group.lastDistressDay = today;
+          continue;
+        }
+        if ((group.rations || 0) > 0 || a.refugeeMode !== 'stranded') {
+          group.distressDays = 0;
+          group.lastDistressDay = today;
+        } else if (group.lastDistressDay !== today) {
+          group.distressDays = (group.distressDays || 0) + 1;
+          group.lastDistressDay = today;
+        }
+      }
+      this._syncRefugeeCohorts(a);
+    }
+
+    _prepareRefugeeDay(a) {
+      this._ensureRefugeeProvisions(a);
+      const today = this.sim.totalDays;
+      const elapsed = Math.max(0, today - a.lastRationDay);
+      const blocked = this._getHostileRedZoneTiles();
+      const curProv = this.sim.provById.get(a.provId);
+      if (curProv?.isFloodedNow) {
+        const safeId = this._findNearestFloodSafeTile(a.provId, { forRefugee: true, blocked, probeActor: a });
+        if (safeId && safeId !== a.provId) {
+          a.provId = safeId;
+          a.path = [];
+          a.stepProgress = 0;
+        }
+      }
+      const isFloodNow = Boolean(this.sim.floodActive || this.sim.floodPeakActive);
+      if (!isFloodNow) {
+        a.floodDelayed = false;
+        this._spendRefugeeRation(a, Math.max(0, elapsed - 1));
+      }
+      const host = this.sim.settlementById.get(a.asylumSettlementId);
+      const eta = this._estimateActorEtaDays(a);
+      const valid = this._isOpenRefugeePath(a, blocked) &&
+        (a.refugeeMode === 'asylum'
+          ? this._getRefugeeAsylumStock(host, a.sourceSettlementId) && this._canUseRefugeeAsylum(a, host, eta)
+          : a.refugeeMode === 'wild_settle' && this._canFinanceRefugeeVillage(a, eta));
+      const connVer = this.sim.getPassabilityVersion?.() ?? 0;
+      const onCd = isFloodNow && a.refugeeMode === 'stranded'
+        && (a.pathBlockedUntilDay || 0) > today
+        && a.pathBlockedConnVer === connVer;
+      if (!valid && !onCd) {
+        this._planRefugeeTravel(a, blocked);
+        if (isFloodNow && a.refugeeMode === 'stranded') {
+          a.pathBlockedUntilDay = today + FLOOD_PATH_RETRY_DAYS;
+          a.pathBlockedConnVer = connVer;
+        } else {
+          a.pathBlockedUntilDay = 0;
+        }
+      }
+      if (isFloodNow) {
+        const floodDelayed = a.refugeeMode === 'stranded' && this._isRefugeeFloodCutOff(a, blocked);
+        a.floodDelayed = floodDelayed;
+        if (floodDelayed) {
+          if (elapsed > 0) {
+            for (const group of a.refugeeCohorts) group.departedDay += elapsed;
+            a.lastRationDay = today;
+          }
+          this._updateRefugeeDistress(a, today, { frozen: true });
+          return elapsed > 0 || a.provId === a.targetSlotId;
+        }
+        this._spendRefugeeRation(a, Math.max(0, elapsed - 1));
+      }
+      if (elapsed > 0) {
+        this._spendRefugeeRation(a, 1);
+        a.lastRationDay = today;
+      }
+      this._updateRefugeeDistress(a, today, { frozen: false });
+      return elapsed > 0 || a.provId === a.targetSlotId;
+    }
+
+    _takeRefugeeHouseholds(a, capacity, eligible = () => true) {
+      let taken = 0;
+      for (const group of a.refugeeCohorts) {
+        if (taken >= capacity || !eligible(group)) continue;
+        const count = Math.min(group.households, capacity - taken);
+        group.households -= count;
+        taken += count;
+      }
+      a.refugeeCohorts = a.refugeeCohorts.filter((group) => group.households > 0);
+      this._syncRefugeeCohorts(a);
+      return taken;
+    }
+
+    _finishRefugeeArrival(a) {
+      const sim = this.sim;
+      if (a.refugeeMode === 'asylum') {
+        const s = sim.settlementById.get(a.asylumSettlementId);
+        let accepted = 0;
+        if (this._getRefugeeAsylumStock(s, a.sourceSettlementId)) {
+          if (s.id === sim.playerSettlementId) {
+            const reception = sim.evaluatePlayerRefugeeReception(a.households, this._getRefugeePaidMeans(a));
+            if (reception.accept) {
+              accepted = sim.addPlayerHouseholdsCapped(reception.role, reception.gainHh);
+              if (accepted > 0) {
+                if (reception.mode === 'paid_free') {
+                  sim.resources.grain = Number((sim.resources.grain + accepted * 0.2).toFixed(2));
+                  sim.resources.wealth += accepted * 2;
+                }
+                sim.stability = Math.max(0, Math.min(100, sim.stability + reception.stabDelta));
+                if (reception.presDelta) sim.applyPrestigeDelta(reception.presDelta, 'small');
+              }
+            }
+          } else {
+            accepted = Math.min(a.households, Math.max(0, sim.getSettlementPopCap(s) - s.households));
+            s.households += accepted;
+          }
+        }
+        if (accepted > 0) {
+          this._takeRefugeeHouseholds(a, accepted);
+          sim.pushEvent(`【流民入籍】${a.sourceName}流民 ${accepted} 户于【${s.name}】安身。`);
+          if (!a.households) {
+            this._removeActor(a.id);
+            return;
+          }
+        }
+        this._planRefugeeTravel(a, this._getHostileRedZoneTiles(), s?.id);
+      } else if (a.refugeeMode === 'wild_settle') {
+        const tile = sim.provById.get(a.provId);
+        if (tile?.passable && !tile.isFloodedNow && this._canFinanceRefugeeVillage(a, 0)) {
+          const grain = a.refugeeCohorts.reduce((sum, group) => sum + group.rations * group.households, 0) / 10;
+          const wealth = a.refugeeCohorts.reduce((sum, group) => sum + (group.cash - 6) * group.households, 0);
+          const founded = sim.foundSettlement(a.provId, 'neutral', null, undefined, {
+            requireWater: true, customHouseholds: a.households, reservationId: a.id,
+            initialStock: { grain, wealth, salt: 0, wood: 0, copper: 0 },
+          });
+          if (founded) {
+            this._removeActor(a.id);
+            this.audio?.play('found');
+            return;
+          }
+        }
+        this._planRefugeeTravel(a, this._getHostileRedZoneTiles());
+      }
+    }
+
+    _areStrandedGroupsAdjacent(a, b) {
+      return a.provId === b.provId || this._canCrossDryEdge(a.provId, b.provId);
+    }
+
+    _settleStrandedRefugees() {
+      const today = this.sim.totalDays;
+      const groups = this.actors.filter((a) => a.role === 'refugee' && a.hp > 0 && a.refugeeCohorts);
+      const bands = this.actors.filter((a) => a.role === 'roaming_bandit' && a.hp > 0 && !this.isActorInCombat(a.id));
+      const destitute = (group) => group.cash < 6;
+      const isDistressReady = (group) => (group.rations || 0) <= 0 && (group.distressDays || 0) >= 7;
+      for (const a of groups) {
+        this._ensureRefugeeProvisions(a);
+        if (a.refugeeMode !== 'stranded' || a.floodDelayed) continue;
+        const band = bands.find((b) => b.banditHouseholds < 15 && this._areStrandedGroupsAdjacent(a, b));
+        if (band) {
+          const joined = this._takeRefugeeHouseholds(a, 15 - band.banditHouseholds, isDistressReady);
+          if (joined > 0) {
+            band.banditHouseholds += joined;
+            band.hp += joined * 2;
+            band.maxHp = band.banditHouseholds * 2;
+            this.sim.pushEvent(`【流民落草】${joined} 户流民加入【${band.name}】，现有 ${band.hp} 人。`);
+          }
+        }
+      }
+      const isolated = groups.filter((a) => a.refugeeMode === 'stranded' && !a.floodDelayed && a.households > 0 &&
+        a.refugeeCohorts.every(destitute));
+      for (const a of isolated) {
+        if (!a.households) continue;
+        for (const b of isolated) {
+          if (a === b || !b.households || !this._areStrandedGroupsAdjacent(a, b) ||
+              a.households + b.households > 20) continue;
+          a.refugeeCohorts.push(...b.refugeeCohorts);
+          b.refugeeCohorts = [];
+          this._syncRefugeeCohorts(a);
+          this._syncRefugeeCohorts(b);
+        }
+        if (a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0) >= 5) {
+          this._takeRefugeeHouseholds(a, 5, isDistressReady);
+          this._spawnRoamingBandit(a.provId, today);
+        }
+      }
+      for (const a of groups) {
+        if (!a.households) {
+          this._removeActor(a.id);
+          continue;
+        }
+        if (a.floodDelayed) continue;
+        const starved = this._takeRefugeeHouseholds(a, a.households, isDistressReady);
+        if (starved) this.sim.pushEvent(`【流民粮绝】${starved} 户流民未能安身，断粮而亡。`);
+        if (!a.households) this._removeActor(a.id);
+      }
+    }
+
+    _getPlayerReliefDepots() {
+      const depots = [];
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (ps && !ps.is_reserved_slot) depots.push(ps);
+      for (const s of this.sim.settlements || []) {
+        if (s && s.id !== ps?.id && this.sim.isDirectPlayerSubject(s)) {
+          depots.push(s);
+        }
+      }
+      return depots;
+    }
+
+    _getRefugeeReliefDepot(actor, blocked = null) {
+      if (!actor || actor.role !== 'refugee' || (actor.hp ?? 0) <= 0 || (actor.households ?? 0) <= 0) return null;
+      if (!this.sim.isVisible(actor.provId)) return null;
+      const targetProv = this.sim.provById.get(actor.provId);
+      if (!targetProv?.passable || targetProv.isFloodedNow) return null;
+      const redTiles = blocked || this._getHostileRedZoneTiles();
+      if (redTiles.has(actor.provId)) return null;
+
+      let best = null;
+      for (const s of this._getPlayerReliefDepots()) {
+        const ap = this.sim.provById.get(s.anchor_id);
+        if (!ap?.passable || ap.isFloodedNow || redTiles.has(ap.id)) continue;
+        let steps = null;
+        if (ap.id === actor.provId) {
+          steps = 0;
+        } else {
+          const dist = new Map([[ap.id, 0]]);
+          const queue = [ap.id];
+          for (let i = 0; i < queue.length; i++) {
+            const cur = queue[i];
+            const d = dist.get(cur);
+            if (d >= 3) continue;
+            for (const nb of this.sim.provById.get(cur)?.neighbors || []) {
+              if (dist.has(nb.id) || redTiles.has(nb.id) || !this._canCrossDryEdge(cur, nb.id)) continue;
+              const nextDist = d + 1;
+              if (nb.id === actor.provId) {
+                steps = nextDist;
+                break;
+              }
+              dist.set(nb.id, nextDist);
+              queue.push(nb.id);
+            }
+            if (steps !== null) break;
+          }
+        }
+        if (steps === null || steps > 3) continue;
+        const cand = {
+          settlementId: s.id,
+          name: s.name,
+          isMain: s.id === this.sim.playerSettlementId,
+          steps,
+        };
+        if (
+          !best
+          || cand.steps < best.steps
+          || (cand.steps === best.steps && cand.isMain !== best.isMain && cand.isMain)
+          || (cand.steps === best.steps && cand.isMain === best.isMain && String(cand.settlementId).localeCompare(String(best.settlementId)) < 0)
+        ) {
+          best = cand;
+        }
+      }
+      return best;
+    }
+
+    _simulateRefugeeReliefDistribution(cohorts, grainAmount = 0) {
+      const capDays = 7;
+      const list = (cohorts || []).map((g) => ({
+        households: Math.max(0, Number(g.households) || 0),
+        rations: Math.max(0, Number(g.rations) || 0),
+      }));
+      const totalDeficitHhDays = list.reduce(
+        (sum, g) => sum + Math.max(0, capDays - g.rations) * g.households,
+        0
+      );
+      const maxNeededGrain = totalDeficitHhDays > 1e-6 ? Math.ceil(totalDeficitHhDays / 10) : 0;
+      const beforeMinDays = list.length ? Number(Math.min(...list.map((g) => g.rations)).toFixed(2)) : 0;
+      let budget = Math.max(0, Number(grainAmount) || 0) * 10;
+      while (budget > 1e-6) {
+        const needy = list.filter((g) => g.households > 0 && g.rations < capDays - 1e-6);
+        if (!needy.length) break;
+        const minR = Math.min(...needy.map((g) => g.rations));
+        const higher = needy.filter((g) => g.rations > minR + 1e-6).map((g) => g.rations);
+        const nextR = higher.length ? Math.min(capDays, ...higher) : capDays;
+        const floorGroup = needy.filter((g) => g.rations <= minR + 1e-6);
+        const hhSum = floorGroup.reduce((s, g) => s + g.households, 0);
+        if (hhSum <= 0) break;
+        const needToNext = (nextR - minR) * hhSum;
+        if (budget >= needToNext - 1e-6) {
+          for (const g of floorGroup) g.rations = nextR;
+          budget = Math.max(0, budget - needToNext);
+        } else {
+          const delta = budget / hhSum;
+          for (const g of floorGroup) g.rations = Math.min(capDays, g.rations + delta);
+          budget = 0;
+        }
+      }
+      const afterRations = list.map((g) => Number(Math.min(capDays, g.rations).toFixed(4)));
+      const afterMinDays = afterRations.length ? Number(Math.min(...afterRations).toFixed(2)) : 0;
+      return { afterRations, beforeMinDays, afterMinDays, totalDeficitHhDays, maxNeededGrain };
+    }
+
+    getRefugeeReliefTargets() {
+      if (this.sim.phase !== 'playing') return [];
+      const blocked = this._getHostileRedZoneTiles();
+      const targets = [];
+      for (const a of this.actors) {
+        if (a.role !== 'refugee' || (a.hp ?? 0) <= 0 || (a.households ?? 0) <= 0) continue;
+        this._ensureRefugeeProvisions(a);
+        const depot = this._getRefugeeReliefDepot(a, blocked);
+        if (!depot) continue;
+        const simRes = this._simulateRefugeeReliefDistribution(a.refugeeCohorts, 0);
+        const availGrain = Math.floor(Math.max(0, this.sim.resources?.grain || 0));
+        const maxGrain = Math.min(simRes.maxNeededGrain, availGrain);
+        targets.push({
+          actorId: a.id,
+          name: a.name,
+          households: a.households,
+          sourceName: a.sourceName || '流民',
+          provId: a.provId,
+          depot,
+          currentRationDays: simRes.beforeMinDays,
+          maxNeededGrain: simRes.maxNeededGrain,
+          maxGrain,
+          canRelieve: simRes.maxNeededGrain > 0 && availGrain >= 1,
+          distressDays: a.refugeeDistressDays || 0,
+          floodDelayed: Boolean(a.floodDelayed),
+          mode: a.refugeeMode || 'stranded',
+        });
+      }
+      targets.sort((a, b) => a.depot.steps - b.depot.steps || a.currentRationDays - b.currentRationDays || String(a.actorId).localeCompare(String(b.actorId)));
+      return targets;
+    }
+
+    previewRefugeeRelief(actorId, grainAmount = null) {
+      if (this.sim.phase !== 'playing') return { ok: false, reasonCode: 'phase', msg: '当前非治理阶段，无法拨粮接济。' };
+      const a = this.actors.find((it) => it.id === actorId && it.role === 'refugee' && (it.hp ?? 0) > 0 && (it.households ?? 0) > 0);
+      if (!a) return { ok: false, reasonCode: 'missing', msg: '目标流民队已离开或不存在。' };
+      this._ensureRefugeeProvisions(a);
+      if (!this.sim.isVisible(a.provId)) {
+        return { ok: false, reasonCode: 'fog', msg: '视野之外的流民队无法定位接济。' };
+      }
+      const depot = this._getRefugeeReliefDepot(a);
+      if (!depot) {
+        return { ok: false, reasonCode: 'range', msg: '该流民队不在主邑或直属附庸 3 步陆路接济范围内（或受洪汛/断桥/敌区阻隔）。' };
+      }
+      const baseSim = this._simulateRefugeeReliefDistribution(a.refugeeCohorts, 0);
+      if (baseSim.maxNeededGrain <= 0) {
+        return {
+          ok: false,
+          reasonCode: 'full',
+          depot,
+          maxNeededGrain: 0,
+          maxGrain: 0,
+          beforeRationDays: baseSim.beforeMinDays,
+          afterRationDays: baseSim.beforeMinDays,
+          msg: '该流民队口粮已足 7 日上限，无需再拨粮。',
+        };
+      }
+      const availGrain = Math.floor(Math.max(0, this.sim.resources?.grain || 0));
+      const maxGrain = Math.min(baseSim.maxNeededGrain, availGrain);
+      if (availGrain < 1) {
+        return {
+          ok: false,
+          reasonCode: 'no_grain',
+          depot,
+          maxNeededGrain: baseSim.maxNeededGrain,
+          maxGrain: 0,
+          beforeRationDays: baseSim.beforeMinDays,
+          afterRationDays: baseSim.beforeMinDays,
+          msg: '主邑公仓存粮不足 1 粮，无法拨粮接济。',
+        };
+      }
+      const rawReq = grainAmount == null ? maxGrain : Number(grainAmount);
+      if (!Number.isFinite(rawReq) || Math.round(rawReq) !== rawReq || rawReq < 1) {
+        return {
+          ok: false,
+          reasonCode: 'invalid_amount',
+          depot,
+          maxNeededGrain: baseSim.maxNeededGrain,
+          maxGrain,
+          msg: '拨粮数量须为正整数。',
+        };
+      }
+      if (rawReq > baseSim.maxNeededGrain) {
+        return {
+          ok: false,
+          reasonCode: 'over_cap',
+          depot,
+          maxNeededGrain: baseSim.maxNeededGrain,
+          maxGrain,
+          msg: `本次最多只需拨付 ${baseSim.maxNeededGrain} 粮即可补足 7 日口粮。`,
+        };
+      }
+      if (rawReq > availGrain) {
+        return {
+          ok: false,
+          reasonCode: 'no_grain',
+          depot,
+          maxNeededGrain: baseSim.maxNeededGrain,
+          maxGrain,
+          msg: `公仓余粮仅 ${availGrain}，不足拨付 ${rawReq} 粮。`,
+        };
+      }
+      const simRes = this._simulateRefugeeReliefDistribution(a.refugeeCohorts, rawReq);
+      return {
+        ok: true,
+        actorId: a.id,
+        actorName: a.name,
+        households: a.households,
+        depot,
+        grainCost: rawReq,
+        maxNeededGrain: baseSim.maxNeededGrain,
+        maxGrain,
+        beforeRationDays: simRes.beforeMinDays,
+        afterRationDays: simRes.afterMinDays,
+        afterRations: simRes.afterRations,
+        msg: '',
+      };
+    }
+
+    relieveRefugeeBand(actorId, grainAmount = null) {
+      const quote = this.previewRefugeeRelief(actorId, grainAmount);
+      if (!quote.ok) return quote;
+      const a = this.actors.find((it) => it.id === actorId && it.role === 'refugee');
+      if (!a) return { ok: false, reasonCode: 'missing', msg: '目标流民队已不存在。' };
+      this.sim.resources.grain = Math.max(0, Number(((this.sim.resources.grain || 0) - quote.grainCost).toFixed(2)));
+      const today = this.sim.totalDays;
+      a.refugeeCohorts.forEach((group, idx) => {
+        group.rations = quote.afterRations[idx] ?? group.rations;
+        if (group.rations > 0) {
+          group.distressDays = 0;
+          group.lastDistressDay = today;
+        }
+      });
+      a.lastRationDay = today;
+      this._syncRefugeeCohorts(a);
+      this._planRefugeeTravel(a, this._getHostileRedZoneTiles());
+      if (a.refugeeMode !== 'stranded') {
+        a.floodDelayed = false;
+        for (const group of a.refugeeCohorts) {
+          group.distressDays = 0;
+          group.lastDistressDay = today;
+        }
+        this._syncRefugeeCohorts(a);
+      }
+      const hostName = a.refugeeMode === 'asylum' ? (this.sim.settlementById.get(a.asylumSettlementId)?.name || '邻邑') : null;
+      const routeNote = a.refugeeMode === 'asylum'
+        ? `，已重新启程投奔【${hostName}】`
+        : (a.refugeeMode === 'wild_settle' ? '，已启程赴荒地立社' : '，本轮困境计时已清零');
+      const msg = `由【${quote.depot.name}】（${quote.depot.steps}步）代发公仓 ${quote.grainCost} 粮接济 ${a.name}（口粮 ${quote.beforeRationDays}→${quote.afterRationDays} 日${routeNote}）。`;
+      this.sim.pushEvent(`【拨粮接济】${msg}`);
+      this.sim.emitToast?.(`已拨 ${quote.grainCost} 粮接济 ${a.name}（口粮 ${quote.afterRationDays} 日）`);
+      this.audio?.play('policy');
+      return { ...quote, refugeeMode: a.refugeeMode, msg };
+    }
+
+    getRefugeeInspectInfo(actorOrId) {
+      const a = typeof actorOrId === 'string'
+        ? this.actors.find((it) => it.id === actorOrId)
+        : actorOrId;
+      if (!a || a.role !== 'refugee' || (a.hp ?? 0) <= 0 || (a.households ?? 0) <= 0) return null;
+      if (!this.sim.isVisible(a.provId)) return null;
+      this._ensureRefugeeProvisions(a);
+      const rationDays = a.refugeeRationDays || 0;
+      const distressDays = a.refugeeDistressDays || 0;
+      const mode = a.refugeeMode || 'stranded';
+      const host = mode === 'asylum' ? this.sim.settlementById.get(a.asylumSettlementId) : null;
+      let statusReason = '';
+      if (mode === 'asylum') {
+        statusReason = `正赴【${host?.name || '邻邑'}】投附`;
+      } else if (mode === 'wild_settle') {
+        statusReason = '携资赴荒地垦荒立社';
+      } else if (a.floodDelayed) {
+        statusReason = '洪汛封路暂避高地（困境计时冻结）';
+      } else if (rationDays <= 0) {
+        statusReason = '断粮且无可行去处（持续困境中）';
+      } else {
+        statusReason = '暂无可投聚落（暂凭余粮撑持）';
+      }
+      const inDistress = mode === 'stranded' && !a.floodDelayed && rationDays <= 0;
+      const daysUntilSettle = inDistress ? Math.max(0, 7 - distressDays) : null;
+      const reliefDepot = this._getRefugeeReliefDepot(a);
+      const reliefPreview = reliefDepot ? this.previewRefugeeRelief(a.id) : null;
+      return {
+        actorId: a.id,
+        name: a.name,
+        households: a.households,
+        sourceName: a.sourceName || '邻近流民',
+        rationDays,
+        distressDays,
+        daysUntilSettle,
+        floodDelayed: Boolean(a.floodDelayed),
+        mode,
+        statusReason,
+        reliefDepot,
+        reliefPreview,
+      };
+    }
+
+
+    _spawnRoamingBandit(provId, day) {
+      const id = `roaming_bandit_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 8)}`;
+      const band = {
+        id, role: 'roaming_bandit', faction: 'bandits', name: '游荡劫匪', provId,
+        hp: 10, maxHp: 10, morale: ROAMING_BANDIT_MORALE, maxMorale: ROAMING_BANDIT_MORALE,
+        banditHouseholds: 5, banditBornDay: day,
+        unitKey: 'unit_militia_wood', spriteType: 'unit_militia_wood', facing: 1, chariot: false,
+        carryingLoot: { grain: 0, wealth: 0 }, successfulRaids: 0, banditTruces: {}, banditRaidCooldowns: {},
+        path: [], stepProgress: 0,
+      };
+      this.actors.push(band);
+      this.sim.pushEvent('【饥民落草】5 户无处投靠的流民结成 10 人游荡劫匪。');
+      return band;
+    }
+
+    _banditPolity(s) {
+      if (s.owner === 'player' || s.owner === 'player_bandit') return 'player';
+      if (s.owner && s.owner !== 'neutral' && s.owner !== 'unclaimed') return s.owner;
+      return s.entityUid || s.id;
+    }
+
+    _banditKeepsPeaceWithPlayer(band) {
+      const home = this.sim.settlementById.get(band.banditHomeId);
+      const until = band.banditTruces?.player || home?.banditTruces?.player || 0;
+      return until > this.sim.totalDays || band.banditDemand?.state === 'pending';
+    }
+
+    _banditStock(s) {
+      return s.id === this.sim.playerSettlementId ? this.sim.resources : this.sim.ensureSettlementStock(s);
+    }
+
+    _getBanditMoraleShock(regularMen, militiaMen) {
+      return Math.min(18, regularMen * 0.35 + militiaMen * 0.07);
+    }
+
+    _getBanditVulnerability(unitKey, fallback = MILITIA_DEFENSE_BASELINE) {
+      const defense = Number(this.sim.keyIndex?.[unitKey]?.['单人防御']) || fallback;
+      return MILITIA_DEFENSE_BASELINE / Math.max(1, defense);
+    }
+
+    _getBanditDefenseQuality(unitKey) {
+      const trainingFactor = REGULAR_UNIT_KEYS.has(unitKey) ? 2 : (unitKey === 'unit_militia_wood' ? 1.2 : 1);
+      return trainingFactor / this._getBanditVulnerability(unitKey);
+    }
+
+    _getBanditDefense(s, garrison = this._getSiegeGarrisonSpec(s, { rallyVillageMilitia: true })) {
+      const standing = this.actors.reduce((sum, u) => sum + (
+        u.provId === s.anchor_id && u.hp > 0 && !this.isActorInCombat(u.id) &&
+        ((u.sourceSettlementId === s.id && (u.role === 'patrol' || u.role === 'town_purge')) ||
+          (this._banditPolity(s) === 'player' && u.role === 'player_army' && u.faction === 'player'))
+          ? u.hp * this._getBanditDefenseQuality(u.unitKey) : 0), 0);
+      const garrisonQuality = this._getBanditDefenseQuality(garrison?.unitKey);
+      return (garrison?.expectedHp || 0) * (garrison?.fortMult || 1) * garrisonQuality + standing;
+    }
+
+    _canTargetBanditRaid(band, s) {
+      if (!s || s.is_reserved_slot || s.kind === 'bandit' || s.households <= 0) return false;
+      const now = this.sim.totalDays;
+      return (band.banditTruces[this._banditPolity(s)] || 0) <= now &&
+        (band.banditRaidCooldowns[s.entityUid || s.id] || 0) <= now;
+    }
+
+    _targetRoamingBandit(band) {
+      const sim = this.sim;
+      const nearby = sim.bfsGraphDist([band.provId], true, 12);
+      let best = null;
+      for (const s of sim.settlements) {
+        if (!nearby.has(s.anchor_id) || !this._canTargetBanditRaid(band, s)) continue;
+        const stock = this._banditStock(s);
+        if (!stock || (stock.grain < 4 && stock.wealth < 4)) continue;
+        const path = this.findPathAStar(band.provId, s.anchor_id, false);
+        if (s.anchor_id !== band.provId && !path.length) continue;
+        const defense = this._getBanditDefense(s);
+        const score = (band.hp > defense ? 100 : 0) + Math.min(80, (stock.grain + stock.wealth) / 4) -
+          defense * 3 - path.length * 2;
+        if (!best || score > best.score || (score === best.score && s.id < best.s.id)) best = { s, path, score };
+      }
+      band.banditTargetId = best?.s.id || null;
+      band.banditTargetUid = best ? (best.s.entityUid || best.s.id) : null;
+      band.banditTargetPolity = best ? this._banditPolity(best.s) : null;
+      band.path = best?.path || [];
+      band.stepProgress = 0;
+      return best?.s || null;
+    }
+
+    _clearBanditOrder(band) {
+      band.banditTargetId = null;
+      band.banditTargetUid = null;
+      band.banditTargetPolity = null;
+      band.banditCampSite = null;
+      band.banditDemand = null;
+      band.path = [];
+      band.stepProgress = 0;
+    }
+
+    _setBanditCampRoute(band) {
+      const sim = this.sim;
+      if (!band.successfulRaids || band.carryingLoot.grain < 120 || band.carryingLoot.wealth < 80 ||
+          !sim.getSettlementCapacity().canFound) return false;
+      const territory = sim._getTerritoryIndex();
+      const nearby = sim.bfsGraphDist([band.provId], true, 24);
+      const candidates = [...nearby.keys()].filter((id) => sim.canFoundBanditCamp(id, territory));
+      for (const id of candidates) {
+        const path = this.findPathAStar(band.provId, id, false);
+        if (id !== band.provId && !path.length) continue;
+        this._clearBanditOrder(band);
+        band.banditCampSite = id;
+        band.path = path;
+        return true;
+      }
+      return false;
+    }
+
+    getBanditExtortionNotice() {
+      for (const band of this.actors) {
+        if (band.role !== 'roaming_bandit' || band.hp <= 0 || this.isActorInCombat(band.id)) continue;
+        const demand = band.banditDemand;
+        const s = demand && this.sim.settlementById.get(demand.targetId);
+        if (demand?.state === 'pending' && s && !s.is_reserved_slot && this._banditPolity(s) === 'player' &&
+            (s.entityUid || s.id) === demand.targetUid) {
+          const stock = this._banditStock(s);
+          return { band, target: s, ...demand, affordable: stock.grain >= demand.grain && stock.wealth >= demand.wealth };
+        }
+      }
+      return null;
+    }
+
+    resolveBanditExtortion(choice) {
+      const notice = this.getBanditExtortionNotice();
+      if (!notice || (choice !== 'pay' && choice !== 'fight')) return { ok: false, msg: '索赎已结束。' };
+      if (choice === 'pay' && !notice.affordable) return { ok: false, msg: '钱粮不足，无法交赎。' };
+      this._finishBanditDemand(notice.band, notice.target, choice === 'pay');
+      return { ok: true, msg: choice === 'pay' ? '劫匪已收赎退去，30 日内遵守停袭。' : '已拒绝索赎，劫匪将继续进逼。' };
+    }
+
+    _finishBanditDemand(band, s, paid) {
+      const demand = band.banditDemand;
+      if (!paid) {
+        demand.state = 'fight';
+        return;
+      }
+      const sim = this.sim;
+      const stock = this._banditStock(s);
+      stock.grain -= demand.grain;
+      stock.wealth -= demand.wealth;
+      band.carryingLoot.grain += demand.grain;
+      band.carryingLoot.wealth += demand.wealth;
+      const polity = this._banditPolity(s);
+      band.banditTruces[polity] = sim.totalDays + 30;
+      if (polity === 'player') sim.stability = Math.max(0, sim.stability - 4);
+      else s.stability = Math.max(0, sim.getNpcStability(s) - 4);
+      this._clearBanditOrder(band);
+      sim.pushEvent(`【交赎止劫】${s.name}付 ${demand.wealth} 财、${demand.grain} 粮，稳 -4。劫匪承诺停袭 30 日。`);
+    }
+
+    _checkBanditDemand(band, s) {
+      if (!s || band.banditDemand) return;
+      if (band.provId !== s.anchor_id && (!band.path.length || band.path[band.path.length - 1] !== s.anchor_id)) return;
+      const nearby = new Map([[band.provId, 0]]);
+      for (const [id, distance] of nearby) {
+        if (distance >= 3) continue;
+        for (const edge of this.sim.provById.get(id)?.neighbors || []) {
+          if (!nearby.has(edge.id) && this._canCrossDryEdge(id, edge.id)) nearby.set(edge.id, distance + 1);
+        }
+      }
+      if (!nearby.has(s.anchor_id)) return;
+      const hp = band.hp;
+      band.banditDemand = {
+        state: 'pending', targetId: s.id, targetUid: s.entityUid || s.id,
+        wealth: 20 + hp * 3, grain: 30 + hp * 4, troops: hp,
+      };
+      if (this._banditPolity(s) === 'player') {
+        this.sim.speed = 0;
+        return;
+      }
+      const stock = this._banditStock(s);
+      const reserve = Math.ceil(this.sim.getSettlementGrainRationPerSeason(s) * 14 / (this.sim.daysPerSeason || 90));
+      const demand = band.banditDemand;
+      const pays = this._getBanditDefense(s) < hp * 0.75 &&
+        stock.wealth >= demand.wealth && stock.grain - demand.grain >= reserve;
+      this._finishBanditDemand(band, s, pays);
+    }
+
+    _prepareRoamingBandit(band) {
+      if (band.banditCampSite != null) {
+        const site = band.banditCampSite;
+        if (!this.sim.getSettlementCapacity().canFound || !this.sim.canFoundBanditCamp(site)) {
+          this._clearBanditOrder(band);
+        } else {
+          if (!band.path.length && band.provId !== site) band.path = this.findPathAStar(band.provId, site, false);
+          if (band.path.length || band.provId === site) return true;
+          this._clearBanditOrder(band);
+        }
+      }
+      let s = this.sim.settlementById.get(band.banditTargetId);
+      if (!this._canTargetBanditRaid(band, s) || (s.entityUid || s.id) !== band.banditTargetUid ||
+          this._banditPolity(s) !== band.banditTargetPolity) {
+        this._clearBanditOrder(band);
+        if (this._setBanditCampRoute(band)) return true;
+        s = this._targetRoamingBandit(band);
+      }
+      if (!s) return false;
+      if (band.provId !== s.anchor_id && !band.path.length) {
+        band.path = this.findPathAStar(band.provId, s.anchor_id, false);
+        if (!band.path.length) {
+          this._clearBanditOrder(band);
+          return false;
+        }
+      }
+      this._checkBanditDemand(band, s);
+      return band.banditDemand?.state !== 'pending';
+    }
+
+    _finishRoamingBanditDay(band) {
+      const sim = this.sim;
+      if (band.banditCampSite != null) {
+        if (band.provId === band.banditCampSite && sim.foundBanditCamp(band.provId, band)) this._removeActor(band.id);
+        return;
+      }
+      const s = sim.settlementById.get(band.banditTargetId);
+      if (!this._canTargetBanditRaid(band, s)) return;
+      this._checkBanditDemand(band, s);
+      const demand = band.banditDemand;
+      if (band.provId !== s.anchor_id || demand?.state !== 'fight' || this.getCombatAtProv(band.provId)) return;
+      const playerArmy = this.actors.find((u) => u.role === 'player_army' && u.faction === 'player' &&
+        u.hp > 0 && u.provId === band.provId && !this.isActorInCombat(u.id) && !this._campaignArmyAvoidsCombat(u));
+      if (playerArmy && this._banditPolity(s) === 'player') {
+        this._startCombat(playerArmy, band, { _fromStep: true });
+        return;
+      }
+      const garrison = this._getSiegeGarrisonSpec(s, { rallyVillageMilitia: true });
+      const defense = this._getBanditDefense(s, garrison);
+      const bandPreHp = Math.max(0, Math.round(band.hp || 0));
+      if (band.hp <= defense) {
+        const budget = Math.max(0, Math.min(garrison.expectedHp - 1, Math.round(garrison.expectedHp * 0.8 * band.hp / defense)));
+        const back = (s.tier || 1) >= 3 ? Math.floor(garrison.expectedHp * 0.25) : 0;
+        const frontDefense = Number(this.sim.keyIndex[garrison.unitKey]?.['单人防御']) || 6;
+        const hit = this.resolveFormationDamage(
+          { hp: garrison.expectedHp - back, defense: frontDefense }, { hp: back, defense: 3 },
+          budget * frontDefense / 6, 0);
+        const losses = hit.lossF + hit.lossB;
+        sim.applyCombatKIAFifths(s, losses, '拒匪伤亡');
+        band.hp = Math.max(0, band.hp - Math.max(1, Math.ceil(defense / 3)));
+        const casualties = losses ? `，守军阵亡 ${losses} 人` : '';
+        if (band.hp <= 0 && this._banditPolity(s) === 'player') {
+          const lootG = Math.max(0, Math.round(band.carryingLoot?.grain || 0));
+          const lootW = Math.max(0, Math.round(band.carryingLoot?.wealth || 0));
+          sim.resources.grain += lootG;
+          sim.resources.wealth += lootW;
+          const capRes = this._awardRoamingBanditCaptives(bandPreHp);
+          const capNote = capRes.summary ? `，${capRes.summary}` : '';
+          sim.pushEvent(`【守军歼匪】${s.name}守军全歼来犯游匪${casualties}${lootG || lootW ? `，缴回粮 ${lootG}、财 ${lootW}` : ''}${capNote}。`);
+          if (capRes.raw > 0) sim.emitToast?.(`守军歼匪俘获 ${capRes.raw} 户隶农！`);
+        } else {
+          sim.pushEvent(`【守军拒匪】${s.name}守军击退游荡劫匪，护住粮仓${casualties}。`);
+        }
+      } else {
+        band.hp -= Math.ceil(defense / 4);
+        const stock = this._banditStock(s);
+        const grain = Math.min(demand.grain * 2, Math.floor(stock.grain / 4));
+        const wealth = Math.min(demand.wealth * 2, Math.floor(stock.wealth / 4));
+        stock.grain -= grain;
+        stock.wealth -= wealth;
+        band.carryingLoot.grain += grain;
+        band.carryingLoot.wealth += wealth;
+        band.successfulRaids++;
+        if (this._banditPolity(s) === 'player') sim.stability = Math.max(0, sim.stability - 8);
+        else sim.recordNpcBattleLoss(s);
+        sim.pushEvent(`【游匪破聚】${s.name}守军失利，劫匪掠走 ${wealth} 财、${grain} 粮。`);
+      }
+      band.banditRaidCooldowns[s.entityUid || s.id] = sim.totalDays + 30;
+      this._clearBanditOrder(band);
+      if (band.hp <= 0) this._removeActor(band.id);
+    }
+
+    _stepBanditTownPurge() {
+      const sim = this.sim;
+      const bands = this.actors.filter((a) => a.role === 'roaming_bandit' && a.hp > 0 && !this.isActorInCombat(a.id));
+      if (!bands.length) return;
+      for (const s of sim.settlements) {
+        if (s.is_reserved_slot || (s.tier || 1) < 4 || this._banditPolity(s) === 'player' || s.kind === 'bandit') continue;
+        if (this.actors.some((a) => a.sourceSettlementId === s.id && a.hp > 0 &&
+            (a.role === 'patrol' || a.role === 'town_purge'))) continue;
+        const key = s.entityUid || s.id;
+        if ((this.banditPurgeUntil[key] || 0) > sim.totalDays) continue;
+        const stock = this._banditStock(s);
+        if (!stock || stock.grain < 220) continue;
+        const zone = sim.bfsGraphDist([s.anchor_id], true, 8);
+        const band = bands.find((a) => zone.has(a.provId) && (a.banditTruces[this._banditPolity(s)] || 0) <= sim.totalDays);
+        if (!band) continue;
+        const path = this.findPathAStar(s.anchor_id, band.provId, false);
+        if (!path.length && s.anchor_id !== band.provId) continue;
+        const hp = Math.min(24, this._getSiegeGarrisonSpec(s).expectedHp);
+        stock.grain -= 35;
+        this.banditPurgeUntil[key] = sim.totalDays + 30;
+        this.actors.push({
+          id: `bandit_purge_${s.id}_${sim.totalDays}`, role: 'town_purge', banditPurge: true, faction: s.owner,
+          sourceSettlementId: s.id, name: `${s.name}清剿军`, unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+          provId: s.anchor_id, hp, maxHp: hp, morale: 80, maxMorale: 80, chariot: false,
+          pursuitTargetId: band.id, facing: 1, path, stepProgress: 0,
+        });
+        sim.pushEvent(`【官军清剿】${s.name}出 ${hp} 人追剿游荡劫匪。`);
+      }
+    }
+
+    spawnHungryBanditRaider(info) {
+      if (!info) return null;
+      const banditS = this.sim.settlementById.get(info.banditId || 'v_zhongzuo');
+      if (!banditS || banditS.is_reserved_slot || banditS.owner === 'player') return null;
+      if (this.actors.some((a) => a.role === 'bandit_raider' && (a.hp ?? 0) > 0)) return null;
+
+      const dMap = this.sim.bfsGraphDist([banditS.anchor_id], true, 16);
+      let targetVillage = null;
+      let bestDist = 999;
+      for (const s of this.sim.settlements) {
+        if (s.is_reserved_slot || s.id === banditS.id || s.id === this.sim.playerSettlementId || s.kind === 'bandit') continue;
+        if (s.hierarchy === 'city' || s.hierarchy === 'town') continue;
+        if ((banditS.banditTruces?.[this._banditPolity(s)] || 0) > this.sim.totalDays ||
+            (banditS.banditRaidCooldowns?.[s.entityUid || s.id] || 0) > this.sim.totalDays) continue;
+        const st = this.sim.ensureSettlementStock(s);
+        if ((st?.grain || 0) < 40) continue;
+        const d = dMap.get(s.anchor_id);
+        if (d !== undefined && d < bestDist) {
+          bestDist = d;
+          targetVillage = s;
+        }
+      }
+      if (!targetVillage) return null;
+
+      let men = Math.max(6, Math.min(9, info.men || 7));
+      if (banditS.banditGarrison != null) {
+        const minKeep = Math.min(banditS.banditGarrison, Math.max(5, Math.ceil(banditS.banditGarrison * 0.5)));
+        const availRaid = Math.max(0, banditS.banditGarrison - minKeep);
+        men = Math.min(availRaid, men);
+        if (men < 4) return null;
+      }
+      if (men < 2) return null;
+      const path = this.findPathAStar(banditS.anchor_id, targetVillage.anchor_id, false);
+      if (!path.length) return null;
+      if (banditS.banditGarrison != null) banditS.banditGarrison -= men;
+      const raider = {
+        id: `bandit_raider_${Date.now().toString(36)}`,
+        name: '山匪劫掠队',
+        faction: 'bandits',
+        role: 'bandit_raider',
+        banditHomeId: banditS.id,
+        sourceSettlementId: banditS.id,
+        unitKey: 'unit_militia_wood',
+        spriteType: 'unit_militia_wood',
+        provId: banditS.anchor_id,
+        hp: men,
+        maxHp: men,
+        morale: 64,
+        maxMorale: 64,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        facing: 1,
+        banditState: 'raiding',
+        targetSettlementId: targetVillage.id,
+        carryingLoot: null,
+        path,
+        stepProgress: 0,
+      };
+      this._updateActorFacing(raider);
+      this.actors.push(raider);
+      this.sim.pushEvent(`【饥匪下山】${banditS.name}缺粮断炊，纠集 ${men} 名亡命下山窜掠【${targetVillage.name}】！`);
+      return raider;
+    }
+
+    _pickNomadRaidTarget(camp, isAutumnRaid = false) {
+      if (!camp || !camp.anchor_id) return null;
+      const nowDay = this.sim.totalDays || 1;
+      if (camp.branch === 'quanrong') {
+        const distances = this.sim.bfsGraphDist([camp.anchor_id], false, 65);
+        return this.sim.settlements
+          .filter((s) => this.sim.isQuanrongRaidTarget(s) && !s.is_reserved_slot && s.households >= 5
+            && (s.nomadRaidCooldownUntilDay || 0) <= nowDay && distances.has(s.anchor_id))
+          .sort((a, b) => distances.get(a.anchor_id) - distances.get(b.anchor_id))[0] || null;
+      }
+      let dMap = this.sim.bfsGraphDist([camp.anchor_id], false, 18);
+      let candidates = (this.sim.settlements || []).filter((s) => (
+        !s.is_reserved_slot
+        && (s.households ?? 0) >= 5
+        && s.kind !== 'bandit'
+        && dMap.has(s.anchor_id)
+        && (((camp.tier || 2) >= 3 && (camp.troops || 0) >= 60) || (s.id !== 'cap_jieyi' && s.id !== 'town_quwo'))
+      ));
+      if (candidates.length === 0) {
+        dMap = this.sim.bfsGraphDist([camp.anchor_id], false, 26);
+        candidates = (this.sim.settlements || []).filter((s) => (
+          !s.is_reserved_slot
+          && (s.households ?? 0) >= 5
+          && s.kind !== 'bandit'
+          && dMap.has(s.anchor_id)
+          && s.id !== 'cap_jieyi' && s.id !== 'town_quwo'
+        ));
+      }
+      let best = null;
+      let bestScore = -1e9;
+      for (const s of candidates) {
+        const dist = dMap.get(s.anchor_id) || 12;
+        const st = s.id === this.sim.playerSettlementId
+          ? { grain: this.sim.resources.grain || 0, wealth: this.sim.resources.wealth || 0 }
+          : (this.sim.ensureSettlementStock(s) || { grain: 40, wealth: 20 });
+        const hasGuard = this.actors.some((u) => (
+          (u.hp ?? 0) >= 8 && u.provId === s.anchor_id
+          && (u.role === 'player_army' || u.role === 'patrol' || u.role === 'town_purge')
+        ));
+        let score = (Math.min(300, st.grain || 0) * 1.1 + Math.min(200, st.wealth || 0) * 0.8 + (isAutumnRaid ? 20 : 0)) / (dist + 4);
+        if ((s.households || 0) >= 8) score += 18;
+        if ((s.nomadRaidCooldownUntilDay || 0) > nowDay) score -= 45;
+        if (hasGuard) score -= 30;
+        if (s.tier >= 3) score -= 10;
+        if (score > bestScore) {
+          bestScore = score;
+          best = s;
+        }
+      }
+      return best;
+    }
+
+    spawnNomadRaider(info) {
+      if (!info) return null;
+      const camp = (this.sim.nomadCamps || []).find((c) => c.id === info.campId);
+      if (!camp || (camp.troops || 0) < 8) return null;
+      if (!info.royalRaid && this.actors.some((a) => a.role === 'nomad_raider' && a.sourceCampId === camp.id && (a.hp ?? 0) > 0)) {
+        return null;
+      }
+      const targetVillage = info.royalRaid
+        ? this.sim.settlementById.get('v_luoyi_west')?.owner === 'state_zhou'
+          ? this.sim.settlementById.get('v_luoyi_west')
+          : this.sim.settlementById.get('cap_luoyi')
+        : this._pickNomadRaidTarget(camp, Boolean(info.isAutumnRaid));
+      if (!targetVillage) return null;
+      const route = this.findPathAStar(camp.anchor_id, targetVillage.anchor_id, false);
+      if (!route || route.length === 0) return null;
+
+      const bonus = camp.branch === 'quanrong' && (camp.royalRaidBuffUntilDay || 0) > this.sim.totalDays ? 8 : 0;
+      const men = Math.max(8, Math.min(camp.troops || 20, Math.round(info.men || 14) + bonus));
+      const staging = info.royalRaid ? route.slice(-10) : route;
+      const start = info.royalRaid && route.length > staging.length ? route.at(-11) : camp.anchor_id;
+      const seq = ++this._nomadRaidSeq;
+      const isAutumn = Boolean(info.isAutumnRaid);
+      const raider = {
+        id: `nomad_raider_${Date.now().toString(36)}_${seq}`,
+        name: info.royalRaid ? '犬戎寇周劲旅'
+          : `${camp.branch === 'quanrong' ? '河西戎骑' : (isAutumn ? '狄人秋风骑' : '戎狄掠骑')}·${camp.name}`,
+        faction: 'di_tribes',
+        role: 'nomad_raider',
+        sourceCampId: camp.id,
+        tier: camp.tier || 2,
+        unitKey: 'unit_nomad',
+        spriteType: 'unit_nomad',
+        provId: start,
+        hp: men,
+        maxHp: men,
+        morale: this.sim.keyIndex.unit_nomad['基础士气'],
+        maxMorale: this.sim.keyIndex.unit_nomad['基础士气'],
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        facing: 1,
+        nomadState: 'raiding',
+        isAutumnRaid: isAutumn,
+        targetSettlementId: targetVillage.id,
+        carryingLoot: null,
+        royalRaid: Boolean(info.royalRaid),
+        path: staging,
+        stepProgress: 0,
+      };
+      this._updateActorFacing(raider);
+      this.actors.push(raider);
+      if (info.royalRaid) {
+        this.sim.revealAroundProvs([start, targetVillage.anchor_id], 2, true);
+        return raider;
+      }
+      const evtTag = camp.branch === 'quanrong' ? '犬戎寇河西' : (isAutumn ? '狄骑打秋风' : '戎狄南下掠食');
+      const econNote = info.economyState === 'desperate' ? '冬春乏食' : (isAutumn ? '趁秋收谷丰' : '牲粮吃紧');
+      this.sim.pushEvent(`【${evtTag}】【${camp.name}】因${econNote}，发 ${men} 骑扑掠【${targetVillage.name}】！`);
+      return raider;
+    }
+
+    assaultQuanrongCamp(campIdx) {
+      const camp = this.sim.nomadCamps[campIdx];
+      if (camp?.branch !== 'quanrong' || camp.troops <= 0 || !this.sim.isExplored(camp.anchor_id)) {
+        return { ok: false, msg: '须先探明仍有守军的犬戎营寨。' };
+      }
+      const id = `guard_${camp.id}`;
+      let guard = this.actors.find((actor) => actor.id === id);
+      const created = !guard;
+      if (created) {
+        const morale = this.sim.keyIndex.unit_nomad['基础士气'];
+        guard = {
+          id, name: `${camp.name}守骑`, faction: 'di_tribes', role: 'nomad_raider',
+          sourceCampId: camp.id, nomadState: 'guarding', tier: camp.tier,
+          provId: camp.anchor_id, hp: camp.troops, maxHp: camp.troops,
+          unitKey: 'unit_nomad', spriteType: 'unit_nomad', morale, maxMorale: morale,
+          facing: 1, path: [], stepProgress: 0,
+        };
+        this.actors.push(guard);
+      }
+      const result = this.orderAttackActor(id);
+      if (!result.ok && created) this._removeActor(id);
+      return result;
+    }
+
+    clearRoyalRaid(actorId) {
+      if (actorId) this._removeActor(actorId);
+    }
+
+    reassignTransferredPatrols(settlementIds, owner) {
+      const changed = new Set(settlementIds);
+      for (const actor of [...this.actors]) {
+        if (!['patrol', 'hostile', 'hunter_scout', 'town_purge'].includes(actor.role)
+          || !changed.has(actor.sourceSettlementId || actor.homeSettlementId)) continue;
+        if (owner === 'player' || actor.role !== 'patrol') {
+          this._removeActor(actor.id);
+          continue;
+        }
+        const town = this.sim.settlementById.get(actor.sourceSettlementId);
+        actor.faction = owner;
+        actor.name = `${town.name}戍卫`;
+        actor.path = [];
+        actor.patrolIdx = 0;
+        actor.patrolTargets = [town, ...this.sim.settlements.filter((s) => s.owner === owner && s.protectorId === town.id)]
+          .map((s) => s.anchor_id);
+      }
+    }
+
+    _recordStandingPatrolLoss(u) {
+      if (!u || !['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol', 'ai_yi_patrol', 'ai_huo_patrol', 'ai_yu_patrol'].includes(u.id)) return;
+      this.townPatrolRecovery = this.townPatrolRecovery || {};
+      this.townPatrolRecovery[u.id] = (this.sim.totalDays || 1) + 45;
+    }
+
+    _respawnTownPatrolsIfDue() {
+      const specs = {
+        ai_jieyi_patrol: {
+          townId: 'cap_jieyi', faction: 'jieyi', name: '解邑巡逻队',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', hp: 24, morale: 75, chariot: false,
+          routeSids: ['cap_jieyi', 'v_sangquan', 'v_pingyang', 'v_xuncheng'],
+        },
+        ai_jieyi_chariot: {
+          townId: 'cap_jieyi', faction: 'jieyi', name: '解邑亲卫战车',
+          unitKey: 'unit_chariot_town', spriteType: 'unit_chariot', hp: 30, morale: 90, chariot: true,
+          routeNames: ['解邑', '虞坂古道'],
+        },
+        ai_quwo_patrol: {
+          townId: 'town_quwo', faction: 'quwo', name: '曲沃精锐',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', hp: 18, morale: 85, chariot: false,
+          routeSids: ['town_quwo', 'v_gujiang', 'v_ruijin', 'v_hanpo'],
+        },
+      };
+      for (const exSpec of this._getExpansionStandingSpecs()) {
+        specs[exSpec.id] = exSpec;
+      }
+      const nowDay = this.sim.totalDays || 1;
+      for (const [id, spec] of Object.entries(specs)) {
+        const dueDay = this.townPatrolRecovery?.[id];
+        if (!dueDay || nowDay < dueDay) continue;
+        delete this.townPatrolRecovery[id];
+        const town = this.sim.settlementById.get(spec.townId);
+        if (!town || town.is_reserved_slot || town.owner === 'player' || this.sim.isFactionHostile(spec.faction)) continue;
+        if (this.actors.some((a) => a.id === id)) continue;
+        const targets = spec.routeSids
+          ? spec.routeSids.map((sid) => this.sim.settlementById.get(sid)?.anchor_id).filter(Boolean)
+          : [town.anchor_id, this._findProv('虞坂古道')?.id].filter(Boolean);
+        this.actors.push({
+          id,
+          name: spec.name,
+          faction: spec.faction,
+          role: 'patrol',
+          sourceSettlementId: spec.townId,
+          unitKey: spec.unitKey,
+          spriteType: spec.spriteType,
+          provId: town.anchor_id,
+          hp: spec.hp,
+          maxHp: spec.hp,
+          morale: spec.morale,
+          maxMorale: spec.morale,
+          chariot: spec.chariot,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: -1,
+          path: [],
+          stepProgress: 0,
+          patrolTargets: targets.length >= 2 ? targets : [town.anchor_id, town.anchor_id],
+          patrolIdx: 0,
+        });
+      }
+    }
+
+    _stepTownPatrolInterceptAI() {
+      const raiders = this.actors.filter((e) => (
+        (e.hp ?? 0) > 0
+        && !e.deployedInCombatId
+        && !this.isActorInCombat(e.id)
+        && (e.role === 'roaming_bandit' || e.role === 'nomad_raider' ||
+          (e.role === 'bandit_raider' && this.sim.banditBountyActive))
+      ));
+      const standingIds = new Set(['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol', 'ai_yi_patrol', 'ai_huo_patrol', 'ai_yu_patrol']);
+      for (const u of this.actors) {
+        if (!standingIds.has(u.id) || (u.hp ?? 0) <= 0 || u.deployedInCombatId || this.isActorInCombat(u.id)) continue;
+        if (u.targetSettlementId) continue;
+        const townId = u.sourceSettlementId || (u.faction === 'quwo' ? 'town_quwo' : 'cap_jieyi');
+        const town = this.sim.settlementById.get(townId);
+        if (!town || town.is_reserved_slot || town.owner === 'player') continue;
+
+        if (raiders.length === 0) {
+          if (u.pursuitTargetId) {
+            u.pursuitTargetId = null;
+            this._assignNextPatrolPath(u);
+          }
+          continue;
+        }
+
+        const townAnchors = [town.anchor_id];
+        for (const s of this.sim.settlements || []) {
+          if (!s.is_reserved_slot && s.protectorId === townId) townAnchors.push(s.anchor_id);
+        }
+        const townZone = this.sim.bfsGraphDist(townAnchors, false, 8);
+        const patZone = this.sim.bfsGraphDist([u.provId], false, 8);
+
+        let best = null;
+        let bestPath = null;
+        let bestSteps = 999;
+        for (const r of raiders) {
+          if (r.role === 'roaming_bandit') {
+            if ((r.banditTruces[this._banditPolity(town)] || 0) > this.sim.totalDays) continue;
+          } else if (this.sim.isFactionHostile(u.faction)) continue;
+          if (!townZone.has(r.provId) && !patZone.has(r.provId)) continue;
+          const path = u.provId === r.provId ? [] : this.findPathAStar(u.provId, r.provId, Boolean(u.chariot));
+          if (u.provId !== r.provId && (!path || path.length === 0)) continue;
+          const steps = path.length - (r.role === 'roaming_bandit' ? 100 : 0);
+          if (steps < bestSteps) {
+            bestSteps = steps;
+            best = r;
+            bestPath = path;
+          }
+        }
+        if (best) {
+          u.pursuitTargetId = best.id;
+          u.path = bestPath || [];
+          this._updateActorFacing(u);
+        } else if (u.pursuitTargetId) {
+          u.pursuitTargetId = null;
+          this._assignNextPatrolPath(u);
+        }
+      }
+    }
+
+    _stepTownPurgeAI() {
+      const inPurgeWindow = (this.sim.seasonIndex === 3 && this.sim.day >= 1 && this.sim.day <= 65)
+        || (this.sim.seasonIndex === 2 && this.sim.day >= 65);
+      if (!inPurgeWindow || this.sim.floodActive || this.sim.phase !== 'playing') return;
+
+      const nowDay = this.sim.totalDays || 1;
+      const townSpecs = [
+        { townId: 'cap_jieyi', faction: 'jieyi', hp: 32, name: '解邑讨狄偏师' },
+        { townId: 'town_quwo', faction: 'quwo', hp: 24, name: '曲沃清剿军' },
+        { townId: 'cap_yi', faction: 'jin_yi', hp: 28, name: '翼城征狄军' },
+        { townId: 'town_huo', faction: 'state_huo', hp: 20, name: '霍邑靖边兵' },
+      ];
+      for (const spec of townSpecs) {
+        const town = this.sim.settlementById.get(spec.townId);
+        if (!town || town.is_reserved_slot || town.owner === 'player' || this.sim.isFactionHostile(spec.faction)) continue;
+        const tSt = this.sim.ensureSettlementStock(town);
+        if (!tSt || (tSt.grain || 0) < 220) continue;
+        if (this.actors.some((a) => a.role === 'town_purge' && a.sourceSettlementId === spec.townId && (a.hp ?? 0) > 0)) continue;
+
+        const frontier = this.sim.townFrontierState?.[spec.townId] || { threat: 0, lastPurgeDay: -999, offendingCampId: null };
+        if (nowDay - (frontier.lastPurgeDay ?? -999) < 150) continue;
+
+        const threat = frontier.threat || 0;
+        const isWinterHunt = this.sim.seasonIndex === 3 && this.sim.day >= 10 && this.sim.day <= 45;
+        const activeUnsuppressed = (this.sim.nomadCamps || []).filter((c) => (
+          c && c.branch !== 'quanrong' && (c.tier || 2) >= 2 && (c.troops || 0) >= 20 && (c.suppressedUntilDay || 0) <= nowDay
+        ));
+        const shouldLaunch = threat >= 3 || (isWinterHunt && (threat >= 1 || activeUnsuppressed.length > 0));
+        if (!shouldLaunch) continue;
+
+        let targetCamp = frontier.offendingCampId
+          ? (this.sim.nomadCamps || []).find((c) => c.id === frontier.offendingCampId && (c.troops || 0) >= 12 && (c.suppressedUntilDay || 0) <= nowDay)
+          : null;
+        if (!targetCamp) {
+          targetCamp = [...activeUnsuppressed].sort((a, b) => (b.tier || 2) - (a.tier || 2) || (b.troops || 0) - (a.troops || 0))[0] || null;
+        }
+        if (!targetCamp) continue;
+
+        const activeRaider = this.actors.find((r) => (
+          r.role === 'nomad_raider' && r.sourceCampId === targetCamp.id && (r.hp ?? 0) > 0 && !this.isActorInCombat(r.id)
+        ));
+        const destProvId = activeRaider ? activeRaider.provId : targetCamp.anchor_id;
+        const route = this.findPathAStar(town.anchor_id, destProvId, false);
+        if (!route || (town.anchor_id !== destProvId && route.length === 0)) continue;
+
+        tSt.grain = Math.max(0, tSt.grain - 35);
+        if (this.sim.townFrontierState?.[spec.townId]) {
+          this.sim.townFrontierState[spec.townId].lastPurgeDay = nowDay;
+        }
+        const seq = ++this._purgeSeq;
+        const purgeActor = {
+          id: `town_purge_${spec.townId}_${seq}`,
+          name: spec.name,
+          faction: spec.faction,
+          role: 'town_purge',
+          homeSettlementId: spec.townId,
+          sourceSettlementId: spec.townId,
+          targetCampId: targetCamp.id,
+          pursuitTargetId: activeRaider ? activeRaider.id : null,
+          purgeState: 'advancing',
+          purgeSiegeDays: 0,
+          unitKey: 'unit_inf_bronze',
+          spriteType: 'unit_inf_bronze',
+          provId: town.anchor_id,
+          hp: spec.hp,
+          maxHp: spec.hp,
+          morale: 86,
+          maxMorale: 86,
+          chariot: false,
+          ambush: false,
+          ambushDaysLeft: 0,
+          facing: 1,
+          path: route,
+          stepProgress: 0,
+        };
+        this._updateActorFacing(purgeActor);
+        this.actors.push(purgeActor);
+        const tag = spec.townId === 'cap_jieyi' ? '解邑秋后清剿' : '曲沃冬狩清剿';
+        this.sim.pushEvent(`【${tag}】${town.name}乘秋毕粮足发精锐 ${spec.hp} 人北上清剿【${targetCamp.name}】，若我军协剿斩其掠骑必得厚赏！`);
+      }
+    }
+
+    _stepAiVsAiCombats() {
+      const nowDay = this.sim.totalDays || 1;
+      const townUnits = this.actors.filter((u) => (
+        (u.hp ?? 0) > 0
+        && !u.deployedInCombatId
+        && !this.isActorInCombat(u.id)
+        && (u.role === 'patrol' || u.role === 'town_purge')
+      ));
+      for (const u of townUnits) {
+        if (!this.actors.includes(u) || (u.hp ?? 0) <= 0) continue;
+        if (this.getCombatAtProv(u.provId)) continue;
+        const home = this.sim.settlementById.get(u.sourceSettlementId);
+        const legacyTown = (u.faction === 'jieyi' || u.faction === 'quwo') && !this.sim.isFactionHostile(u.faction);
+        const enemies = this.actors.filter((e) => (
+          (e.hp ?? 0) > 0
+          && !e.deployedInCombatId
+          && !this.isActorInCombat(e.id)
+          && e.provId === u.provId
+          && ((e.role === 'roaming_bandit' && home && !home.is_reserved_slot && this._banditPolity(home) !== 'player' &&
+            (e.banditTruces[this._banditPolity(home)] || 0) <= nowDay) ||
+            (legacyTown && (e.role === 'nomad_raider' || e.role === 'bandit_raider' || (e.role === 'hostile' && e.faction === 'di_tribes'))))
+        ));
+        const enemy = enemies.find((e) => e.role === 'roaming_bandit') || enemies[0];
+        if (enemy) {
+
+          const roamingBandit = enemy.role === 'roaming_bandit';
+          const townFormation = this._formationStats({ player: u }, 'player');
+          const enemyFormation = this._formationStats({ enemy }, 'enemy');
+          const townAttack = this._formationAttack(townFormation, {}, 20);
+          const enemyAttack = this._formationAttack(enemyFormation, {}, 18);
+          const hit = (actor, defense, attack, rate, minimum) => {
+            const sum = attack.normal + attack.flank;
+            const raw = sum ? Math.max(minimum, Math.round(sum * rate / 6)) : 0;
+            const prior = actor.formationSkirmish;
+            const active = prior && prior.day >= nowDay - 1;
+            defense.front.remainder = active ? prior.frontDamageRemainder : 0;
+            defense.back.remainder = active ? prior.backDamageRemainder : 0;
+            const result = this.resolveFormationDamage(defense.front, defense.back,
+              sum ? raw * attack.normal / sum : 0, sum ? raw * attack.flank / sum : 0);
+            actor.formationSkirmish = { day: nowDay, frontDamageRemainder: result.remF, backDamageRemainder: result.remB };
+            actor.hp -= result.lossF + result.lossB;
+            if (actor.archerCount) actor.archerCount = Math.max(0, actor.archerCount - result.lossB);
+            return result.lossF + result.lossB;
+          };
+          const townMen = u.hp;
+          const uDmg = hit(enemy, enemyFormation, townAttack, 0.09, 2);
+          hit(u, townFormation, enemyAttack, 0.06, 1);
+          if (roamingBandit) {
+            const regularMen = REGULAR_UNIT_KEYS.has(u.unitKey) ? townMen : 0;
+            const militiaMen = u.unitKey === 'unit_militia_wood' ? townFormation.front.hp : 0;
+            const moraleLoss = Math.max(1, Math.floor(uDmg * (regularMen ? 1.2 : 0.65))) +
+              this._getBanditMoraleShock(regularMen, militiaMen) + townFormation.back.hp * 0.25;
+            enemy.morale = Math.max(0, Number((Math.min(ROAMING_BANDIT_MORALE, enemy.morale ?? ROAMING_BANDIT_MORALE) -
+              moraleLoss).toFixed(2)));
+          }
+          if (enemy.hp <= 0 || (roamingBandit && enemy.morale === 0)) {
+            const townId = u.sourceSettlementId || (u.faction === 'quwo' ? 'town_quwo' : 'cap_jieyi');
+            const town = this.sim.settlementById.get(townId);
+            if (town && enemy.carryingLoot) {
+              const tSt = this.sim.ensureSettlementStock(town);
+              if (tSt) {
+                tSt.grain += Math.max(0, Math.round(enemy.carryingLoot.grain || 0));
+                tSt.wealth += Math.max(0, Math.round(enemy.carryingLoot.wealth || 0));
+              }
+            }
+            if (enemy.sourceCampId) {
+              const camp = (this.sim.nomadCamps || []).find((c) => c.id === enemy.sourceCampId);
+              if (camp) {
+                camp.suppressedUntilDay = Math.max(camp.suppressedUntilDay || 0, nowDay + 120);
+                camp.troops = Math.max(8, (camp.troops || 20) - Math.min(6, Math.max(1, (camp.troops || 20) - 8)));
+              }
+            }
+            if (this.sim.townFrontierState?.[townId]) {
+              this.sim.townFrontierState[townId].threat = Math.max(0, (this.sim.townFrontierState[townId].threat || 0) - 2);
+            }
+            const provName = this.sim.provById.get(u.provId)?.name || '荒野';
+            this.sim.pushEvent(`【官军截剿告捷】${u.name} 于【${provName}】击溃【${enemy.name}】${enemy.carryingLoot ? '，夺回所掠粮财' : ''}！`);
+            this._removeActor(enemy.id);
+            if (u.hp > 0) {
+              if (u.role === 'patrol') {
+                u.pursuitTargetId = null;
+                this._assignNextPatrolPath(u);
+              } else if (u.role === 'town_purge') {
+                u.pursuitTargetId = null;
+              }
+            }
+          }
+          if (u.hp <= 0) {
+            this.sim.pushEvent(`【官军受挫退守】${u.name} 遭【${enemy.name}】击溃退回整备！`);
+            this._recordStandingPatrolLoss(u);
+            this._removeActor(u.id);
+          }
+          continue;
+        }
+
+        // 清剿军抵达目标蛮族营地后的围营清剿回合
+        if (u.role === 'town_purge' && u.purgeState === 'advancing') {
+          const camp = (this.sim.nomadCamps || []).find((c) => c.id === u.targetCampId);
+          const townId = u.homeSettlementId || u.sourceSettlementId || 'cap_jieyi';
+          const town = this.sim.settlementById.get(townId);
+          if (!camp || !town || town.is_reserved_slot) {
+            u.purgeState = 'returning';
+            continue;
+          }
+          if (u.provId === camp.anchor_id) {
+            u.path = [];
+            u.purgeSiegeDays = (u.purgeSiegeDays || 0) + 1;
+            const campGarrison = Math.max(6, Math.min(34, Math.round((camp.troops || 30) * 0.45)));
+            const uLoss = Math.max(1, Math.round(campGarrison * 0.14));
+            const campLoss = Math.max(2, Math.round(u.hp * 0.28));
+            const campFloor = (camp.tier || 2) >= 3 ? 45 : 10;
+            u.hp = Math.max(0, u.hp - uLoss);
+            camp.troops = Math.max(campFloor, (camp.troops || 20) - campLoss);
+            if (u.hp <= 0) {
+              this.sim.pushEvent(`【北伐受挫】${town.name}清剿偏师力战失利于【${camp.name}】营前。`);
+              this._removeActor(u.id);
+              continue;
+            }
+            if (camp.troops <= campFloor || u.purgeSiegeDays >= 4) {
+              camp.suppressedUntilDay = nowDay + 300;
+              const cSt = this.sim.ensureNomadStock(camp);
+              const tSt = this.sim.ensureSettlementStock(town);
+              if (cSt && tSt) {
+                const takeG = Math.min(Math.round((cSt.grain || 0) * 0.40), 50);
+                const takeW = Math.min(Math.round((cSt.wealth || 0) * 0.40), 40);
+                cSt.grain = Math.max(0, (cSt.grain || 0) - takeG);
+                cSt.wealth = Math.max(0, (cSt.wealth || 0) - takeW);
+                tSt.grain += takeG;
+                tSt.wealth += takeW;
+              }
+              if (this.sim.townFrontierState?.[townId]) {
+                this.sim.townFrontierState[townId].threat = 0;
+                this.sim.townFrontierState[townId].offendingCampId = null;
+              }
+              u.purgeState = 'returning';
+              u.path = this.findPathAStar(u.provId, town.anchor_id, false);
+              this._updateActorFacing(u);
+              this.sim.pushEvent(`【北漠清剿大捷】${town.name}远征军攻破【${camp.name}】大营，重创敌骑（余 ${camp.troops} 骑）使其远遁蛰伏！`);
+            }
+          }
+        }
+      }
+    }
+
+    _syncCachedTroopCounts() {
+      let player = 0;
+      let jieyi = 0;
+      let quwo = 0;
+      for (const a of this.actors) {
+        if ((a.hp ?? 0) <= 0) continue;
+        if (a.faction === 'player' && a.role === 'player_army') {
+          player += Math.max(0, Math.round(a.hp || 0));
+        } else if (a.faction === 'jieyi' && (a.role === 'patrol' || a.role === 'hostile')) {
+          jieyi += Math.max(0, Math.round(a.hp || 0));
+        } else if (a.faction === 'quwo' && (a.role === 'patrol' || a.role === 'hostile')) {
+          quwo += Math.max(0, Math.round(a.hp || 0));
+        }
+      }
+      this.sim.cachedTroopCounts = { player, jieyi, quwo };
+      return this.sim.cachedTroopCounts;
+    }
+
+
+    _getDiplomaticAggressor(actor) {
+      if (!actor || actor.faction === 'player' || actor.faction === 'neutral_report') return null;
+      const sim = this.sim;
+      const origin = sim.settlementById.get(actor.sourceSettlementId || actor.homeSettlementId || actor.ownerVillageId);
+      if (sim.isDiplomaticNpc(origin)) return sim.getSuzerainSettlement(origin) || origin;
+      if (actor.faction === 'neutral' || !actor.faction) return null;
+      const seats = sim.settlements.filter((s) => sim.isDiplomaticNpc(s) && s.owner === actor.faction && !s.protectorId && !s.suzerainSettlementId);
+      return seats.sort((a, b) => b.tier - a.tier || b.households - a.households)[0] || null;
+    }
+
+    getProtectedAttackNotice() {
+      return this.sim.pendingProtectedAttackState.find((item) => item.status === 'notice') || null;
+    }
+
+    _notifyProtectedAttack(incident) {
+      incident.status = 'notice';
+      this.sim.setSpeed(0);
+      this.audio?.play('alarm');
+    }
+
+    _startProtectedAttack(village, actor, aggressor) {
+      const sim = this.sim;
+      const incident = {
+        id: `${village.entityUid || village.id}:${aggressor.entityUid || aggressor.id}:${sim.totalDays}`,
+        villageId: village.id,
+        villageName: village.name,
+        villageUid: village.entityUid || village.id,
+        aggressorId: aggressor.id,
+        aggressorName: aggressor.name,
+        aggressorUid: aggressor.entityUid || aggressor.id,
+        aggressorOwner: aggressor.owner,
+        status: 'travel',
+        startedDay: sim.totalDays,
+        scoutId: null,
+      };
+      sim.pendingProtectedAttackState.push(incident);
+      if (sim.isVisible(actor.provId) || village.tiles.some((tile) => sim.isVisible(tile))) {
+        this._notifyProtectedAttack(incident);
+        return incident;
+      }
+      const scout = {
+        id: `protection_scout_${incident.id}`, name: `${village.name}报信猎户`, faction: 'neutral_report',
+        role: 'hunter_scout', scoutState: 'reporting_town', reportBadge: '报', protectedReportId: incident.id,
+        unitKey: 'unit_militia_wood', spriteType: 'unit_militia_wood', homeSettlementId: village.id,
+        provId: village.anchor_id, hp: 4, maxHp: 4, morale: 75, maxMorale: 75,
+        facing: 1, path: [], stepProgress: 0,
+      };
+      incident.scoutId = scout.id;
+      this.actors.push(scout);
+      this._routeProtectedScout(scout);
+      return incident;
+    }
+
+    _routeProtectedScout(scout) {
+      let nearest = null;
+      for (const town of this.sim.getPlayerSeats()) {
+        const path = this.findPathAStar(scout.provId, town.anchor_id);
+        if (scout.provId !== town.anchor_id && path.length === 0) continue;
+        if (!nearest || path.length < nearest.path.length) nearest = { town, path };
+      }
+      scout.protectedReportTownId = nearest?.town.id || null;
+      scout.path = nearest?.path || [];
+      this._updateActorFacing(scout);
+    }
+
+    _stepProtectedScout(scout) {
+      const sim = this.sim;
+      const incident = sim.pendingProtectedAttackState.find((item) => item.id === scout.protectedReportId && item.status === 'travel');
+      if (!incident || sim.totalDays - incident.startedDay >= 180) {
+        sim.pendingProtectedAttackState = sim.pendingProtectedAttackState.filter((item) => item.id !== scout.protectedReportId);
+        this._removeActor(scout.id);
+        return false;
+      }
+      const town = sim.settlementById.get(scout.protectedReportTownId);
+      if (town && !town.is_reserved_slot && town.owner === 'player' && town.tier >= 4 && scout.provId === town.anchor_id) {
+        this._removeActor(scout.id);
+        this._notifyProtectedAttack(incident);
+        return false;
+      }
+      const intercept = this.actors.some((a) => {
+        if (a === scout || a.hp <= 0 || a.protectedRetreatSettlementId || a.provId !== scout.provId ||
+            !['hostile', 'patrol', 'village_defender'].includes(a.role)) return false;
+        const origin = this._getDiplomaticAggressor(a);
+        return (origin?.entityUid || origin?.id) === incident.aggressorUid;
+      });
+      if (intercept) {
+        this._removeActor(scout.id);
+        if (sim.isVisible(scout.provId)) this._notifyProtectedAttack(incident);
+        else sim.pendingProtectedAttackState = sim.pendingProtectedAttackState.filter((item) => item.id !== incident.id);
+        return false;
+      }
+      if (!town || town.is_reserved_slot || town.owner !== 'player' || town.tier < 4 || !scout.path.length) {
+        this._routeProtectedScout(scout);
+      }
+      return true;
+    }
+
+    _checkProtectedRaid(actor) {
+      if (!actor.targetSettlementId || actor.faction === 'player' || actor.hp <= 0 ||
+          !(actor.role === 'hostile' || actor.role === 'patrol' || actor.isPunitiveExpedition)) return false;
+      const sim = this.sim;
+      const village = sim.settlementById.get(actor.targetSettlementId);
+      if (!sim.isPlayerNominal(village)) return false;
+      const aggressor = this._getDiplomaticAggressor(actor);
+      if (!aggressor || sim.getAllianceTruceDays(aggressor) > 0) return false;
+      const nearVillage = village.tiles.includes(actor.provId) || sim.provById.get(actor.provId)?.neighbors.some((edge) => edge.id === village.anchor_id);
+      if (nearVillage && actor.protectedRaidVillageUid !== (village.entityUid || village.id)) {
+        const sibling = this.actors.find((a) => a !== actor && a.targetSettlementId === village.id
+          && a.protectedRaidVillageUid === (village.entityUid || village.id) && this._getDiplomaticAggressor(a) === aggressor);
+        const inProgress = sim.pendingProtectedAttackState.find((item) => item.villageUid === (village.entityUid || village.id)
+          && item.aggressorUid === (aggressor.entityUid || aggressor.id));
+        const incident = sibling ? null : (inProgress || this._startProtectedAttack(village, actor, aggressor));
+        actor.protectedRaidVillageUid = village.entityUid || village.id;
+        actor.protectedRaidIncidentId = sibling?.protectedRaidIncidentId || incident?.id || null;
+        if (this.getProtectedAttackNotice()) return true;
+      }
+      if (actor.provId !== village.anchor_id) {
+        if (!actor.path.length) actor.path = this.findPathAStar(actor.provId, village.anchor_id, Boolean(actor.chariot));
+        return false;
+      }
+      const stock = sim.ensureSettlementStock(village);
+      stock.grain -= Math.min(stock.grain, 35);
+      stock.wealth -= Math.min(stock.wealth, 15);
+      sim.recordNpcBattleLoss(village);
+      this._withdrawProtectedRaid(actor, aggressor);
+      return false;
+    }
+
+    _withdrawProtectedRaid(actor, aggressor) {
+      actor.targetSettlementId = null;
+      actor.stepProgress = 0;
+      actor.protectedRetreatSettlementId = aggressor.id;
+      actor.path = this.findPathAStar(actor.provId, aggressor.anchor_id, Boolean(actor.chariot));
+      this._updateActorFacing(actor);
+    }
+
+    _finishProtectedRetreat(actor) {
+      if (!actor.protectedRetreatSettlementId) return false;
+      const home = this.sim.settlementById.get(actor.protectedRetreatSettlementId);
+      if (home && !home.is_reserved_slot && actor.provId !== home.anchor_id) {
+        if (!actor.path.length) actor.path = this.findPathAStar(actor.provId, home.anchor_id, Boolean(actor.chariot));
+        if (actor.path.length) return false;
+      }
+      if (Array.isArray(actor.patrolTargets) && actor.patrolTargets.length > 1) {
+        actor.protectedRetreatSettlementId = null;
+        actor.role = 'patrol';
+        actor.isPunitiveExpedition = false;
+        actor.threatAlerted = false;
+        this._assignNextPatrolPath(actor);
+      } else {
+        this._removeActor(actor.id);
+      }
+      return true;
+    }
+
+    getProtectedAttackDemand(incident) {
+      const aggressor = this.sim.settlementById.get(incident?.aggressorId);
+      const size = Math.max(0, aggressor?.households || 0);
+      return { wealth: Math.min(180, 80 + Math.floor(size * 0.35)), grain: Math.min(220, 100 + Math.floor(size * 0.45)) };
+    }
+
+    resolveProtectedAttack(choice) {
+      const incident = this.getProtectedAttackNotice();
+      if (!incident || !['demand', 'claim'].includes(choice)) return { ok: false, msg: '当前无待定的庇护告急。' };
+      const sim = this.sim;
+      sim.pendingProtectedAttackState = sim.pendingProtectedAttackState.filter((item) => item.id !== incident.id);
+      const aggressor = sim.settlementById.get(incident.aggressorId);
+      if (!sim.isDiplomaticNpc(aggressor) || (aggressor.entityUid || aggressor.id) !== incident.aggressorUid || aggressor.owner !== incident.aggressorOwner) {
+        return { ok: false, msg: '原进攻方已失去外交主体资格。' };
+      }
+      const { wealth, grain } = this.getProtectedAttackDemand(incident);
+      if (choice === 'demand') {
+        const force = sim.getFactionPowerComparison(aggressor.id);
+        const otherFront = this.actors.some((a) => a.protectedRaidIncidentId !== incident.id && a.targetSettlementId
+          && ['hostile', 'patrol'].includes(a.role) && this._getDiplomaticAggressor(a) === aggressor
+          && a.targetSettlementId !== incident.villageId && a.hp > 0);
+        const stock = sim.ensureSettlementStock(aggressor);
+        if ((force.aiPower < force.playerPower || otherFront) && stock.wealth >= wealth && stock.grain >= grain) {
+          stock.wealth -= wealth;
+          stock.grain -= grain;
+          sim.resources.wealth += wealth;
+          sim.resources.grain += grain;
+          for (const a of this.actors) {
+            if (a.targetSettlementId === incident.villageId && this._getDiplomaticAggressor(a) === aggressor) {
+              this._withdrawProtectedRaid(a, aggressor);
+            }
+          }
+          const msg = `${aggressor.name}交付 ${wealth} 财、${grain} 粮，并撤出对${incident.villageName}的进攻。`;
+          sim.pushEvent(`【庇护索偿】${msg}`);
+          return { ok: true, paid: true, wealth, grain, aggressorId: aggressor.id, msg };
+        }
+        sim.grantCasusBelli(aggressor.id, '拒绝赔偿庇护村', 360, 'protected_attack');
+      } else {
+        sim.grantCasusBelli(aggressor.id, '问罪犯庇之师', 540, 'protected_attack');
+        sim.adjustSettlementRelScore(aggressor.id, -40);
+        for (const subject of sim.settlements) {
+          if (subject.owner === 'player' && subject.id !== sim.playerSettlementId && (subject.isVassal || subject.isKinBranch)) {
+            subject.vassalLoyalty = Math.min(100, (subject.vassalLoyalty ?? 72) + 5);
+          } else if (sim.isPlayerNominal(subject)) {
+            sim.adjustSettlementRelScore(subject.id, 5);
+          }
+        }
+      }
+      const days = choice === 'claim' ? 540 : 360;
+      const msg = `${choice === 'claim' ? '问罪' : '对方拒赔'}，获得对${aggressor.name}的 ${days} 日正当宣称。`;
+      sim.pushEvent(`【庇护告急】${msg}`);
+      return { ok: true, paid: false, days, aggressorId: aggressor.id, msg };
+    }
+
+    dispatchAiSuzerainExpedition(info) {
+      if (!info) return [];
+      const suzId = info.suzerainId || 'cap_jieyi';
+      const suz = this.sim.settlementById.get(suzId);
+      if (!suz || suz.is_reserved_slot || suz.owner === 'player') return [];
+      let target = info.targetSettlementId ? this.sim.settlementById.get(info.targetSettlementId) : null;
+      if (!target || target.is_reserved_slot || (target.owner !== 'player' && !this.sim.isPlayerNominal(target))) {
+        target = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      }
+      if (!target || target.is_reserved_slot) return [];
+
+      const dispatched = [];
+      const factionKey = info.faction || (suzId === 'cap_jieyi' ? 'jieyi' : (suzId === 'town_quwo' ? 'quwo' : suz.owner));
+      const standingIds = suzId === 'cap_jieyi'
+        ? ['ai_jieyi_chariot', 'ai_jieyi_patrol']
+        : (suzId === 'town_quwo' ? ['ai_quwo_patrol'] : []);
+
+      for (const uid of standingIds) {
+        const u = this.actors.find((a) => a.id === uid && (a.hp ?? 0) > 0 && !this.isActorInCombat(a.id));
+        if (!u) continue;
+        u.role = 'hostile';
+        u.threatAlerted = true;
+        u.isPunitiveExpedition = true;
+        u.sourceSettlementId = suz.id;
+        u.protectedRaidVillageUid = null;
+        u.protectedRaidIncidentId = null;
+        u.protectedRetreatSettlementId = null;
+        u.targetSettlementId = target.id;
+        u.path = this.findPathAStar(u.provId, target.anchor_id, Boolean(u.chariot));
+        u.stepProgress = 0;
+        this._updateActorFacing(u);
+        if ((suz.tier || 1) >= 3 && u.archerCount == null) u.archerCount = Math.floor(u.hp * 0.25);
+        dispatched.push(u);
+      }
+
+      if (dispatched.length === 0) {
+        const isJieyi = suzId === 'cap_jieyi';
+        const useChariot = isJieyi;
+        const hp = isJieyi ? 30 : 22;
+        const unit = {
+          id: `${factionKey}_punitive_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}`,
+          name: isJieyi ? '解邑亲卫战车' : (suzId === 'town_quwo' ? '曲沃讨伐精锐' : `${suz.name}讨伐军`),
+          faction: factionKey,
+          role: 'hostile',
+          sourceSettlementId: suz.id,
+          unitKey: useChariot ? 'unit_chariot_town' : 'unit_inf_bronze',
+          spriteType: useChariot ? 'unit_chariot' : 'unit_inf_bronze',
+          provId: suz.anchor_id,
+          hp,
+          maxHp: hp,
+          archerCount: (suz.tier || 1) >= 3 ? Math.floor(hp * 0.25) : 0,
+          morale: 88,
+          maxMorale: 88,
+          chariot: useChariot,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: -1,
+          threatAlerted: true,
+          isPunitiveExpedition: true,
+          targetSettlementId: target.id,
+          path: this.findPathAStar(suz.anchor_id, target.anchor_id, useChariot),
+          stepProgress: 0,
+        };
+        this._updateActorFacing(unit);
+        this.actors.push(unit);
+        dispatched.push(unit);
+      }
+      if (!this.sim.isPlayerNominal(target)) this.audio?.play('alarm');
+      return dispatched;
+    }
+
+    /**
+     * 刷出一支逼近玩家聚落 3 格范围的敌对掠队（同时触发本村猎户斥候回村+奔赴解邑汇报，并自动暂停）
+     */
+    spawnThreatRaider() {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!ps) {
+        this.sim.pushEvent('请先立桩建村，再演练村落告急事件。');
+        return null;
+      }
+      const dMap = this.sim.bfsGraphDist(ps.tiles, false, 4);
+      let spawnId = null;
+      for (const [tid, dist] of dMap.entries()) {
+        if (dist === 3) {
+          spawnId = tid;
+          break;
+        }
+      }
+      if (!spawnId) {
+        for (const [tid, dist] of dMap.entries()) {
+          if (dist === 2) {
+            spawnId = tid;
+            break;
+          }
+        }
+      }
+      if (!spawnId) return null;
+
+      const isBanditRoute = this.sim.route === 'bandit';
+      const raider = {
+        id: `raider_${Date.now().toString(36)}`,
+        name: isBanditRoute ? '野盗劫掠队' : '游猎狄人掠队',
+        faction: isBanditRoute ? 'bandits' : 'di_tribes',
+        role: 'hostile',
+        unitKey: isBanditRoute ? 'unit_militia_wood' : 'unit_nomad',
+        spriteType: isBanditRoute ? 'unit_militia_wood' : 'unit_nomad',
+        provId: spawnId,
+        hp: 20,
+        maxHp: 20,
+        morale: isBanditRoute ? 75 : this.sim.keyIndex.unit_nomad['基础士气'],
+        maxMorale: isBanditRoute ? 75 : this.sim.keyIndex.unit_nomad['基础士气'],
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        facing: 1,
+        threatAlerted: false,
+        targetSettlementId: ps.id,
+        path: this.findPathAStar(spawnId, ps.anchor_id, false),
+        stepProgress: 0,
+      };
+      this._updateActorFacing(raider);
+      this.actors.push(raider);
+
+      // 触发玩家本村猎户斥候：发现敌军 -> 回村告警并即刻奔赴友好城镇【解邑】汇报
+      const scout = this.ensureVillageHunterScout(ps.id);
+      const jieyi = this.sim.settlementById.get('cap_jieyi');
+      if (scout && jieyi) {
+        ps.alertedByScout = true;
+        scout.autoExplore = false;
+        scout.exploreTargetTile = null;
+        scout.reportedEnemyId = raider.id;
+        scout.scoutState = 'reporting_town';
+        scout.reportBadge = '报';
+        scout.path = this.findPathAStar(scout.provId, jieyi.anchor_id, false);
+        this._updateActorFacing(scout);
+        this.sim.pushEvent(`【猎户急报】${scout.name} 窥见【${raider.name}】迫近，已回村敲锣告警并奔赴【解邑】求援！`);
+      }
+
+      this.checkVillageThreat();
+      return raider;
+    }
+
+    _getSiegeGarrisonSpec(s, { rallyVillageMilitia = false } = {}) {
+      if (!s) return null;
+      const debuff = Math.min(0.45, this.sim.flags?.targetDefenseDebuff?.[s.id] || 0);
+      const popCap = this.sim.getSettlementMaxArmyCap(s);
+      const deployedOut = this.getDeployedMenForSettlement(s.id);
+      const availPool = Math.max(2, popCap - deployedOut);
+      let baseHp = Math.max(2, Math.min(availPool, Math.round(popCap * 0.85)));
+      let morale = 45;
+      let fortMult = 1.0;
+      let unitKey = 'unit_militia_wood';
+      let spriteType = 'unit_militia_wood';
+      let chariot = false;
+      let name = `${s.name}守村乡勇`;
+      let fortLabel = '简陋柴篱（守防×1.00）';
+      let riskLabel = '';
+      let isMajorCity = false;
+
+      if (s.id === 'cap_luoyi') {
+        baseHp = Math.min(availPool, s.cityDefense);
+        morale = 95;
+        fortMult = 1.75;
+        unitKey = 'unit_inf_bronze';
+        spriteType = unitKey;
+        name = '洛邑王城禁卫';
+        fortLabel = '天子王城双郭（守防×1.75）';
+        isMajorCity = true;
+      } else if (this.sim.isOriginalMajorCapital(s)) {
+        baseHp = Math.min(availPool, 85);
+        morale = 90;
+        fortMult = 1.45;
+        unitKey = this.sim.keyIndex?.unit_chariot_town ? 'unit_chariot_town' : 'unit_militia_wood';
+        spriteType = 'unit_chariot';
+        chariot = true;
+        name = '解邑国都亲卫战车与重步';
+        fortLabel = '双重郭城（守防×1.45）';
+        riskLabel = '⚠ 极高风险：T5 普通城亲卫战车与重步 + 双重郭城高防！';
+        isMajorCity = true;
+      } else if (this.sim.isOriginalMajorTown(s)) {
+        baseHp = Math.min(availPool, 48);
+        morale = 78;
+        fortMult = 1.25;
+        unitKey = this.sim.keyIndex?.unit_guard_iron
+          ? 'unit_guard_iron'
+          : (this.sim.keyIndex?.unit_inf_bronze ? 'unit_inf_bronze' : 'unit_militia_wood');
+        spriteType = 'unit_inf_bronze';
+        name = '曲沃重镇精锐守军';
+        fortLabel = '夯土城垣（守防×1.25）';
+        riskLabel = '⚠ 极高风险：T4 重镇精锐守军 + 夯土城防！';
+        isMajorCity = true;
+      } else if ((s.tier || 1) >= 6 || s.hierarchy === 'capital') {
+        baseHp = Math.max(80, Math.min(availPool, 145));
+        morale = 92;
+        fortMult = 1.65;
+        unitKey = this.sim.keyIndex?.unit_chariot_town ? 'unit_chariot_town' : 'unit_inf_bronze';
+        spriteType = 'unit_chariot';
+        chariot = true;
+        name = `${s.name}国都虎贲战车`;
+        fortLabel = '诸侯王城重郭（守防×1.65）';
+        riskLabel = '⚠ 极高风险：T6 诸侯国都虎贲战车重兵 + 重郭高防！';
+        isMajorCity = true;
+      } else if ((s.tier || 1) >= 4) {
+        const tier = this.sim.getSettlementTierSpec(s.tier);
+        const tierCap = (s.tier || 1) >= 5 ? 95 : 60;
+        baseHp = Math.max(4, Math.min(availPool, tierCap, Math.round(popCap * 0.85)));
+        morale = s.tier >= 5 ? 80 : 72;
+        fortMult = tier.fortMult;
+        unitKey = 'unit_inf_bronze';
+        spriteType = 'unit_inf_bronze';
+        name = s.name + '城防守军';
+        fortLabel = '夯土城垣（守防×' + fortMult.toFixed(2) + '）';
+      } else if ((s.tier || 1) >= 3) {
+        baseHp = Math.max(4, Math.min(availPool, Math.round(popCap * 0.85)));
+        morale = 64;
+        fortMult = 1.15;
+        name = `${s.name}坞堡健卒`;
+        fortLabel = '豪强坞壁（守防×1.15）';
+      } else if (s.tier >= 2 || s.kind === 'bandit') {
+        baseHp = Math.max(3, Math.min(availPool, Math.round(popCap * 0.85)));
+        morale = 55;
+        fortMult = 1.08;
+        name = `${s.name}守寨乡勇`;
+        fortLabel = '坞寨木栅（守防×1.08）';
+      }
+
+      let expectedHp = Math.max(2, Math.min(availPool, Math.round(baseHp * (1 - debuff))));
+      if (s.kind === 'bandit' && s.banditGarrison != null) {
+        expectedHp = Math.max(1, Math.round(s.banditGarrison * (1 - debuff)));
+      } else if (rallyVillageMilitia && (s.tier || 1) === 1 && s.hierarchy === 'village') {
+        expectedHp = Math.round(Math.max(0, popCap - deployedOut) * (1 - debuff));
+      }
+      return { baseHp, expectedHp, morale, fortMult, unitKey, spriteType, chariot, name, fortLabel, riskLabel, isMajorCity };
+    }
+
+    /**
+     * P 社式自由接敌宣战 + 近距奇袭 + 截留逃信斥候机制：
+     * 玩家可先自由行军潜伏到目标附近（<=2格）甚至截断其赴解邑官道，再突然宣战奇袭！
+     */
+    _getCommandedAttackUnits() {
+      const selSingle = this.selectedActorId
+        ? this.actors.find((a) => a.id === this.selectedActorId && a.faction === 'player' && a.role === 'player_army' && !a.campaignId && !this._isAllianceUnitLocked(a) && (a.hp ?? 0) > 0 && !a.deployedInCombatId)
+        : null;
+      const activeGroupId = this.selectedCorpsId || this.selectedCommanderId;
+      if (activeGroupId) {
+        const group = this.getCommanderArmies(activeGroupId, { includePatrol: true }).filter((u) => !this.isActorInCombat(u.id) && !this._isAllianceUnitLocked(u));
+        if (group.length > 0) return group;
+      }
+      if (selSingle) return [selSingle];
+      const fallback = this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && !a.campaignId && !this._isAllianceUnitLocked(a) && (a.hp ?? 0) > 0 && !a.deployedInCombatId);
+      return fallback ? [fallback] : [];
+    }
+
+    canLaunchCloseSurpriseAttack(actorOrUnits, targetVillageOrId) {
+      const units = Array.isArray(actorOrUnits)
+        ? actorOrUnits.filter(Boolean)
+        : (actorOrUnits ? [actorOrUnits] : this._getCommandedAttackUnits());
+      const target = typeof targetVillageOrId === 'string'
+        ? this.sim.settlementById.get(targetVillageOrId)
+        : targetVillageOrId;
+      const royalBlock = this.sim.getRoyalCapitalAttackBlock(target);
+      if (royalBlock || !target || target.is_reserved_slot || units.length === 0) {
+        const msg = royalBlock || '无效目标或当前无可用攻击部队。';
+        return { ok: false, exempt: false, isClose: false, dist: 99, reason: msg, msg };
+      }
+
+      const dMap = this.sim.bfsGraphDist([units[0].provId], false, 4);
+      const dist = dMap.has(target.anchor_id) ? dMap.get(target.anchor_id) : 99;
+      const totalMen = units.reduce((sum, u) => sum + Math.max(0, Math.round(u.hp || 0)), 0);
+
+      // 最高优先级豁免铁律：已翻红敌对聚落与山匪据点豁免奇袭平地/警戒限制
+      if (typeof this.sim.isWarJustificationExempt === 'function' && this.sim.isWarJustificationExempt(target)) {
+        return {
+          ok: true,
+          exempt: true,
+          isClose: dist <= 2,
+          dist,
+          totalMen,
+          reason: '',
+          msg: '',
+        };
+      }
+
+      if (dist > 2) {
+        const msg = `距目标超过 2 格（当前 ${dist === 99 ? '>4' : dist} 格），无法发动近距奇袭`;
+        return { ok: false, exempt: false, isClose: false, dist, totalMen, reason: msg, msg };
+      }
+
+      const nowDay = this.sim.totalDays || 1;
+      if ((target.alertedUntilDay || 0) > nowDay) {
+        const rem = target.alertedUntilDay - nowDay;
+        const msg = `【${target.name}】全村闭栅戒备中（余 ${rem} 日），无法再行奇袭`;
+        return {
+          ok: false,
+          exempt: false,
+          isClose: true,
+          blockedByAlert: true,
+          alertRemainingDays: rem,
+          dist,
+          totalMen,
+          reason: msg,
+          msg,
+        };
+      }
+
+      const isLightForce = totalMen <= 20;
+      const hasCoverOrAmbush = units.every((u) => {
+        const p = this.sim.provById.get(u.provId);
+        const tid = p ? Number(p.terrain_id) : -1;
+        const terrainCover = tid >= 2 && tid <= 5;
+        const ambushBuff = Boolean(u.ambush && (u.ambushDaysLeft || 0) > 0);
+        return terrainCover || ambushBuff;
+      });
+      const leadProv = this.sim.provById.get(units[0].provId);
+      const terrainId = leadProv ? Number(leadProv.terrain_id) : -1;
+      if (!hasCoverOrAmbush && !isLightForce) {
+        const msg = '大军列阵平地无处藏形，仅可正面宣战攻伐';
+        return {
+          ok: false,
+          exempt: false,
+          isClose: true,
+          blockedByOpenPlain: true,
+          dist,
+          totalMen,
+          terrainId,
+          hasTerrainCover: false,
+          hasAmbushBuff: false,
+          isLightForce: false,
+          reason: msg,
+          msg,
+        };
+      }
+
+      return {
+        ok: true,
+        exempt: false,
+        isClose: true,
+        dist,
+        totalMen,
+        terrainId,
+        hasTerrainCover: terrainId >= 2 && terrainId <= 5,
+        hasAmbushBuff: Boolean(units[0].ambush && (units[0].ambushDaysLeft || 0) > 0),
+        isLightForce,
+        reason: '',
+        msg: '',
+      };
+    }
+
+    canAttackVillage(settlementId) {
+      const s = this.sim.settlementById.get(settlementId);
+      const royalBlock = this.sim.getRoyalCapitalAttackBlock(s);
+      if (royalBlock) return { ok: false, targetAllowed: false, msg: royalBlock };
+      const isPlayerBanditHome = Boolean(
+        s && s.owner === 'player_bandit' && (this.sim.route === 'bandit' || s.id === this.sim.playerSettlementId)
+      );
+      if (
+        !s || s.is_reserved_slot || s.owner === 'player' || isPlayerBanditHome
+      ) {
+        return { ok: false, targetAllowed: false, hasArmy: false, isMajorCity: false, msg: '仅可向非己方在籍城邑、重镇、坞堡或山寨发起进攻。' };
+      }
+      if (this.sim.getAllianceTruceDays(s) > 0) {
+        return { ok: false, targetAllowed: false, hasArmy: false, msg: '互不侵犯条约有效，无法进攻盟友。' };
+      }
+      if ([this.campaign, this.autonomousCampaign].some((c) =>
+        c?.targetId === s.id && !['returning', 'awaitingOrder'].includes(c.phase))) {
+        return { ok: false, targetAllowed: true, hasArmy: false, msg: '此村正在由联军征讨。' };
+      }
+      const spec = this._getSiegeGarrisonSpec(s);
+      const anyArmy = this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && !a.campaignId && !this._isAllianceUnitLocked(a) && (a.hp ?? 0) > 0 && !a.deployedInCombatId);
+      if (!anyArmy) {
+        return { ok: false, targetAllowed: true, hasArmy: false, isMajorCity: spec.isMajorCity, garrisonSpec: spec, settlement: s, msg: '开局暂无可用常备军，须先在「礼政」征发木石乡勇。' };
+      }
+      const commanded = this._getCommandedAttackUnits();
+      const playerArmy = commanded[0] || anyArmy;
+      return { ok: true, targetAllowed: true, hasArmy: true, isMajorCity: spec.isMajorCity, garrisonSpec: spec, settlement: s, playerArmy, attackUnits: commanded.length > 0 ? commanded : [anyArmy], msg: '' };
+    }
+
+    attackVillage(settlementId, opts = {}) {
+      const chk = this.canAttackVillage(settlementId);
+      if (!chk.ok) return { ok: false, msg: chk.msg };
+      const { settlement: s, playerArmy } = chk;
+      const openedWar = !this.sim.isSettlementHostile(s);
+      const units = (chk.attackUnits && chk.attackUnits.length > 0) ? chk.attackUnits : [playerArmy];
+
+      const dMap = this.sim.bfsGraphDist([playerArmy.provId], false, 4);
+      const attackDist = dMap.has(s.anchor_id) ? dMap.get(s.anchor_id) : 99;
+      const isExempt = typeof this.sim.isWarJustificationExempt === 'function' && this.sim.isWarJustificationExempt(s);
+      const modeOpt = (opts && typeof opts === 'object' && opts.mode) ? opts.mode : 'auto';
+      let isSurprise = false;
+      if (!isExempt) {
+        const surpChk = this.canLaunchCloseSurpriseAttack(units, s);
+        if (modeOpt === 'surprise') {
+          if (!surpChk.ok) {
+            return { ok: false, reason: surpChk.reason || surpChk.msg, msg: surpChk.msg || surpChk.reason };
+          }
+          isSurprise = true;
+        } else if (modeOpt === 'formal') {
+          isSurprise = false;
+        } else {
+          isSurprise = attackDist <= 2 && surpChk.ok;
+        }
+      }
+
+      let anyReachable = false;
+      let lastReason = '';
+      let maxEtaDays = 0;
+      let totalHp = 0;
+      for (const u of units) {
+        u.interceptTargetId = null;
+        if (u.isPatrolGuard && u.patrolMode !== 'campaign') {
+          this.setPatrolGuardMode('campaign', { targetCorpsId: u.attachedArmyId || 'INDEPENDENT', quiet: true });
+        }
+        if (this.isActorInCombat(u.id)) {
+          const curCb = this.combats.find((c) => c.prov?.id === u.provId);
+          if (curCb && u.provId === s.anchor_id) anyReachable = true;
+          continue;
+        }
+        const moveRes = this.orderMove(u.id, s.anchor_id, { singleOnly: true, quiet: true });
+        if (moveRes.ok || u.provId === s.anchor_id) {
+          u.targetAttackSettlementId = s.id;
+          u.surpriseAttack = isSurprise;
+          const meta = this.getActorOrderMeta(u);
+          u.orderStatusText = meta.statusText;
+          maxEtaDays = Math.max(maxEtaDays, meta.etaDays || 0);
+          totalHp += Math.max(0, u.hp || 0);
+          anyReachable = true;
+        } else {
+          lastReason = moveRes.reason || lastReason;
+        }
+      }
+      if (!anyReachable) {
+        return { ok: false, msg: lastReason || '部队无法抵达该聚落。' };
+      }
+
+      // V5.2 / V7.4d：「师出有名」判定与远宣/奇袭/豁免差异惩罚（瞬间结算）
+      const cbEval = this.sim.applyWarJustificationPenalty(s, { isSurprise });
+
+      // V6.1 模块 3：严格区分「直辖村（立即激怒城/镇调兵）」与「口头庇护村 / 中立村（绝不报官、绝不翻脸索贿）」
+      const esc = this.sim.evaluateVillageAttackEscalation(s);
+      s.scoutReportedToTown = false;
+      s.scoutIntercepted = false;
+
+      if (esc.mode === 'direct_hostile') {
+        this.sim.declareHostilityOnVillage(s);
+        const parentFaction = esc.parentFaction;
+        const defenders = this.actors.filter((a) => a.faction === parentFaction && a.role === 'patrol');
+        for (const u of defenders) {
+          u.role = 'hostile';
+          u.threatAlerted = true;
+          u.path = this.findPathAStar(u.provId, playerArmy.provId, u.chariot);
+          this._updateActorFacing(u);
+        }
+        const isCapitalAttack = this.sim.isOriginalMajorCapital(s) || this.sim.isOriginalMajorTown(s);
+        this.sim.pushEvent(
+          isCapitalAttack
+            ? `【兵临城下 · 宗庭震怒！】我军直指【${s.name}】本体！${esc.parentName}及其全境直辖村立时全面翻红宣战，主力兵马出城迎击！`
+            : `【敢犯直辖 · 城主翻红出兵！】我军进攻【${esc.parentName}】直辖核心村【${s.name}】，${esc.parentName}宗庭立时全面宣战，主力兵马直扑而来！`
+        );
+        this.audio?.play('alarm');
+      } else {
+        this.sim.markSingleVillageHostile(s);
+        // 清理此村任何巡边猎户（口头庇护村与独立中立村绝不发报信斥候赴城索贿）
+        this.actors = this.actors.filter((a) => !(a.role === 'hunter_scout' && a.homeSettlementId === s.id));
+        const modeTag = s.subType === 'nominal'
+          ? `（【${esc.parentName}】仅为口头庇护，绝不会出兵或索贿）`
+          : '（独立村落无主城庇护）';
+        const multiTxt = units.length > 1 ? `（共 ${units.length} 路分队合围进发）` : '';
+        this.sim.pushEvent(
+          isSurprise
+            ? `【近距奇袭】${playerArmy.name}${multiTxt} 突袭【${s.name}】${modeTag}！${cbEval.hasCb ? '师出有名！' : `师出无名(威望${cbEval.appliedPrestigeDelta})！`}`
+            : `【宣战攻村】${playerArmy.name}${multiTxt} 进犯【${s.name}】${modeTag}！${cbEval.hasCb ? '名正言顺。' : `无名兴师(威望${cbEval.appliedPrestigeDelta})。`}`
+        );
+        this.audio?.play('alarm');
+      }
+
+      if (openedWar || !isSurprise) this.sim.recordPlayerOffensiveWar(s);
+      for (const u of units) {
+        if (u.provId === s.anchor_id && !this.isActorInCombat(u.id)) {
+          this._beginVillageSiege(u, s);
+        }
+      }
+      const activeGroupId = this.selectedCorpsId || this.selectedCommanderId;
+      const groupName = activeGroupId
+        ? this.getCorpsDefaultName(this._resolveCorpsIdFromCmdOrId(activeGroupId))
+        : (units[0]?.name || playerArmy.name);
+      return {
+        ok: true,
+        isSurprise,
+        cbEval,
+        escalation: esc,
+        unitCount: units.length,
+        totalHp,
+        groupName,
+        settlementId: s.id,
+        settlementName: s.name,
+        destProvId: s.anchor_id,
+        etaDays: maxEtaDays,
+        orderKind: 'attack',
+        msg: esc.mode === 'direct_hostile'
+          ? `已直犯【${esc.parentName}】直辖村！${esc.parentName}已全面翻红并调兵反击！`
+          : `已向【${s.name}】宣战${s.subType === 'nominal' ? `（${esc.parentName}口头庇护村 · 宗主不管死活）` : ''}！`,
+      };
+    }
+
+    purgeSettlementFormerUnits(settlementId, opts = {}) {
+      if (!settlementId) return 0;
+      const st = this.sim.settlementById.get(settlementId);
+      const tileSet = new Set(st?.tiles || []);
+      const isPlayerNow = Boolean(st && !st.is_reserved_slot && (st.owner === 'player' || st.owner === 'player_bandit' || st.isVassal || st.isKinBranch));
+      const isOrigMajor = Boolean(st && (this.sim.isOriginalMajorCapital(st) || this.sim.isOriginalMajorTown(st)));
+      const factionMatch = (opts.purgeFaction && isOrigMajor)
+        ? (settlementId === 'cap_jieyi' ? 'jieyi' : (settlementId === 'town_quwo' ? 'quwo' : null))
+        : null;
+      let cancelledRaiders = 0;
+      const removedIds = this._removeActorsWhere((a) => {
+        if (a.faction === 'player') return false;
+        if (a.role === 'mercenary_raider' && a.targetSettlementId === settlementId) {
+          cancelledRaiders += 1;
+          return true;
+        }
+        if (factionMatch && a.faction === factionMatch && a.role !== 'caravan') {
+          return true;
+        }
+        const belongsByLink = a.homeSettlementId === settlementId || a.ownerVillageId === settlementId;
+        const belongsByTile = a.role === 'village_defender' && tileSet.has(a.provId);
+        return belongsByLink || belongsByTile;
+      });
+      if (cancelledRaiders > 0 && isPlayerNow) {
+        this.sim.pushEvent(`【雇佣狄骑散归】目标【${st.name}】已归顺我宗，原定南下袭扰的雇佣游骑自行退散北荒。`);
+      }
+      // 同步清除我军对该村的残留进攻/追击指向，杜绝招安或易主后自己打自己
+      for (const a of this.actors) {
+        if (a.targetAttackSettlementId === settlementId) {
+          a.targetAttackSettlementId = null;
+          a.surpriseAttack = false;
+          if (a.role === 'player_army') a.path = [];
+        }
+      }
+      if (this.pendingThreat && this.pendingThreat.settlement?.id === settlementId) {
+        this.pendingThreat = null;
+      }
+      if (this.pendingProtectorEvent && this.pendingProtectorEvent.settlement?.id === settlementId) {
+        this.pendingProtectorEvent = null;
+      }
+      if (!opts.keepPendingConquest && this.pendingConquest?.settlement?.id === settlementId) {
+        if (this.pendingConquest.campaignId) this._endCampaignOrders('战果已失效。');
+        this.pendingConquest = null;
+      }
+      for (const cb of this.combats || []) {
+        if (cb.campaignId && (removedIds.has(cb.enemy?.id) || cb.targetSettlement?.id === settlementId)) {
+          this._distributeCombatUnitsAfterEnd(cb, (cb.player?.hp || 0) > 0);
+          this._distributeEnemyUnitsAfterEnd(cb);
+        }
+      }
+      this.combats = (this.combats || []).filter((c) => !(removedIds.has(c.enemy?.id) || c.targetSettlement?.id === settlementId));
+      if (this.focusedCombatId && !this.combats.some((c) => c.id === this.focusedCombatId)) {
+        this.focusedCombatId = this.combats[0]?.id || null;
+      }
+      return removedIds.size;
+    }
+
+    _cleanupOrphanDefenders() {
+      const removedIds = this._removeActorsWhere((a) => {
+        if (a.faction === 'player') return false;
+        if (a.role !== 'village_defender' && a.role !== 'hunter_scout') return false;
+        const sid = a.homeSettlementId || a.ownerVillageId;
+        let s = sid ? this.sim.settlementById.get(sid) : null;
+        if (!s && a.role === 'village_defender') {
+          const p = this.sim.provById.get(a.provId);
+          if (p?.settlement_id) s = this.sim.settlementById.get(p.settlement_id);
+        }
+        const invalidOrPlayerOwned = Boolean(
+          !s
+          || s.is_reserved_slot
+          || s.owner === 'player'
+          || s.owner === 'player_bandit'
+          || s.isVassal
+          || s.isKinBranch
+          || s.subType === 'kin_branch'
+        );
+        return invalidOrPlayerOwned && (a.role === 'village_defender' || Boolean(sid));
+      });
+      return removedIds.size;
+    }
+
+
+    isCampaignTarget(s, continuing = false, sponsor = null) {
+      return Boolean(this.sim.phase === 'playing' && this.sim.isDiplomaticNpc(s)
+        && (continuing || (s.households || 0) > 0)
+        && !this.sim.isPlayerNominal(s)
+        && !this.sim.getRoyalCapitalAttackBlock(s) && this.sim.getAllianceTruceDays(s) <= 0
+        && (continuing || sponsor || s.discoveredByPlayer || this.sim.isExplored(s.anchor_id)));
+    }
+
+    getCampaignResponders(sponsor = null) {
+      const leaders = sponsor ? [sponsor] : [...this.sim.getExternalVassals(), ...this.sim.getKinBranches()];
+      return leaders.map((leader) => ({
+        leader,
+        quote: this.canLevyVassalMilitia(leader.id),
+        children: this.sim.getIndirectVassals(leader).map((s) => ({
+          settlement: s,
+          quote: this.canLevyVassalMilitia(s.id, { campaignParentId: leader.id }),
+        })),
+      }));
+    }
+
+    _campaignFor(id) {
+      if (!id) return null;
+      return [this.campaign, this.autonomousCampaign].find((campaign) => campaign?.id === id) || null;
+    }
+
+    _campaignSponsor(campaign) {
+      if (!campaign?.sponsorId) return null;
+      const sponsor = this.sim.settlementById.get(campaign.sponsorId);
+      return sponsor?.entityUid === campaign.sponsorUid ? sponsor : null;
+    }
+
+    _campaignCanLead(leader, target) {
+      return (leader?.tier || 1) >= (target.tier || 1);
+    }
+
+    _campaignGrainStock(campaign) {
+      if (!campaign.sponsorId) return this.sim.resources;
+      const sponsor = this._campaignSponsor(campaign);
+      return sponsor ? this.sim.ensureSettlementStock(sponsor) : null;
+    }
+
+    _campaignRationBudget(target, rallyId, legs, hazards) {
+      const assault = this._campaignAttackRoute(rallyId, target, hazards);
+      if (!assault) return null;
+      const marchDays = this._estimateActorEtaDays({ provId: rallyId, path: assault });
+      let provisions = 0;
+      let returnRations = 0;
+      for (const { home, men, daysToRally } of legs) {
+        const returnPath = this._campaignPath(target.anchor_id, home.anchor_id);
+        if (!returnPath) return null;
+        const returnDays = this._estimateActorEtaDays({ provId: target.anchor_id, path: returnPath });
+        returnRations += men * returnDays;
+        provisions += men * (daysToRally + marchDays + 10 + returnDays);
+      }
+      return { provisions, returnRations, marchDays };
+    }
+
+    _stepCampaignGrain(campaign) {
+      if (campaign.grainRations == null || campaign.grainChargedDay === this.sim.totalDays) return;
+      campaign.grainChargedDay = this.sim.totalDays;
+      const engaged = this.combats.filter((battle) => battle.campaignId === campaign.id);
+      const engagedIds = new Set(engaged.flatMap((battle) => battle.playerUnits.map((unit) => unit.id)));
+      const fieldMen = this._assembledMen(this.actors.filter((actor) => actor.campaignId === campaign.id
+        && actor.faction === 'player' && !engagedIds.has(actor.id)));
+      const battleMen = engaged.reduce((sum, battle) => {
+        const all = battle.playerUnits.reduce((total, unit) => total + unit.contributeHp, 0);
+        const own = battle.playerUnits.reduce((total, unit) => total +
+          (campaign.members.some((m) => m.actorId === unit.id) ? unit.contributeHp : 0), 0);
+        return sum + (all > 0 ? Math.ceil(Math.max(0, battle.player.hp) * own / all) : 0);
+      }, 0);
+      const dailyRations = fieldMen + battleMen;
+      campaign.grainRations = Math.max(0, campaign.grainRations - dailyRations);
+      if (dailyRations && campaign.phase !== 'returning' && campaign.grainRations <= campaign.returnRations) {
+        this._endCampaignOrders('军粮只够班师，全军返乡并退回未发悬赏。', campaign);
+      }
+    }
+
+    _openCampaignWar(campaign, target, units) {
+      const sponsor = this._campaignSponsor(campaign);
+      if (sponsor) {
+        this.sim.pushEvent(`【自主宣战】${sponsor.name}出本邑军粮，起兵攻打${target.name}。`);
+      } else {
+        const escalation = this.sim.evaluateVillageAttackEscalation(target);
+        const wasHostile = this.sim.isSettlementHostile(target);
+        this.sim.applyWarJustificationPenalty(target, { isSurprise: false });
+        if (escalation.mode === 'direct_hostile') {
+          this.sim.declareHostilityOnVillage(target);
+          if (!wasHostile) {
+            for (const actor of this.actors) {
+              if (actor.faction !== escalation.parentFaction || actor.role !== 'patrol') continue;
+              actor.role = 'hostile';
+              actor.threatAlerted = true;
+              actor.path = this.findPathAStar(actor.provId, units[0].provId, actor.chariot);
+              this._updateActorFacing(actor);
+            }
+          }
+        } else {
+          this.sim.markSingleVillageHostile(target);
+        }
+        this.sim.recordPlayerOffensiveWar(target);
+        target.campaignDeclared = true;
+      }
+      this._removeActorsWhere((actor) => actor.role === 'hunter_scout' && actor.homeSettlementId === target.id);
+    }
+
+    _isHostileMilitaryForCampaign(a) {
+      if (!a || (a.hp ?? 0) <= 0 || a.deployedInCombatId) return false;
+      return (
+        this._isFieldHostileActor(a)
+        || a.role === 'village_defender'
+        || a.faction === 'rebel'
+      );
+    }
+
+    _getCampaignHazardTiles(campaignId = null, extraIds = []) {
+      const hardAvoid = new Set(extraIds || []);
+      const softAvoid = new Set();
+      for (const cb of this.combats || []) {
+        if (!cb || (campaignId && cb.campaignId === campaignId)) continue;
+        if (cb.prov?.id !== undefined && cb.prov?.id !== null) hardAvoid.add(cb.prov.id);
+      }
+      for (const a of this.actors || []) {
+        if (!this._isHostileMilitaryForCampaign(a)) continue;
+        if (a.provId !== undefined && a.provId !== null) {
+          hardAvoid.add(a.provId);
+          const ap = this.sim.provById.get(a.provId);
+          for (const nb of ap?.neighbors || []) {
+            if (nb.crossing !== 'river') softAvoid.add(nb.id);
+          }
+        }
+      }
+      for (const id of hardAvoid) softAvoid.delete(id);
+      return { hardAvoid, softAvoid };
+    }
+
+    _campaignPath(from, to, avoidOrOpts = null) {
+      const toProv = this.sim.provById.get(to);
+      if (!toProv?.passable || toProv.isFloodedNow) return null;
+      let hardAvoid = null;
+      let softAvoid = null;
+      let avoidGoalToo = false;
+      if (avoidOrOpts && typeof avoidOrOpts === 'object' && !(avoidOrOpts instanceof Set)) {
+        hardAvoid = avoidOrOpts.hardAvoid || avoidOrOpts.avoidTiles || null;
+        softAvoid = avoidOrOpts.softAvoid || avoidOrOpts.softAvoidTiles || null;
+        avoidGoalToo = Boolean(avoidOrOpts.avoidGoalToo);
+      } else if (avoidOrOpts instanceof Set) {
+        hardAvoid = avoidOrOpts;
+      } else if (avoidOrOpts !== null && avoidOrOpts !== undefined) {
+        hardAvoid = new Set([avoidOrOpts]);
+      }
+      if (avoidGoalToo && hardAvoid?.has(to)) return null;
+      if (from === to) return [];
+      const hasHard = Boolean(hardAvoid && hardAvoid.size > 0);
+      const hasSoft = Boolean(softAvoid && softAvoid.size > 0);
+      const options = (hasHard || hasSoft) ? {
+        avoidTiles: hardAvoid,
+        strictAvoid: hasHard,
+        avoidGoalToo,
+        softAvoidTiles: softAvoid,
+      } : null;
+      const route = this.findPathAStar(from, to, false, options);
+      return route.length ? route : null;
+    }
+
+
+    _campaignAttackRoute(from, target, hazards) {
+      return this._campaignPath(from, target.anchor_id, {
+        hardAvoid: hazards?.hardAvoid,
+        softAvoid: hazards?.softAvoid,
+      });
+    }
+
+    _campaignRallyDistance(target, rallyId) {
+      return this.sim.bfsGraphDist([target.anchor_id], true, 10).get(rallyId) ?? 0;
+    }
+
+    _campaignRallyCandidates(target, origins, hazards, excludeRallyId = null) {
+      const sim = this.sim;
+      const territory = new Set(target.tiles || []);
+      const ring = sim.bfsGraphDist([target.anchor_id], true, 10);
+      const ranks = [];
+      for (const [id, distance] of ring) {
+        if (distance < 6 || id === excludeRallyId || territory.has(id) || hazards?.hardAvoid?.has(id)) continue;
+        const p = sim.provById.get(id);
+        if (!p?.passable || p.isFloodedNow || p.kind === 'tribe' || p.kind === 'border_exit') continue;
+        const holder = sim.settlementById.get(p.settlement_id);
+        if (holder && !holder.is_reserved_slot && holder.owner !== 'player') continue;
+        const landCost = p.owner === 'player' ? 0 : 12;
+        const travel = origins.reduce((sum, origin) =>
+          sum + Math.hypot(origin.centroid_200[0] - p.centroid_200[0], origin.centroid_200[1] - p.centroid_200[1]), 0);
+        ranks.push({ id, score: distance + landCost + travel / Math.max(1, origins.length) });
+      }
+      ranks.sort((a, b) => a.score - b.score || a.id - b.id);
+      return ranks.map(({ id }) => id);
+    }
+
+    _alliedAttackUnits(targetId) {
+      return this.actors.filter((a) => {
+        const d = a.alliedDeployment;
+        if (!d || d.mode !== 'attack' || d.targetId !== targetId || d.returning || d.fought || a.hp <= 0 ||
+            this.sim.totalDays >= d.expires) return false;
+        const pact = this.sim.getNpcAlliance(d.allyId);
+        return pact && this.sim.getPlayerOffensiveWar(targetId)?.uid === d.targetUid && pact.wars[targetId] === d.targetUid;
+      });
+    }
+
+    _assembledMen(armies) {
+      return armies.reduce((sum, a) => sum + Math.max(0, a.hp || 0), 0);
+    }
+
+    _orderRallyReinforcements(target, rallyId, units, battle, campaign = null) {
+      const hazards = this._getCampaignHazardTiles(campaign?.id);
+      const rallyHard = new Set([...hazards.hardAvoid, ...(target.tiles || []), target.anchor_id]);
+      const orders = campaign || { phase: 'rally' };
+      for (const a of units) {
+        if (this.isActorInCombat(a.id)) continue;
+        if (a.provId === target.anchor_id) {
+          if (this._joinExistingCombat(battle, a, true) && a.alliedDeployment) a.alliedDeployment.fought = true;
+        } else if (a.provId === rallyId || a.rallyReinforceBattleId === battle.id) {
+          a.rallyReinforceBattleId = battle.id;
+          if (a.alliedDeployment) a.alliedDeployment.marching = true;
+          this._directCampaignUnit({ ...orders, phase: 'siege' }, a, target.anchor_id, hazards);
+        } else {
+          this._directCampaignUnit(orders, a, rallyId, rallyHard, hazards.softAvoid);
+        }
+      }
+    }
+
+    _selectCampaignRally(target, groupsOrActive, hazards, opts = {}) {
+      const requireAll = Boolean(opts.requireAll);
+      const excludeRallyId = opts.excludeRallyId ?? null;
+      const targetTile = this.sim.provById.get(target?.anchor_id);
+      if (!targetTile) return null;
+      const rallyHard = new Set([...(hazards?.hardAvoid || []), ...(target.tiles || []), target.anchor_id]);
+      const hasSiegeApproach = targetTile.neighbors.some((edge) => {
+        const neighbor = this.sim.provById.get(edge.id);
+        return neighbor?.passable && !neighbor.isFloodedNow && !hazards?.hardAvoid?.has(edge.id)
+          && (edge.crossing !== 'river' || this.sim.hasBridgeBetween(target.anchor_id, edge.id));
+      });
+      if (!hasSiegeApproach) return null;
+      const starts = requireAll ? groupsOrActive.map(({ a }) => a.provId) : groupsOrActive.map(({ leader }) => leader.anchor_id);
+      const origins = starts.map((id) => this.sim.provById.get(id)).filter(Boolean);
+      const possibleMen = requireAll ? this._assembledMen(groupsOrActive.map(({ a }) => a)) :
+        groupsOrActive.reduce((sum, group) => sum + group.quote.actualGain +
+          group.children.reduce((total, m) => total + (m.quote.ok ? m.quote.actualGain : 0), 0), 0);
+      let best = null;
+      let searched = 0;
+      for (const id of this._campaignRallyCandidates(target, origins, hazards, excludeRallyId)) {
+        if (best && searched >= 12) break;
+        searched++;
+        const rally = this.sim.provById.get(id);
+        if (!this._campaignAttackRoute(id, target, hazards)) continue;
+
+        if (requireAll) {
+          let eta = 0;
+          let troops = 0;
+          let okAll = true;
+          const routes = new Map();
+          for (const entry of groupsOrActive) {
+            const a = entry.a;
+            const route = this._campaignPath(a.provId, rally.id, {
+              hardAvoid: rallyHard,
+              softAvoid: hazards?.softAvoid,
+              avoidGoalToo: true,
+            });
+            if (!route) {
+              okAll = false;
+              break;
+            }
+            const days = this._estimateActorEtaDays({ ...a, path: route });
+            routes.set(a.id, route);
+            troops += Math.max(0, a.hp || entry.m?.men || 0);
+            eta = Math.max(eta, days);
+          }
+          if (!okAll) continue;
+          if (!best || troops > best.troops || (troops === best.troops
+            && (eta < best.eta || (eta === best.eta && String(rally.id) < String(best.rallyId))))) {
+            best = { rallyId: rally.id, routes, troops, eta };
+          }
+        } else {
+          const units = [];
+          let eta = 0;
+          let troops = 0;
+          for (const { leader, children, quote } of groupsOrActive) {
+            const leaderRoute = this._campaignPath(leader.anchor_id, rally.id, {
+              hardAvoid: rallyHard,
+              softAvoid: hazards?.softAvoid,
+              avoidGoalToo: true,
+            });
+            if (!leaderRoute) continue;
+            const members = [{ settlement: leader, quote, route: leaderRoute }];
+            for (const member of children) {
+              if (!member.quote.ok) continue;
+              const mRoute = this._campaignPath(member.settlement.anchor_id, rally.id, {
+                hardAvoid: rallyHard,
+                softAvoid: hazards?.softAvoid,
+                avoidGoalToo: true,
+              });
+              if (mRoute) members.push({ ...member, route: mRoute });
+            }
+            for (const member of members) {
+              const days = this._estimateActorEtaDays({ provId: member.settlement.anchor_id, path: member.route });
+              units.push({ ...member, leaderId: leader.id, eta: days });
+              troops += member.quote.actualGain;
+              eta = Math.max(eta, days);
+            }
+          }
+          if (opts.needsEligibleLeader && !units.some((unit) => unit.settlement.id === unit.leaderId
+            && this._campaignCanLead(unit.settlement, target))) continue;
+          if (troops && (!best || troops > best.troops || (troops === best.troops
+            && (eta < best.eta || (eta === best.eta && String(rally.id) < String(best.rallyId)))))) {
+            best = { rallyId: rally.id, units, troops, eta };
+          }
+        }
+        if (best?.troops >= possibleMen) break;
+      }
+      return best;
+    }
+
+    previewCampaign(targetId, selectedIds, sponsor = null) {
+      const target = this.sim.settlementById.get(targetId);
+      const royalBlock = this.sim.getRoyalCapitalAttackBlock(target);
+      if (royalBlock) return { ok: false, msg: royalBlock };
+      if ((sponsor ? this.autonomousCampaign : this.campaign) || this.pendingConquest) {
+        return { ok: false, msg: '须等当前征讨和战果处置结束。' };
+      }
+      if (!this.isCampaignTarget(target, false, sponsor)) return { ok: false, msg: '此聚落目前不能成为会盟征讨目标。' };
+      if ([this.campaign, this.autonomousCampaign].some((c) => c?.targetId === targetId
+        && !['returning', 'awaitingOrder'].includes(c.phase))) return { ok: false, msg: '该聚落已有联军在进攻。' };
+      if (sponsor && (sponsor.autonomousWarfare === false || sponsor.crisisState
+        || !this.sim.canAwardConquest(targetId, sponsor.id, true).ok)) {
+        return { ok: false, msg: '发起属邑当前无法自行出征或收附该目标。' };
+      }
+      if (this.getCombatAtProv(target.anchor_id) || this.actors.some((a) => a.targetAttackSettlementId === targetId)) {
+        return { ok: false, msg: '该村已有进攻命令或正在交战。' };
+      }
+      const selected = Array.isArray(selectedIds) ? new Set(selectedIds) : null;
+      const groups = this.getCampaignResponders(sponsor).filter(({ leader, quote }) => quote.ok && (!selected || selected.has(leader.id)));
+      if (!groups.length) return { ok: false, msg: '没有可出兵的直属属邑。' };
+      if (!groups.some(({ leader }) => this._campaignCanLead(leader, target))) {
+        return { ok: false, msg: `至少需要一家能出兵的 T${target.tier || 1} 或更高等阶属邑带队。` };
+      }
+      const hazards = this._getCampaignHazardTiles();
+      const best = this._selectCampaignRally(target, groups, hazards, { needsEligibleLeader: true });
+      if (!best) return { ok: false, msg: '没有合资格属邑能抵达共同集结地，或渡河路线已中断。' };
+      const ration = this._campaignRationBudget(target, best.rallyId, best.units.map((unit) => ({
+        home: unit.settlement, men: unit.quote.actualGain, daysToRally: unit.eta,
+      })), hazards);
+      if (!ration) return { ok: false, msg: '联军缺少可通行的往返路线。' };
+      const grainCost = Math.ceil(ration.provisions / 10);
+      const grain = sponsor ? this.sim.ensureSettlementStock(sponsor).grain : this.sim.resources.grain;
+      return { ok: true, target, ...best, garrison: this._getSiegeGarrisonSpec(target),
+        grainCost, grain, returnRations: ration.returnRations,
+        justification: this.sim.evaluateWarJustification(target, { isSurprise: false }) };
+    }
+
+    startCampaign(targetId, selectedIds, amounts = {}, sponsor = null) {
+      const preview = this.previewCampaign(targetId, selectedIds, sponsor);
+      if (!preview.ok) return preview;
+      const funds = this.sim.quotePublicTransfer(sponsor ? {} : amounts, ['grain', 'salt', 'wealth']);
+      if (!funds.ok) return funds;
+      if (preview.grain < preview.grainCost + funds.transfer.grain) {
+        return { ok: false, msg: `军粮不足，须预拨 ${preview.grainCost} 粮，另计悬赏。` };
+      }
+      if (sponsor && preview.troops <= preview.garrison.expectedHp) {
+        return { ok: false, msg: '发起邑兵力不足。' };
+      }
+      const id = 'campaign_' + (++this._campaignSeq);
+      const campaign = {
+        id, targetId, targetUid: preview.target.entityUid, targetName: preview.target.name,
+        rallyId: preview.rallyId, phase: 'rally', deadline: this.sim.totalDays + preview.eta + 15,
+        bounty: funds.transfer, bountyStatus: 'held', members: [],
+        sponsorId: sponsor?.id || null, sponsorUid: sponsor?.entityUid || null,
+        grainRations: preview.grainCost * 10, returnRations: preview.returnRations,
+        grainChargedDay: this.sim.totalDays,
+      };
+      for (const item of preview.units) {
+        const sid = item.settlement.id;
+        if (sid !== item.leaderId && !campaign.members.some((m) => m.sid === item.leaderId)) continue;
+        const levy = this.levyVassalMilitia(sid, { campaignId: id, campaignParentId: item.leaderId });
+        if (!levy.ok) continue;
+        campaign.members.push({ sid, uid: item.settlement.entityUid, leaderId: item.leaderId, actorId: levy.army.id,
+          name: item.settlement.name, men: levy.levyCount, returnDeadline: null });
+        this.orderMove(levy.army.id, campaign.rallyId, { campaignId: id, precomputedPath: item.route, quiet: true });
+      }
+      if (!campaign.members.length) return { ok: false, msg: '当前已无可动员的联军。' };
+      const stock = this._campaignGrainStock(campaign);
+      stock.grain -= preview.grainCost;
+      for (const key of Object.keys(campaign.bounty)) this.sim.resources[key] -= campaign.bounty[key];
+      if (sponsor) this.autonomousCampaign = campaign;
+      else this.campaign = campaign;
+      this._openCampaignWar(campaign, preview.target, campaign.members.map(({ actorId }) => this.actors.find((a) => a.id === actorId)));
+      const msg = '【会盟征讨】' + campaign.members.length + ' 邑共发 ' +
+        campaign.members.reduce((sum, m) => sum + m.men, 0) + ' 人，集结攻取【' + campaign.targetName + '】。';
+      this.sim.pushEvent(msg);
+      this.audio?.play('march');
+      return { ok: true, msg };
+    }
+
+    _campaignTarget(campaign) {
+      const s = this.sim.settlementById.get(campaign.targetId);
+      return s?.entityUid === campaign.targetUid && this.isCampaignTarget(s, true) ? s : null;
+    }
+
+    _considerAutonomousCampaign() {
+      if (this.autonomousCampaign || this.sim.totalDays <= 0 || this.sim.totalDays % 30 !== 0) return;
+      for (const sponsor of this.sim.getExternalVassals()) {
+        if (sponsor.autonomousWarfare === false || sponsor.crisisState || !this.canLevyVassalMilitia(sponsor.id).ok) continue;
+        const nearby = this.sim.bfsGraphDist([sponsor.anchor_id], true, 12);
+        const targets = this.sim.settlements.filter((target) => nearby.has(target.anchor_id)
+          && this._campaignCanLead(sponsor, target) && this.isCampaignTarget(target, false, sponsor)
+          && (!target.protectorId || this.sim.isSettlementHostile(target))
+          && this.sim.canAwardConquest(target.id, sponsor.id, true).ok);
+        targets.sort((a, b) => nearby.get(a.anchor_id) - nearby.get(b.anchor_id) || a.id.localeCompare(b.id));
+        for (const target of targets) {
+          if (this.startCampaign(target.id, [sponsor.id], {}, sponsor).ok) return;
+        }
+      }
+    }
+
+    previewCampaignContinuation(targetId) {
+      const campaign = this.campaign;
+      const target = this.sim.settlementById.get(targetId);
+      const fail = (msg) => ({ ok: false, msg });
+      if (campaign?.phase !== 'awaitingOrder' || this.pendingConquest) return fail('联军尚未等待下一道征讨令。');
+      if (!this.isCampaignTarget(target) || this.autonomousCampaign?.targetId === targetId
+        || this.getCombatAtProv(target?.anchor_id) || this.actors.some((army) => army.targetAttackSettlementId === targetId)) {
+        return fail('此聚落目前不能成为续征目标。');
+      }
+      const active = campaign.members.map((member) => ({
+        member, home: this._campaignMemberHome(member),
+        army: this.actors.find((unit) => unit.id === member.actorId && unit.hp > 0 && unit.faction === 'player'),
+      })).filter(({ member, home, army }) => !member.withdrawing && home && army && !this.isActorInCombat(army.id));
+      if (!active.some(({ member, home }) => member.sid === member.leaderId
+        && this.sim.isDirectPlayerSubject(home) && this._campaignCanLead(home, target))) {
+        return fail(`没有幸存的 T${target.tier || 1} 或以上属邑可以带队。`);
+      }
+      const leaders = new Set(active.filter(({ member, home }) => member.sid === member.leaderId
+        && this.sim.isDirectPlayerSubject(home)).map(({ member }) => member.sid));
+      const hazards = this._getCampaignHazardTiles(campaign.id);
+      const formation = active.filter(({ member, home }) => leaders.has(member.leaderId) &&
+        (member.sid === member.leaderId || this.sim.getSubjectSuzerain(home)?.id === member.leaderId));
+      let provisions = 0;
+      let returnRations = 0;
+      let eta = 0;
+      for (const item of formation) {
+        const { army, home } = item;
+        item.route = this._campaignAttackRoute(army.provId, target, hazards);
+        const back = this._campaignPath(target.anchor_id, home.anchor_id);
+        if (!item.route || !back) return fail('联军缺少可通行的续征或返乡路线。');
+        const travel = this._estimateActorEtaDays({ ...army, path: item.route });
+        const returnDays = this._estimateActorEtaDays({ ...army, provId: target.anchor_id, path: back });
+        returnRations += army.hp * returnDays;
+        provisions += army.hp * (travel + 10 + returnDays);
+        eta = Math.max(eta, travel);
+      }
+      const troops = this._assembledMen(formation.map(({ army }) => army));
+      const garrison = this._getSiegeGarrisonSpec(target);
+      if (troops <= garrison.expectedHp) return fail(`幸存联军 ${troops} 人，须多于预计守军 ${garrison.expectedHp} 人。`);
+      return {
+        ok: true, target, formation, eta, returnRations, troops, garrison,
+        grainCost: Math.ceil(Math.max(0, provisions - (campaign.grainRations || 0)) / 10),
+        grain: this.sim.resources.grain, justification: this.sim.evaluateWarJustification(target, { isSurprise: false }),
+      };
+    }
+
+    continueCampaign(targetId, amounts = {}) {
+      const preview = this.previewCampaignContinuation(targetId);
+      if (!preview.ok) return preview;
+      const funds = this.sim.quotePublicTransfer(amounts, ['grain', 'salt', 'wealth']);
+      if (!funds.ok) return funds;
+      if (preview.grain < preview.grainCost + funds.transfer.grain) {
+        return { ok: false, msg: `续征须补 ${preview.grainCost} 粮，另计悬赏。` };
+      }
+      const campaign = this.campaign;
+      const { target, formation } = preview;
+      this.sim.resources.grain -= preview.grainCost;
+      for (const key of Object.keys(funds.transfer)) this.sim.resources[key] -= funds.transfer[key];
+      Object.assign(campaign, {
+        targetId, targetUid: target.entityUid, targetName: target.name, phase: 'march',
+        deadline: this.sim.totalDays + preview.eta + 15, bounty: funds.transfer, bountyStatus: 'held',
+        grainRations: (campaign.grainRations || 0) + preview.grainCost * 10,
+        returnRations: preview.returnRations, grainChargedDay: this.sim.totalDays,
+        vanguardIds: formation.map(({ army }) => army.id),
+      });
+      for (const { army, route } of formation) {
+        delete army.rallyReinforceBattleId;
+        this.orderMove(army.id, target.anchor_id, { campaignId: campaign.id, precomputedPath: route, quiet: true });
+      }
+      this._openCampaignWar(campaign, target, formation.map(({ army }) => army));
+      const msg = `【续征】幸存联军 ${preview.troops} 人，发兵攻打${target.name}。`;
+      this.sim.pushEvent(msg);
+      return { ok: true, msg };
+    }
+
+    _campaignMemberHome(m) {
+      const s = this.sim.settlementById.get(m.sid);
+      return s && !s.is_reserved_slot && s.entityUid === m.uid && s.owner === 'player' ? s : null;
+    }
+
+    _releaseCampaignOrigin(sid) {
+      const m = [this.campaign, this.autonomousCampaign].map((c) => c?.members.find((it) => it.sid === sid)).find(Boolean);
+      if (m && this.actors.some((a) => a.id === m.actorId && a.faction === 'player')) this.handleSettlementRebellion(sid);
+      const released = this._removeActorsWhere((a) => a.faction === 'rebel' && a.sourceSettlementId === sid);
+      for (const cb of [...this.combats]) {
+        if (released.has(cb.enemy?.id)) {
+          this._distributeCombatUnitsAfterEnd(cb, cb.player.hp > 0);
+          this._distributeEnemyUnitsAfterEnd(cb);
+          this.combats = this.combats.filter((b) => b !== cb);
+          if (this.focusedCombatId === cb.id) this.focusedCombatId = this.combats[0]?.id || null;
+        } else {
+          const remaining = cb.enemyUnits.filter((u) => !released.has(u.id));
+          const lost = cb.enemyUnits.length - remaining.length;
+          if (lost) {
+            const before = cb.enemyUnits.reduce((sum, u) => sum + u.contributeHp, 0);
+            const after = remaining.reduce((sum, u) => sum + u.contributeHp, 0);
+            cb.enemy.hp = Math.max(1, Math.round(cb.enemy.hp * after / Math.max(1, before)));
+            cb.enemyUnits = remaining;
+          }
+        }
+      }
+    }
+
+    _endCampaignOrders(reason, c = this.campaign) {
+      if (!c || c.phase === 'returning') return;
+      if (c.bountyStatus === 'held') {
+        for (const key of Object.keys(c.bounty)) this.sim.resources[key] += c.bounty[key];
+        c.bountyStatus = 'refunded';
+      }
+      c.phase = 'returning';
+      if (!c.sponsorId) for (const a of this._alliedAttackUnits(c.targetId)) a.alliedDeployment.fought = true;
+      this.sim.pushEvent('【会盟战报】' + reason + ' 幸存联军返乡归农。');
+      for (const m of c.members) this._orderCampaignReturn(c, m);
+    }
+
+    cancelCampaign() {
+      const c = this.campaign;
+      if (!c || c.phase === 'returning' || c.phase === 'disposition') {
+        return { ok: false, msg: '当前没有可撤回的征讨。' };
+      }
+      this._endCampaignOrders('宗主撤回征讨令。');
+      return { ok: true };
+    }
+
+    _orderCampaignReturn(c, m) {
+      const a = this.actors.find((actor) => actor.id === m.actorId && actor.faction === 'player');
+      if (!a) return false;
+      m.withdrawing = true;
+      if (this.isActorInCombat(a.id)) return true;
+      const home = this._campaignMemberHome(m);
+      if (!home || a.provId === home.anchor_id) {
+        this._removeActor(a.id);
+        return false;
+      }
+      if (m.returnDeadline === null) {
+        const route = this._campaignPath(a.provId, home.anchor_id);
+        m.returnDeadline = this.sim.totalDays + this._estimateActorEtaDays({ ...a, path: route || [] }) + 15;
+        a.path = [];
+        a.targetAttackSettlementId = null;
+      }
+      if (this.sim.totalDays > m.returnDeadline) {
+        this.sim.pushEvent('【联军解编】' + m.name + '返乡路阻，余众就地解编。');
+        this._removeActor(a.id);
+        return false;
+      }
+      this._directCampaignUnit(c, a, home.anchor_id);
+      return true;
+    }
+
+    _directCampaignUnit(c, a, goal, avoidOrOpts = null, softAvoid = null) {
+      if (this.isActorInCombat(a.id) || a.provId === goal) return true;
+      const hardAvoid = avoidOrOpts instanceof Set
+        ? avoidOrOpts
+        : (avoidOrOpts && typeof avoidOrOpts === 'object' ? (avoidOrOpts.hardAvoid || avoidOrOpts.avoidTiles) : (avoidOrOpts ? new Set([avoidOrOpts]) : null));
+      const softTiles = softAvoid || (avoidOrOpts && typeof avoidOrOpts === 'object' ? avoidOrOpts.softAvoid : null);
+      const pathHitsBlocked = a.path?.some((id) => this.sim.provById.get(id)?.isFloodedNow || hardAvoid?.has(id));
+      if (a.path?.length > 0 && a.path.at(-1) === goal && !pathHitsBlocked) return true;
+      const route = this._campaignPath(a.provId, goal, {
+        hardAvoid,
+        softAvoid: softTiles,
+        avoidGoalToo: Boolean(c.phase === 'rally'),
+      });
+      if (route) {
+        this.orderMove(a.id, goal, { campaignId: c.id, allianceOrder: Boolean(a.alliedDeployment), precomputedPath: route, quiet: true });
+        return true;
+      }
+      a.path = [];
+      return false;
+    }
+
+    _stepCampaign(c = this.campaign) {
+      if (!c || c.phase === 'disposition') return;
+      this._stepCampaignGrain(c);
+      if (c.phase === 'returning') {
+        for (const battle of [...this.combats]) {
+          if (battle.campaignId === c.id && battle.day > 3) this.retreatFromCombat(battle.id, { campaignOrder: true });
+        }
+        let any = false;
+        for (const m of c.members) if (this._orderCampaignReturn(c, m)) any = true;
+        if (!any) {
+          delete this.corpsLeaders['corps_' + c.id];
+          const stock = this._campaignGrainStock(c);
+          if (stock && c.grainRations > 0) {
+            const refund = c.grainRations / 10;
+            stock.grain = Number((stock.grain + refund).toFixed(2));
+            this.sim.pushEvent(`【联军归仓】余粮 ${refund} 入库。`);
+          }
+          if (c.sponsorId) this.autonomousCampaign = null;
+          else this.campaign = null;
+          this.syncMobilizedLabor();
+        }
+        return;
+      }
+      if (c.phase === 'awaitingOrder') return;
+      const sponsor = this._campaignSponsor(c);
+      if (c.sponsorId && (!this.sim.isDirectPlayerSubject(sponsor) || sponsor.autonomousWarfare === false)) {
+        this._endCampaignOrders('发起邑已变更军令，自主征讨结束。', c);
+        return;
+      }
+      const target = this._campaignTarget(c);
+      if (!target) {
+        this._endCampaignOrders('目标已易主或失效，征讨终止。', c);
+        return;
+      }
+      if (c.phase === 'siege') {
+        const battle = this.combats.find((b) => b.campaignId === c.id);
+        if (!battle) {
+          this._endCampaignOrders('围攻已中断。', c);
+        } else {
+          const own = this.actors.filter((a) => a.campaignId === c.id && a.faction === 'player' && a.hp > 0 &&
+            c.members.some((m) => m.actorId === a.id && !m.withdrawing));
+          const allies = sponsor ? [] : this._alliedAttackUnits(target.id);
+          this._orderRallyReinforcements(target, c.rallyId, [...own, ...allies], battle, c);
+        }
+        return;
+      }
+      const active = [];
+      for (const m of c.members) {
+        if (m.withdrawing) {
+          this._orderCampaignReturn(c, m);
+          continue;
+        }
+        const a = this.actors.find((actor) => actor.id === m.actorId && actor.faction === 'player' && actor.hp > 0);
+        if (!a) continue;
+        const home = this._campaignMemberHome(m);
+        const leader = this.sim.settlementById.get(m.leaderId);
+        if (!home || !this.sim.isDirectPlayerSubject(leader) || (m.sid !== m.leaderId && this.sim.getSubjectSuzerain(home) !== leader)) {
+          this._orderCampaignReturn(c, m);
+          continue;
+        }
+        active.push({ m, a });
+      }
+      const canLead = (actor) => {
+        const member = c.members.find((m) => m.actorId === actor.id);
+        return member && member.sid === member.leaderId && this._campaignCanLead(this._campaignMemberHome(member), target);
+      };
+      const hasLeaderActive = active.some(({ a }) => canLead(a));
+      if (!active.length || !hasLeaderActive) {
+        this._endCampaignOrders('无同阶或更高等阶的直属属邑可带队，征讨终止。', c);
+        return;
+      }
+
+      const activeLeaderIds = new Set(active.filter(({ m }) => m.sid === m.leaderId).map(({ m }) => m.sid));
+      const formation = [];
+      for (const item of active) {
+        if (activeLeaderIds.has(item.m.leaderId)) formation.push(item);
+        else this._orderCampaignReturn(c, item.m);
+      }
+
+
+      const allies = sponsor ? [] : this._alliedAttackUnits(target.id);
+      const armies = [...formation.map(({ a }) => a), ...allies];
+      const defense = this._getSiegeGarrisonSpec(target).expectedHp;
+      const hazards = this._getCampaignHazardTiles(c.id);
+      const rallyHard = new Set([...hazards.hardAvoid, ...(target.tiles || []), target.anchor_id]);
+
+      if (c.phase === 'rally') {
+        const rallyProv = this.sim.provById.get(c.rallyId);
+        const assaultRoute = rallyProv?.passable && !rallyProv.isFloodedNow &&
+          !rallyHard.has(c.rallyId) && this._campaignRallyDistance(target, c.rallyId) >= 6
+          ? this._campaignAttackRoute(c.rallyId, target, hazards) : null;
+        const ready = [];
+        let needsReroute = !assaultRoute;
+        for (const a of armies) {
+          if (this.isActorInCombat(a.id)) continue;
+          if (assaultRoute && a.provId === c.rallyId) ready.push(a);
+          else if (assaultRoute && !this._directCampaignUnit(c, a, c.rallyId, rallyHard, hazards.softAvoid)) needsReroute = true;
+        }
+        if (assaultRoute && ready.some(canLead) && this._assembledMen(ready) > defense && !this.getCombatAtProv(target.anchor_id)) {
+          c.phase = 'march';
+          c.vanguardIds = ready.map((a) => a.id);
+          c.deadline = this.sim.totalDays + this._estimateActorEtaDays({ provId: c.rallyId, path: assaultRoute }) + 15;
+          for (const a of ready) {
+            if (a.alliedDeployment) a.alliedDeployment.marching = true;
+            this.orderMove(a.id, target.anchor_id, { campaignId: c.id, allianceOrder: true, precomputedPath: assaultRoute, quiet: true });
+          }
+          this.sim.pushEvent('【会盟进军】已会师 ' + this._assembledMen(ready) + ' 人，超过守军 ' + defense + ' 人，先行出征。');
+          return;
+        }
+        if (this.sim.totalDays > c.deadline) {
+          this._endCampaignOrders('联军逾期未能集结足够兵力或攻村道路受阻，全军返乡并退回未发悬赏。', c);
+          return;
+        }
+        if (needsReroute) {
+          const rerally = this._selectCampaignRally(target, armies.map((a) => ({ a })), hazards, {
+            requireAll: true,
+            excludeRallyId: assaultRoute ? null : c.rallyId,
+          });
+          if (rerally) {
+            const changed = rerally.rallyId !== c.rallyId;
+            c.rallyId = rerally.rallyId;
+            for (const a of armies) {
+              if (this.isActorInCombat(a.id)) continue;
+              const route = rerally.routes.get(a.id);
+              if (route?.length) this.orderMove(a.id, c.rallyId, { campaignId: c.id, allianceOrder: true, precomputedPath: route, quiet: true });
+              else if (a.provId === c.rallyId) { a.path = []; a.stepProgress = 0; }
+            }
+            if (changed) {
+              const rp = this.sim.provById.get(c.rallyId);
+              this.sim.pushEvent('【会盟改址】原集结点或道路受阻，联军改赴【' + (rp?.name || c.rallyId) + '】。');
+            }
+          } else {
+            for (const a of armies) {
+              if (this.isActorInCombat(a.id)) continue;
+              a.path = [];
+              if (hazards.hardAvoid.has(a.provId)) {
+                const safe = this.sim.provById.get(a.provId)?.neighbors.find((edge) =>
+                  !rallyHard.has(edge.id) && this._campaignPath(a.provId, edge.id)?.length === 1);
+                if (safe) this.orderMove(a.id, safe.id, { campaignId: c.id, allianceOrder: true, precomputedPath: [safe.id], quiet: true });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      const committed = new Set(c.vanguardIds || formation.map(({ a }) => a.id));
+      const vanguard = armies.filter((a) => committed.has(a.id));
+      const available = armies.filter((a) => !committed.has(a.id) && a.provId === c.rallyId && !this.isActorInCombat(a.id));
+      if (this._assembledMen(vanguard) <= defense && this._assembledMen([...vanguard, ...available]) > defense) {
+        const supportRoute = this._campaignAttackRoute(c.rallyId, target, hazards);
+        if (supportRoute) {
+          for (const a of available) {
+            committed.add(a.id);
+            if (a.alliedDeployment) a.alliedDeployment.marching = true;
+          }
+          c.vanguardIds = [...committed];
+          c.deadline = Math.max(c.deadline, this.sim.totalDays + this._estimateActorEtaDays({ provId: c.rallyId, path: supportRoute }) + 15);
+        }
+      }
+      const arrived = [];
+      for (const a of armies) {
+        if (this.isActorInCombat(a.id)) continue;
+        if (!committed.has(a.id)) {
+          this._directCampaignUnit({ ...c, phase: 'rally' }, a, c.rallyId, rallyHard, hazards.softAvoid);
+        } else if (a.provId === target.anchor_id) {
+          arrived.push(a);
+        } else {
+          this._directCampaignUnit(c, a, target.anchor_id, hazards);
+        }
+      }
+      const battleHere = this.getCombatAtProv(target.anchor_id);
+      if (arrived.some(canLead) && this._assembledMen(arrived) > defense && !battleHere) {
+        const commander = arrived.find(canLead);
+        if (!this._beginVillageSiege(commander, target, c.id)) {
+          this._endCampaignOrders('联军无法开始攻村，全军返乡并退回悬赏。', c);
+          return;
+        }
+        const battle = this.getCombatAtProv(target.anchor_id);
+        for (const a of arrived) {
+          if (a === commander || this._joinExistingCombat(battle, a, true)) {
+            if (a.alliedDeployment) a.alliedDeployment.fought = true;
+          }
+        }
+        c.phase = 'siege';
+      } else if (this.sim.totalDays > c.deadline) {
+        this._endCampaignOrders('联军进军逾期未能形成兵力优势，全军返乡并退回未发悬赏。', c);
+      }
+    }
+
+    _payCampaignBounty(combat) {
+      const c = this._campaignFor(combat.campaignId);
+      if (c?.id !== combat.campaignId || c.bountyStatus !== 'held') return;
+      const recipients = (combat.playerUnits || []).flatMap((u) => {
+        const m = c.members.find((m) => m.actorId === u.id);
+        const home = m && this._campaignMemberHome(m);
+        return home && u.contributeHp > 0 ? [{ home, men: u.contributeHp }] : [];
+      });
+      const total = recipients.reduce((sum, r) => sum + r.men, 0);
+      if (!total) {
+        for (const key of Object.keys(c.bounty)) this.sim.resources[key] += c.bounty[key];
+        c.bountyStatus = 'refunded';
+        return;
+      }
+      c.bountyStatus = 'paid';
+      const paid = recipients.map((r) => ({ ...r, amounts: {} }));
+      for (const [key, amount] of Object.entries(c.bounty)) {
+        const shares = paid.map((r) => {
+          const weighted = BigInt(amount) * BigInt(r.men);
+          r.amounts[key] = Number(weighted / BigInt(total));
+          return { r, remainder: Number(weighted % BigInt(total)) };
+        }).sort((a, b) => b.remainder - a.remainder || a.r.home.id.localeCompare(b.r.home.id));
+        const left = amount - paid.reduce((sum, r) => sum + r.amounts[key], 0);
+        for (let i = 0; i < left; i++) shares[i].r.amounts[key]++;
+        for (const { home, amounts } of paid) this.sim.ensureSettlementStock(home)[key] += amounts[key];
+      }
+      if (Object.values(c.bounty).some(Boolean)) {
+        this.sim.pushEvent('【会盟分赏】' + paid.map(({ home, amounts }) => home.name + ' ' +
+          amounts.grain + '粮/' + amounts.salt + '盐/' + amounts.wealth + '财').join('、') + '。');
+      }
+    }
+
+    _validateCampaignSave(saved, actorIds, combats) {
+      if (!Number.isSafeInteger(saved.campaignSeq ?? 0) || (saved.campaignSeq ?? 0) < 0) return false;
+      if (saved.campaign?.sponsorId || (saved.autonomousCampaign && !saved.autonomousCampaign.sponsorId)) return false;
+      const campaigns = [saved.campaign, saved.autonomousCampaign].filter(Boolean);
+      const ids = new Set(campaigns.map((c) => c.id));
+      if (ids.size !== campaigns.length) return false;
+      const pending = saved.pendingConquestState?.campaignId;
+      if (pending && pending !== saved.campaign?.id) return false;
+      if (saved.actors.some((a) => a.campaignId && !ids.has(a.campaignId)) || combats.some((b) => b.campaignId && !ids.has(b.campaignId))) return false;
+      return campaigns.every((c) => this._validateCampaignOrder(c, saved, actorIds, combats));
+    }
+
+    _validateCampaignOrder(c, saved, actorIds, combats) {
+      const sequence = typeof c.id === 'string' && /^campaign_[1-9]\d*$/.test(c.id) ? Number(c.id.slice(9)) : 0;
+      if (!sequence || sequence > (saved.campaignSeq || 0)
+        || !['rally', 'march', 'siege', 'disposition', 'awaitingOrder', 'returning'].includes(c.phase)
+        || !['held', 'paid', 'refunded'].includes(c.bountyStatus)
+        || !Number.isSafeInteger(c.deadline) || !this.sim.provById.has(c.rallyId)
+        || typeof c.targetName !== 'string' || typeof c.targetUid !== 'string'
+        || !Array.isArray(c.members) || !c.members.length || !c.bounty) return false;
+      if (c.sponsorId && (typeof c.sponsorId !== 'string' || typeof c.sponsorUid !== 'string'
+        || c.phase === 'disposition' || c.phase === 'awaitingOrder')) return false;
+      if (c.grainRations != null && [c.grainRations, c.returnRations, c.grainChargedDay].some((n) => !Number.isSafeInteger(n) || n < 0)) return false;
+      if (['grain', 'salt', 'wealth'].some((k) => !Number.isSafeInteger(c.bounty[k]) || c.bounty[k] < 0)
+        || Object.keys(c.bounty).length !== 3) return false;
+      if (c.vanguardIds !== undefined && (!Array.isArray(c.vanguardIds) || c.vanguardIds.some((id) => typeof id !== 'string') ||
+          new Set(c.vanguardIds).size !== c.vanguardIds.length)) return false;
+      if (['rally', 'march', 'siege'].includes(c.phase) && c.bountyStatus !== 'held') return false;
+      if (['disposition', 'awaitingOrder', 'returning'].includes(c.phase) && c.bountyStatus === 'held') return false;
+      if ((c.phase === 'disposition') !== (saved.pendingConquestState?.campaignId === c.id)) return false;
+      if (saved.pendingConquestState?.campaignId === c.id && saved.pendingConquestState.settlementId !== c.targetId) return false;
+      if (c.phase === 'disposition' && !this._campaignTarget(c)) return false;
+      if (combats.some((b) => b.campaignId === c.id && b.targetSettlementId !== c.targetId)) return false;
+      const members = new Set();
+      const originIds = new Set();
+      for (const m of c.members) {
+        if (!m || typeof m.sid !== 'string' || typeof m.uid !== 'string' || typeof m.leaderId !== 'string'
+          || m.actorId !== 'army_' + c.id + '_' + m.sid || members.has(m.actorId) || originIds.has(m.sid)
+          || !Number.isSafeInteger(m.men) || m.men <= 0
+          || (m.returnDeadline !== null && !Number.isSafeInteger(m.returnDeadline))) return false;
+        members.add(m.actorId);
+        originIds.add(m.sid);
+      }
+      return saved.actors.every((a) => a.campaignId !== c.id || (actorIds.has(a.id) && members.has(a.id)));
+    }
+
+    canLevyVassalMilitia(settlementId, opts = {}) {
+      const s = this.sim.settlementById.get(settlementId);
+      const parent = opts.campaignParentId ? this.sim.getSubjectSuzerain(s) : null;
+      if (!this.sim.isDirectPlayerSubject(s) && !(s?.owner === 'player' && parent?.id === opts.campaignParentId && this.sim.isDirectPlayerSubject(parent))) {
+        return { ok: false, fullCap: false, levyCount: 0, room: 0, actualGain: 0, maxCap: 0, deployed: 0, archerUnlocked: false, archerCount: 0, frontCount: 0, woodCost: 0, wealthCost: 0, msg: '仅可向我方外姓附庸或宗支半直辖村征召协战乡勇。' };
+      }
+      const maxCap = this.sim.getSettlementMaxArmyCap(s);
+      const deployed = this.getDeployedMenForSettlement(s.id);
+      const room = Math.max(0, maxCap - deployed);
+      const baseMen = Math.max(4, Math.min(12, Math.round(maxCap * 0.45))) + Math.max(0, (s.tier || 1) - 1);
+      const levyCount = s.buildFocus === 'defense' ? Math.round(baseMen * 1.30) : baseMen;
+      const batchLimit = Math.min(levyCount, room);
+      const requested = opts.count == null ? batchLimit : opts.count;
+      const actualGain = Math.min(batchLimit, Math.max(0, requested));
+      const archerUnlocked = (s.tier || 1) >= 3;
+      const reqArchers = Math.max(0, Math.min(actualGain, Math.round(Number(opts.archerCount) || 0)));
+      const frontCount = Math.max(0, actualGain - reqArchers);
+      const woodCost = reqArchers * 3;
+      const wealthCost = reqArchers * 2;
+      const curLoy = Math.max(0, Math.min(100, Math.round(s.vassalLoyalty ?? (s.isKinBranch ? 92 : 72))));
+      if (!Number.isSafeInteger(requested) || (opts.count != null && (requested < 1 || requested > batchLimit))) {
+        return { ok: false, actualGain: 0, msg: `【${s.name}】本次最多可征 ${batchLimit} 人。` };
+      }
+      if ((s.lastLevyYear || 0) >= this.sim.year) {
+        return { ok: false, yearDone: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `【${s.name}】本年已征召过协战兵员，请待来年。` };
+      }
+      if (curLoy < 40) {
+        return { ok: false, refuseLevy: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `【${s.name}】忠心/好感跌破 40 预警线（当前 ${curLoy}），离心拒不应征！请先赐盐帛安抚。` };
+      }
+      if (room <= 0) {
+        return { ok: false, fullCap: true, loyalty: curLoy, levyCount, room: 0, actualGain: 0, maxCap, deployed, archerUnlocked, archerCount: 0, frontCount: 0, woodCost: 0, wealthCost: 0, msg: `【${s.name}】在外协军已达本邑人口兵力上限（${deployed}/${maxCap} 人，按户数与聚落等阶），无法继续增编。` };
+      }
+      if (reqArchers > 0 && !archerUnlocked) {
+        return { ok: false, archerLocked: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `【${s.name}】须升至 T3 豪强坞堡方可编练弓箭手。` };
+      }
+      if (reqArchers > 0 && ((this.sim.resources.wood || 0) < woodCost || (this.sim.resources.wealth || 0) < wealthCost)) {
+        return { ok: false, archerResShort: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `主邑资财不足，编练 ${reqArchers} 名弓箭手需 ${woodCost} 木石、${wealthCost} 财。` };
+      }
+      return { ok: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: '' };
+    }
+
+    _apportionLevies(count, capacities) {
+      const total = capacities.reduce((sum, capacity) => sum + capacity, 0);
+      if (!total) return capacities.map(() => 0);
+      const shares = capacities.map((capacity) => Math.floor(count * capacity / total));
+      const order = capacities.map((capacity, i) => ({ i, remainder: count * capacity % total }))
+        .sort((a, b) => b.remainder - a.remainder || a.i - b.i);
+      const remainder = count - shares.reduce((sum, share) => sum + share, 0);
+      for (let i = 0; i < remainder; i++) shares[order[i].i]++;
+      return shares;
+    }
+
+    quoteVassalBatch(selectedIds, count = null, archers = 0) {
+      const selected = new Set(selectedIds);
+      const rows = this.getCampaignResponders().map(({ leader, quote }) => ({ settlement: leader, quote }));
+      const capacities = rows.map(({ settlement, quote }) => selected.has(settlement.id) && quote.ok ? quote.actualGain : 0);
+      const max = capacities.reduce((sum, capacity) => sum + capacity, 0);
+      const men = count ?? max;
+      const details = { rows, max, men };
+      if (!Number.isSafeInteger(men) || men < 1 || men > max) {
+        return { ...details, ok: false, maxArchers: 0, msg: max ? `可征 1 至 ${max} 人。` : '所选属邑目前无可征兵员。' };
+      }
+      const shares = this._apportionLevies(men, capacities);
+      const archerCaps = rows.map(({ quote }, i) => quote.archerUnlocked ? shares[i] : 0);
+      const maxArchers = archerCaps.reduce((sum, capacity) => sum + capacity, 0);
+      if (!Number.isSafeInteger(archers) || archers < 0 || archers > maxArchers) {
+        return { ...details, ok: false, maxArchers, msg: `可编入 0 至 ${maxArchers} 名弓手。` };
+      }
+      const bowShares = this._apportionLevies(archers, archerCaps);
+      const orders = rows.map(({ settlement }, i) => ({ settlement, count: shares[i], archerCount: bowShares[i] }));
+      const woodCost = archers * 3;
+      const wealthCost = archers * 2;
+      const ok = this.sim.resources.wood >= woodCost && this.sim.resources.wealth >= wealthCost;
+      return { ...details, ok, maxArchers, orders, woodCost, wealthCost, archers,
+        msg: ok ? '' : `公仓不足，弓手需 ${woodCost} 木石、${wealthCost} 财。` };
+    }
+
+    levyVassalBatch(selectedIds, count, archers) {
+      const batch = this.quoteVassalBatch(selectedIds, count, archers);
+      if (!batch.ok) return batch;
+      const orders = batch.orders.filter((order) => order.count > 0);
+      for (const order of orders) {
+        const check = this.canLevyVassalMilitia(order.settlement.id, order);
+        if (!check.ok) return check;
+      }
+      for (const order of orders) this.levyVassalMilitia(order.settlement.id, order);
+      return { ...batch, msg: `已从 ${orders.length} 邑征召 ${batch.men} 人（前排 ${batch.men - batch.archers}，弓手 ${batch.archers}）。` };
+    }
+
+    levyVassalMilitia(settlementId, opts = {}) {
+      const chk = this.canLevyVassalMilitia(settlementId, opts);
+      if (!chk.ok) return { ok: false, msg: chk.msg };
+      const s = this.sim.settlementById.get(settlementId);
+      const levyCount = chk.actualGain;
+      const frontCount = chk.frontCount;
+      const archerCount = chk.archerCount;
+      const isKin = Boolean(s.isKinBranch || s.subType === 'kin_branch');
+      const customName = opts.campaignId ? `联军 · ${s.name}` : (isKin ? `${s.name}宗兵` : `${s.name}协军`);
+      const archerName = opts.campaignId ? `联军弓手 · ${s.name}` : (isKin ? `${s.name}宗弓` : `${s.name}协弓`);
+      const spawnId = s.anchor_id;
+      let frontArmy = null;
+      let archerArmy = null;
+      if (frontCount > 0) {
+        frontArmy = this.mobilizeMilitia(spawnId, frontCount, false, {
+          sourceSettlementId: s.id,
+          originSettlementId: s.id,
+          levyKind: isKin ? 'kin' : 'vassal',
+          campaignId: opts.campaignId,
+          customName,
+          keepPos: true,
+        });
+      }
+      const sharedCorpsId = frontArmy
+        ? this._getDefaultCorpsIdForActor(frontArmy)
+        : (opts.campaignId ? `corps_${opts.campaignId}` : `corps_vassal_${s.id}`);
+      if (archerCount > 0) {
+        archerArmy = this.mobilizeMilitia(spawnId, archerCount, false, {
+          sourceSettlementId: s.id,
+          originSettlementId: s.id,
+          levyKind: isKin ? 'kin' : 'vassal',
+          campaignId: opts.campaignId,
+          unitKey: 'unit_archer',
+          customName: archerName,
+          corpsId: sharedCorpsId,
+          keepPos: true,
+        });
+      }
+      const army = frontArmy || archerArmy;
+      if (!army) {
+        return { ok: false, msg: `【${s.name}】兵员上限已满。` };
+      }
+      if (archerCount > 0) {
+        this.sim.resources.wood = Math.max(0, (this.sim.resources.wood || 0) - chk.woodCost);
+        this.sim.resources.wealth = Math.max(0, (this.sim.resources.wealth || 0) - chk.wealthCost);
+      }
+      if (frontArmy && archerArmy && !opts.campaignId) {
+        this.selectedCorpsId = this._getDefaultCorpsIdForActor(frontArmy);
+        this.selectedActorId = frontArmy.id;
+      }
+      const beforeLoy = chk.loyalty;
+      const loyCost = (this.sim.rallyCrusadeActiveSeasons || 0) > 0 ? 0 : 6;
+      s.vassalLoyalty = Math.max(0, beforeLoy - loyCost);
+      const loyNet = s.vassalLoyalty - beforeLoy;
+      s.lastLevyYear = this.sim.year;
+      if (!opts.campaignId) {
+        const compNote = frontCount > 0 && archerCount > 0
+          ? `（前排 ${frontCount} + 弓手 ${archerCount}，另耗 ${chk.woodCost} 木石/${chk.wealthCost} 财）`
+          : (archerCount > 0 ? `（弓手 ${archerCount}，另耗 ${chk.woodCost} 木石/${chk.wealthCost} 财）` : '');
+        this.sim.pushEvent(`【属邑出兵】自【${s.name}】征发 +${levyCount} 名${isKin ? '宗兵' : '协军'}${compNote}于本邑立旗（总兵额 ${this.getDeployedMenForSettlement(s.id)}/${chk.maxCap} 人 · 忠心 ${loyCost === 0 ? '0(誓师讨逆免扣)' : loyNet}）！`);
+        this.audio?.play('march');
+      }
+      return { ok: true, levyCount, frontCount, archerCount, woodCost: chk.woodCost, wealthCost: chk.wealthCost, armyHp: army.hp, loyNet, army, frontArmy, archerArmy };
+    }
+
+    resolvePendingConquest(mode, opts = {}) {
+      const pq = this.pendingConquest;
+      if (!pq || !pq.settlement) return { ok: false, msg: '无待处置战果。' };
+      const sid = pq.settlement.id;
+      const isOrigMajor = Boolean(this.sim.isOriginalMajorCapital(pq.settlement) || this.sim.isOriginalMajorTown(pq.settlement));
+      if (mode === 'subvassal' && !pq.campaignId) return { ok: false, msg: '只有联军战果可交由属邑收附。' };
+      const res = this.sim.resolveConquestChoice(sid, mode, opts);
+      if (!res.ok) return res;
+      // 强制清除原聚落残留敌对守军与外派斥候（含溃散残兵）
+      this.purgeSettlementFormerUnits(sid, { purgeFaction: isOrigMajor, keepPendingConquest: true });
+      if (Array.isArray(this.sim.pendingNpcRefugeeSpawns) && this.sim.pendingNpcRefugeeSpawns.length > 0) {
+        const list = this.sim.pendingNpcRefugeeSpawns.splice(0, this.sim.pendingNpcRefugeeSpawns.length);
+        const prevMemo = this._floodSafeMemo;
+        this._floodSafeMemo = prevMemo || new Map();
+        try {
+          for (const info of list) this.spawnNpcCrisisRefugee(info);
+        } finally {
+          this._floodSafeMemo = prevMemo;
+        }
+      }
+      if (pq.settlement) pq.settlement.preSiegeHouseholds = null;
+      this.pendingConquest = null;
+      if (pq.campaignId && this.campaign?.id === pq.campaignId) {
+        if (opts.keepCampaign) this._holdCampaignForOrders(this.campaign, pq.settlement.anchor_id);
+        else this._endCampaignOrders('已完成战后处置。');
+      }
+      this.audio?.play((mode === 'enslave' || mode === 'raze') ? 'combat' : 'found');
+      return res;
+    }
+
+
+    _holdCampaignForOrders(campaign, anchorId) {
+      if (!this.actors.some((actor) => actor.campaignId === campaign.id && actor.faction === 'player' && actor.hp > 0)) {
+        this._endCampaignOrders('已完成战后处置。', campaign);
+        return;
+      }
+      campaign.phase = 'awaitingOrder';
+      campaign.rallyId = anchorId;
+      for (const actor of this.actors) {
+        if (actor.campaignId !== campaign.id || this.isActorInCombat(actor.id)) continue;
+        actor.path = [];
+        actor.stepProgress = 0;
+        delete actor.rallyReinforceBattleId;
+      }
+      this.sim.pushEvent('【征讨告捷】联军待命，可发布续征令或下令班师。');
+    }
+
+    _campaignArmyAvoidsCombat(a) {
+      const d = a.alliedDeployment;
+      if (d?.returning || (d?.mode === 'attack' && !d.marching)) return true;
+      const c = this._campaignFor(a.campaignId);
+      return Boolean(c && (c.phase === 'rally' || c.phase === 'returning' || c.phase === 'awaitingOrder' ||
+        (c.phase === 'march' && c.vanguardIds && !c.vanguardIds.includes(a.id)) ||
+        (c.phase === 'siege' && c.vanguardIds && !c.vanguardIds.includes(a.id) && !a.rallyReinforceBattleId)));
+    }
+
+    _isAllianceUnitLocked(a) {
+      return Boolean(a?.alliedDeployment && (a.alliedDeployment.mode === 'attack' || a.alliedDeployment.returning));
+    }
+
+    quoteNpcAllySupport(allyId, targetId, mode) {
+      const invalid = (msg) => ({ ok: false, msg });
+      const pact = this.sim.getNpcAlliance(allyId);
+      const war = this.sim.getPlayerOffensiveWar(targetId);
+      if (!pact || !war || pact.wars[targetId] !== war.uid) return invalid('须先邀请盟友加入此战。');
+      if (!['aid', 'attack'].includes(mode)) return invalid('无效的援军请求。');
+      const ally = this.sim.settlementById.get(allyId);
+      const target = this.sim.settlementById.get(targetId);
+      if (ally.owner !== 'neutral' && ally.owner === target.owner) return invalid('盟友不愿进攻本方辖地。');
+      if (this.actors.some((a) => a.alliedDeployment?.allyId === allyId && (a.hp || 0) > 0)) {
+        return invalid('本邑已有一支援军在外。');
+      }
+      if ((pact.nextSupportDay || 0) > this.sim.totalDays) return invalid('援军整备尚需 ' + (pact.nextSupportDay - this.sim.totalDays) + ' 日。');
+      const available = this.sim.getSettlementMaxArmyCap(ally) - this.getDeployedMenForSettlement(allyId);
+      const men = Math.min(12, Math.max(0, available));
+      if (!men) return invalid('盟友兵额已满，暂时无兵可派。');
+      const fee = { wealth: men * 3, grain: men * 2, salt: men };
+      const main = this.sim.settlementById.get(this.sim.playerSettlementId);
+      if (this.sim.provById.get(ally.anchor_id)?.isFloodedNow || (mode === 'aid' && !main)) return { ...invalid('集结地点不可通行。'), men, fee };
+      let rallyId = null;
+      let path = null;
+      if (mode === 'attack') {
+        const hazards = this._getCampaignHazardTiles();
+        const current = this.campaign?.targetId === targetId && this.campaign.phase !== 'returning'
+          ? this.campaign.rallyId : this._alliedAttackUnits(targetId).find((a) => a.alliedDeployment.rallyId)?.alliedDeployment.rallyId;
+        if (current && this._campaignRallyDistance(target, current) >= 6 && !hazards.hardAvoid.has(current)) {
+          rallyId = current;
+        } else {
+          rallyId = this._selectCampaignRally(target, [{ a: { id: allyId, provId: ally.anchor_id, hp: men } }],
+            hazards, { requireAll: true })?.rallyId;
+        }
+        if (rallyId) path = this._campaignPath(ally.anchor_id, rallyId, {
+          hardAvoid: new Set([...hazards.hardAvoid, ...target.tiles, target.anchor_id]),
+          softAvoid: hazards.softAvoid,
+          avoidGoalToo: true,
+        });
+      } else {
+        path = this._campaignPath(ally.anchor_id, main.anchor_id);
+      }
+      const goal = mode === 'attack' ? this.sim.provById.get(rallyId) : main;
+      if (!goal || !path) return { ...invalid('盟友暂无可通往安全集结地的路线。'), men, fee };
+      const funds = this.sim.quotePublicTransfer(fee, ['wealth', 'grain', 'salt']);
+      return { ...funds, men, fee, ally, target, goal, path, pact, war };
+    }
+
+    requestNpcAllySupport(allyId, targetId, mode) {
+      const check = this.quoteNpcAllySupport(allyId, targetId, mode);
+      if (!check.ok) return check;
+      const { ally, target, goal, path, men, fee, pact, war } = check;
+      const previousSelection = this.selectedActorId;
+      const army = this.mobilizeMilitia(ally.anchor_id, men, false, {
+        sourceSettlementId: allyId, originSettlementId: allyId, levyKind: 'allied',
+        corpsId: 'corps_alliance_' + allyId, customName: ally.name + (mode === 'attack' ? '讨军' : '援军'),
+        keepPos: true, separate: true,
+      });
+      if (!army) return { ok: false, msg: '援军无法成编。' };
+      this.orderMove(army.id, mode === 'attack' ? goal.id : goal.anchor_id, { precomputedPath: path, singleOnly: true, quiet: true });
+      army.alliedDeployment = { allyId, allyUid: pact.uid, allyOwner: ally.owner, targetId, targetUid: war.uid, mode,
+        rallyId: mode === 'attack' ? goal.id : null, marching: false,
+        expires: this.sim.totalDays + Math.max(180, path.length * 4 + 60), returning: false, fought: false };
+      if (mode === 'attack') this.selectedActorId = previousSelection;
+      const stock = this.sim.ensureSettlementStock(ally);
+      for (const [key, amount] of Object.entries(fee)) {
+        this.sim.resources[key] -= amount;
+        stock[key] = (stock[key] || 0) + amount;
+      }
+      pact.nextSupportDay = this.sim.totalDays + (this.sim.daysPerSeason || 90);
+      const purpose = mode === 'attack' ? '赴【' + goal.name + '】会师，兵力占优后进攻【' + target.name + '】' : '赴【' + goal.name + '】交由你指挥';
+      this.sim.pushEvent('【盟军应援】' + ally.name + '派 ' + men + ' 人' + purpose + '，耗 ' + fee.wealth + ' 财、'
+        + fee.grain + ' 粮、' + fee.salt + ' 盐。');
+      this.audio?.play('march');
+      return { ok: true, army };
+    }
+
+    _stepNpcAllyDeployments() {
+      const groups = new Map();
+      for (const army of [...this.actors]) {
+        const d = army.alliedDeployment;
+        if (!d || (army.hp || 0) <= 0 || this.isActorInCombat(army.id)) continue;
+        const home = this.sim.settlementById.get(d.allyId);
+        if (!home || home.is_reserved_slot || (home.entityUid || home.id) !== d.allyUid || home.owner !== d.allyOwner) {
+          this._removeActor(army.id);
+          continue;
+        }
+        const pact = this.sim.getNpcAlliance(d.allyId);
+        const war = this.sim.getPlayerOffensiveWar(d.targetId);
+        if (!d.returning && (!pact || war?.uid !== d.targetUid || d.fought || this.sim.totalDays >= d.expires)) {
+          d.returning = true;
+          d.returnDeadline = this.sim.totalDays + 90;
+          army.path = [];
+          army.stepProgress = 0;
+          army.targetAttackSettlementId = null;
+          army.targetActorId = null;
+          army.interceptTargetId = null;
+          this.sim.pushEvent('【盟军还师】' + army.name + '结束协战，返回【' + home.name + '】。');
+        }
+        if (d.returning) {
+          if (army.provId === home.anchor_id || this.sim.totalDays >= d.returnDeadline) {
+            this._removeActor(army.id);
+          } else if (!army.path.length) {
+            this.orderMove(army.id, home.anchor_id, { allianceOrder: true, quiet: true });
+          }
+          continue;
+        }
+        if (d.mode !== 'attack') continue;
+        const target = this.sim.settlementById.get(d.targetId);
+        if (!target) continue;
+        if (!groups.has(target.id)) groups.set(target.id, []);
+        groups.get(target.id).push(army);
+      }
+      for (const [id, armies] of groups) this._stepAlliedAttackGroup(this.sim.settlementById.get(id), armies);
+    }
+
+
+    _stepAlliedAttackGroup(target, armies) {
+      const c = this.campaign;
+      if (c?.targetId === target.id && ['rally', 'march', 'siege', 'disposition'].includes(c.phase)) return;
+      const existing = this.getCombatAtProv(target.anchor_id);
+      const hazards = this._getCampaignHazardTiles();
+      let rallyId = armies.find((a) => a.alliedDeployment.rallyId)?.alliedDeployment.rallyId;
+      let route = rallyId && this._campaignRallyDistance(target, rallyId) >= 6 &&
+        !hazards.hardAvoid.has(rallyId) && !target.tiles.includes(rallyId)
+        ? this._campaignAttackRoute(rallyId, target, hazards) : null;
+      const marching = armies.filter((a) => a.alliedDeployment.marching);
+      const defense = this._getSiegeGarrisonSpec(target).expectedHp;
+      if ((!rallyId || !route) && !existing && marching.length === 0) {
+        const point = this._selectCampaignRally(target, armies.map((a) => ({ a })), hazards, { requireAll: true });
+        if (!point) {
+          for (const a of armies) a.path = [];
+          return;
+        }
+        rallyId = point.rallyId;
+        route = this._campaignAttackRoute(rallyId, target, hazards);
+      }
+      const ready = [];
+      const rallyHard = new Set([...hazards.hardAvoid, ...target.tiles, target.anchor_id]);
+      for (const a of armies) {
+        a.alliedDeployment.rallyId = rallyId;
+        if (a.alliedDeployment.marching) {
+          this._directCampaignUnit({}, a, target.anchor_id, hazards);
+        } else if (a.provId === rallyId) {
+          ready.push(a);
+        } else if (rallyId) {
+          this._directCampaignUnit({ phase: 'rally' }, a, rallyId, rallyHard, hazards.softAvoid);
+        }
+      }
+      if (existing?.targetSettlement?.id === target.id) {
+        this._orderRallyReinforcements(target, rallyId, armies, existing);
+      } else if (!existing && route && this._assembledMen(marching) <= defense && this._assembledMen([...marching, ...ready]) > defense) {
+        for (const a of ready) {
+          a.alliedDeployment.marching = true;
+          this.orderMove(a.id, target.anchor_id, { allianceOrder: true, precomputedPath: route, quiet: true });
+        }
+        this.sim.pushEvent('【盟军进军】' + this._assembledMen(ready) + ' 人会师，守军 ' + defense + ' 人，出兵【' + target.name + '】。');
+      } else if (!existing) {
+        const arrived = marching.filter((a) => a.provId === target.anchor_id);
+        if (this._assembledMen(arrived) <= defense || !this._beginVillageSiege(arrived[0], target)) return;
+        const battle = this.getCombatAtProv(target.anchor_id);
+        for (const a of arrived) {
+          if (a === arrived[0] || this._joinExistingCombat(battle, a, true)) a.alliedDeployment.fought = true;
+        }
+      }
+    }
+
+    canDispatchPlayerCaravan(targetSettlementId, cargoType = 'grain') {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const targetS = this.sim.settlementById.get(targetSettlementId);
+      if (!ps || !targetS || targetS.is_reserved_slot || targetS.owner === 'player') {
+        return { ok: false, msg: '无效商贸目标。' };
+      }
+      if (this.sim.isSettlementHostile(targetS)) {
+        return { ok: false, msg: `【${targetS.name}】已与我方交恶，商道断绝。` };
+      }
+      const manualExisting = this.actors.filter((a) => a.role === 'player_caravan' && !a.isAutoCaravan);
+      if (manualExisting.length >= 2) {
+        return { ok: false, msg: '最多同时在外运营 2 支手动加派商队。' };
+      }
+      const legacyMap = {
+        grain: { sellKey: 'grain', buyKey: 'wealth' },
+        wood: { sellKey: 'wood', buyKey: 'wealth' },
+        salt_buy: { sellKey: 'wealth', buyKey: 'salt' },
+        buy_grain: { sellKey: 'wealth', buyKey: 'grain' },
+        buy_wood: { sellKey: 'wealth', buyKey: 'wood' },
+        buy_copper: { sellKey: 'wealth', buyKey: 'metal' },
+        bitter_salt: { sellKey: 'bitter_salt', buyKey: 'grain' },
+      };
+      const pair = (cargoType && typeof cargoType === 'object')
+        ? { sellKey: cargoType.sellKey || 'grain', buyKey: cargoType.buyKey || 'wealth' }
+        : legacyMap[cargoType];
+      if (!pair) return { ok: false, msg: '未知贸易品类。' };
+      const quote = this.sim.computeTradeQuote({
+        sellKey: pair.sellKey,
+        buyKey: pair.buyKey,
+        volumeMult: 1.4,
+        targetObj: targetS,
+        isNomad: false,
+        ignoreFloors: true,
+      });
+      if (!quote.ok) {
+        return { ok: false, msg: quote.reason || '当前无法凑齐该商贸货单。' };
+      }
+      const path = this.findPathAStar(ps.anchor_id, targetS.anchor_id, false, { isCaravan: true, avoidTiles: this._getHostileRedZoneTiles() });
+      if (path.length === 0 && ps.anchor_id !== targetS.anchor_id) {
+        return { ok: false, msg: '无可行山道或大车通途可达该地（或战火阻断商道）。' };
+      }
+      return { ok: true, ps, targetS, tradeSpec: quote, path, msg: '' };
+    }
+
+    dispatchPlayerCaravan(targetSettlementId, cargoType = 'grain') {
+      const chk = this.canDispatchPlayerCaravan(targetSettlementId, cargoType);
+      if (!chk.ok) return { ok: false, msg: chk.msg };
+      const { ps, targetS, tradeSpec, path } = chk;
+
+      if (tradeSpec.costKey === 'slave') {
+        const used = this.sim.consumeSlaveTradeUnits(tradeSpec.cost);
+        tradeSpec.slaveBreakdown = { captiveUsed: used.captiveUsed, serfUsed: used.serfUsed };
+      } else {
+        this.sim.resources[tradeSpec.costKey] = Number(((this.sim.resources[tradeSpec.costKey] || 0) - tradeSpec.cost).toFixed(1));
+      }
+      const caravan = {
+        id: `player_caravan_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}`,
+        name: `我方商队(${targetS.name})`,
+        faction: 'player',
+        role: 'player_caravan',
+        isAutoCaravan: false,
+        isLightCaravan: true,
+        unitKey: 'unit_supply',
+        spriteType: 'actor_caravan',
+        provId: ps.anchor_id,
+        hp: 8,
+        maxHp: 8,
+        morale: 60,
+        maxMorale: 60,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        reportBadge: '商',
+        caravanState: 'outbound',
+        targetKind: 'settlement',
+        targetSettlementId: targetS.id,
+        targetNomadId: null,
+        targetAnchorId: targetS.anchor_id,
+        targetName: targetS.name,
+        homeSettlementId: ps.id,
+        tradeSpec,
+        path,
+        stepProgress: 0,
+      };
+      this._updateActorFacing(caravan);
+      this.actors.push(caravan);
+      this.sim.pushEvent(`【商队启程】遣牛车护卫队赴【${targetS.name}】行商：${tradeSpec.label}。`);
+      this.audio?.play('march');
+      return { ok: true, caravan };
+    }
+
+    hireNomadRaid(campIdx, targetSettlementId) {
+      const nc = this.sim.nomadCamps[campIdx];
+      const targetS = this.sim.settlementById.get(targetSettlementId);
+      const royalBlock = this.sim.getRoyalCapitalAttackBlock(targetS);
+      if (royalBlock) return { ok: false, msg: royalBlock };
+      if (!nc || nc.cleared || !targetS || targetS.is_reserved_slot || targetS.owner === 'player') {
+        return { ok: false, msg: '须择一已探非己方目标村镇。' };
+      }
+      if (nc.nomadType === 'nomad_band' || nc.tier === 1) {
+        return { ok: false, msg: '「戎狄散户」兵微无车营，无法受雇南下攻坚（仅「部落 / 大部落」可雇佣袭扰）。' };
+      }
+      const isGreat = nc.nomadType === 'nomad_great' || nc.tier >= 3;
+      const grainCost = isGreat ? 90 : 60;
+      const saltCost = isGreat ? 15 : 10;
+      if (this.sim.resources.grain < grainCost || this.sim.resources.salt < saltCost) {
+        return { ok: false, msg: `雇佣【${nc.name}】袭扰需耗 ${grainCost} 粮 + ${saltCost} 盐。` };
+      }
+      this.sim.resources.grain -= grainCost;
+      this.sim.resources.salt -= saltCost;
+      const path = this.findPathAStar(nc.anchor_id, targetS.anchor_id, false);
+      const raider = {
+        id: `merc_raider_${Date.now().toString(36)}`,
+        name: `雇佣${isGreat ? '王庭精骑' : '狄部游骑'}(攻${targetS.name})`,
+        faction: 'di_tribes',
+        role: 'mercenary_raider',
+        unitKey: 'unit_nomad',
+        spriteType: 'unit_nomad',
+        provId: nc.anchor_id,
+        hp: isGreat ? 36 : 22,
+        maxHp: isGreat ? 36 : 22,
+        morale: this.sim.keyIndex.unit_nomad['基础士气'],
+        maxMorale: this.sim.keyIndex.unit_nomad['基础士气'],
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        ambushMoving: false,
+        facing: 1,
+        targetSettlementId: targetS.id,
+        path,
+        stepProgress: 0,
+      };
+      this._updateActorFacing(raider);
+      this.actors.push(raider);
+      this.sim.pushEvent(`【借刀杀人】耗 60 粮 + 10 盐驱使【${nc.name}】游骑南下袭扰【${targetS.name}】！`);
+      this.audio?.play('march');
+      return { ok: true };
+    }
+
+    spawnCrisisRaider(kind = 'di_invasion') {
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!ps) return null;
+      const nc = this.sim.nomadCamps[0];
+      const spawnId = nc ? nc.anchor_id : ps.anchor_id;
+      const isDi = kind === 'di_invasion' || kind === 'superpower_transit';
+      const raider = {
+        id: `crisis_raider_${Date.now().toString(36)}`,
+        name: isDi ? '北原游猎精骑' : '溃兵游匪',
+        faction: isDi ? 'di_tribes' : 'bandits',
+        role: 'hostile',
+        unitKey: isDi ? 'unit_nomad' : 'unit_militia_wood',
+        spriteType: isDi ? 'unit_nomad' : 'unit_militia_wood',
+        provId: spawnId,
+        hp: kind === 'di_invasion' ? 28 : 18,
+        maxHp: kind === 'di_invasion' ? 28 : 18,
+        morale: isDi ? this.sim.keyIndex.unit_nomad['基础士气'] : 78,
+        maxMorale: isDi ? this.sim.keyIndex.unit_nomad['基础士气'] : 78,
+        chariot: false,
+        ambush: false,
+        ambushDaysLeft: 0,
+        facing: 1,
+        threatAlerted: false,
+        targetSettlementId: ps.id,
+        path: this.findPathAStar(spawnId, ps.anchor_id, false),
+        stepProgress: 0,
+      };
+      this.actors.push(raider);
+      return raider;
+    }
+
+    orderInterceptScout(scoutId) {
+      const playerArmy = this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0);
+      if (!playerArmy) return { ok: false, msg: '无可用我军战团截留斥候。' };
+      const scout = this.actors.find((a) => a.id === scoutId && a.scoutState === 'reporting_town');
+      if (!scout) return { ok: false, msg: '目标报信斥候已不在逃窜途中。' };
+
+      playerArmy.targetAttackSettlementId = null;
+      playerArmy.surpriseAttack = false;
+      playerArmy.interceptTargetId = scout.id;
+      const moveRes = this.orderMove(playerArmy.id, scout.provId, { keepIntercept: true });
+      this._checkScoutInterception();
+      if (!moveRes.ok && playerArmy.provId !== scout.provId) {
+        return { ok: false, msg: moveRes.reason || '无法追击该斥候。' };
+      }
+      this.sim.pushEvent(`【急追截信】${playerArmy.name} 疾驰截杀【${scout.name}】，封锁消息传往【解邑】！`);
+      return { ok: true, msg: `正追截【${scout.name}】！` };
+    }
+
+    _checkScoutInterception() {
+      const playerArmy = this.actors.find((a) => a.faction === 'player' && a.role === 'player_army' && (a.hp ?? 0) > 0);
+      if (!playerArmy) return false;
+      const pProv = this.sim.provById.get(playerArmy.provId);
+      if (!pProv) return false;
+
+      let interceptedAny = false;
+      for (const s of [...this.actors]) {
+        if (s.role !== 'hunter_scout' || !s.hostileToPlayer || s.scoutState !== 'reporting_town') continue;
+        const sameTile = s.provId === playerArmy.provId;
+        const adjIntercept = playerArmy.interceptTargetId === s.id
+          && pProv.neighbors.some((nb) => nb.crossing !== 'river' && nb.id === s.provId);
+        if (sameTile || adjIntercept) {
+          const homeS = this.sim.settlementById.get(s.homeSettlementId);
+          if (homeS) homeS.scoutIntercepted = true;
+          this._removeActor(s.id);
+          playerArmy.interceptTargetId = null;
+          interceptedAny = true;
+          this.sim.prestige += 4;
+          this.sim.pushEvent(`【半道截杀】我军成功截获【${s.name}】！消息未达【解邑】，威望 +4！`);
+          this.audio?.play('combat');
+
+          // 若目标村庄尚未占领，我军截信后自动续行夺村
+          if (homeS && !homeS.is_reserved_slot && homeS.owner !== 'player') {
+            playerArmy.targetAttackSettlementId = homeS.id;
+            const pBack = this.findPathAStar(playerArmy.provId, homeS.anchor_id, playerArmy.chariot);
+            playerArmy.path = pBack;
+            this._updateActorFacing(playerArmy);
+          }
+        }
+      }
+      return interceptedAny;
+    }
+
+    dispatchHistoricalArmy(war, origin) {
+      const hp = Math.min(this.sim.getSettlementMaxArmyCap(origin) - this.getDeployedMenForSettlement(origin.id), 125);
+      const stock = this.sim.ensureSettlementStock(origin);
+      const ration = Math.ceil(hp * 0.8);
+      if (hp < 12 || stock.grain < ration) return false;
+      stock.grain -= ration;
+      this.actors.push({ id: war.armyId, historicalWarId: war.id, name: '晋师南征军', role: 'historical_army',
+        faction: war.attacker, sourceSettlementId: origin.id, provId: origin.anchor_id, hp, maxHp: hp,
+        unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', morale: 88, maxMorale: 100,
+        archerCount: Math.floor(hp * 0.18), facing: 1, path: [], stepProgress: 0 });
+      return true;
+    }
+
+    finishHistoricalArmy(army, originId) {
+      const origin = this.sim.settlementById.get(originId);
+      if (!origin || origin.owner !== army.faction || army.hp <= 0) {
+        this._removeActor(army.id);
+        return;
+      }
+      army.historicalReturnUntil = this.sim.totalDays + 150;
+      army.path = this.findPathAStar(army.provId, origin.anchor_id);
+    }
+
+    orderHistoricalSupport(war, target, attackSide, opposingSeat) {
+      const army = this.actors.find((a) => a.id === this.selectedActorId && a.faction === 'player' && a.role === 'player_army'
+        && !a.isPatrolGuard && !a.campaignId && !this.isActorInCombat(a.id));
+      if (!army) return { ok: false, message: '请先在地图上选中一支未交战的我方野战部队。' };
+      const result = this.orderMove(army.id, target.anchor_id, { quiet: true });
+      if (!result.ok) return { ok: false, message: result.reason };
+      army.historicalSupport = { warId: war.id, targetId: target.id, attackSide, opposingId: opposingSeat?.id };
+      return { ok: true, message: `${army.name} 已受命前往${target.name}，抵达时若仍交战将加入该方。` };
+    }
+
+    _stepHistoricalSupport(army) {
+      const order = army.historicalSupport;
+      const war = this.sim.warLedger?.find(order.warId);
+      const target = war?.targets.find((entry) => entry.id === order.targetId && entry.state === 'pending');
+      if (war?.status !== 'active' || !target) {
+        delete army.historicalSupport;
+        return;
+      }
+      const s = this.sim.warLedger.historicalTarget(target);
+      if (!s) {
+        delete army.historicalSupport;
+        return;
+      }
+      if (army.provId !== s.anchor_id) return;
+      const combat = this.getCombatAtProv(s.anchor_id);
+      if (combat?.historicalWarId !== war.id) return;
+      delete army.historicalSupport;
+      if (this._joinExistingCombat(combat, army, order.attackSide, war.id) && order.opposingId) {
+        this.sim.adjustSettlementRelScore(order.opposingId, -25);
+        this.sim.grantCasusBelli(order.opposingId, '兵临虞坂 · 介入战局', 360, war.campaignKey, 'against_player');
+      }
+    }
+
+    beginHistoricalSiege(attacker, target, warId, defender) {
+      return this._beginVillageSiege(attacker, target, null, { warId, defender });
+    }
+
+    _beginVillageSiege(attacker, targetSettlement, campaignId = attacker?.campaignId || null, historical = null) {
+      if (!attacker || (attacker.hp ?? 0) <= 0) return false;
+      if (!historical && this.sim.getAllianceTruceDays(targetSettlement) > 0) {
+        attacker.targetAttackSettlementId = null;
+        attacker.path = [];
+        return false;
+      }
+      attacker.targetAttackSettlementId = null;
+      const surpriseAttack = Boolean(attacker.surpriseAttack);
+      attacker.surpriseAttack = false;
+      if (!targetSettlement || targetSettlement.is_reserved_slot || targetSettlement.owner === 'player') {
+        attacker.path = [];
+        return false;
+      }
+      const existingCombat = this.getCombatAtProv(targetSettlement.anchor_id);
+      if (existingCombat) {
+        return this._joinExistingCombat(existingCombat, attacker, true);
+      }
+      const spec = this._getSiegeGarrisonSpec(targetSettlement);
+      const defHp = spec ? spec.expectedHp : 10;
+      const defMor = spec ? spec.morale : 45;
+      const garrison = {
+        id: `garrison_${targetSettlement.id}_${Date.now().toString(36)}`,
+        name: spec ? spec.name : `${targetSettlement.name}守村乡勇`,
+        faction: historical?.defender || targetSettlement.owner,
+        role: 'village_defender',
+        homeSettlementId: targetSettlement.id,
+        ownerVillageId: targetSettlement.id,
+        unitKey: spec ? spec.unitKey : 'unit_militia_wood',
+        spriteType: spec ? spec.spriteType : 'unit_militia_wood',
+        hp: defHp,
+        maxHp: defHp,
+        archerCount: (targetSettlement.tier || 1) >= 3 ? Math.floor(defHp * 0.25) : 0,
+        morale: defMor,
+        maxMorale: defMor,
+        fortMult: spec ? spec.fortMult : 1.0,
+        chariot: Boolean(spec && spec.chariot),
+        provId: targetSettlement.anchor_id,
+        ambush: false,
+        ambushDaysLeft: 0,
+        facing: -1,
+        path: [],
+        stepProgress: 0,
+      };
+      this.actors.push(garrison);
+      return this._startCombat(attacker, garrison, {
+        isVillageAttack: true,
+        targetSettlement,
+        campaignId,
+        surpriseAttack,
+        historicalWarId: historical?.warId,
+      });
+    }
+
+    resolveProtectorEvent(choice) {
+      const ev = this.pendingProtectorEvent;
+      if (!ev) return;
+      if (choice === 'bribe') {
+        if (this.sim.resources.wealth >= ev.bribeWealth) {
+          this.sim.resources.wealth -= ev.bribeWealth;
+          this.sim.diplomacy.jieyi = 'friendly';
+          this.sim.pushEvent(`【纳贿平息】向【解邑】提交税钱贿赂 ${ev.bribeWealth} 财，解邑使者满意而归，终止探查！`);
+          this.audio?.play('policy');
+          this.pendingProtectorEvent = null;
+          return;
+        }
+      }
+      // 拒交或财货不足 -> 遭到庇护者警告，再有下次必交恶！
+      this.sim.protectorWarnings += 1;
+      this.sim.diplomacy.jieyi = 'warned';
+      const prefix = choice === 'bribe' ? '财货不足缴纳贿赂，' : '我宗拒交税钱贿赂，';
+      this.sim.pushEvent(`【解邑严词警告】${prefix}解邑使者当庭警告（第 ${this.sim.protectorWarnings} 次）：下次再敢攻打受庇护村庄将立刻交恶！`);
+      this.audio?.play('alarm');
+      this.pendingProtectorEvent = null;
+    }
+
+    /**
+     * 核心：检测敌军是否进入玩家村庄 3 格范围内；一旦进入，立即自动暂停并弹出居中告警事件！
+     */
+    checkVillageThreat() {
+      if (this.pendingThreat || this.combat) return false;
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      if (!ps) return false;
+
+      const dMap = this.sim.bfsGraphDist(ps.tiles, false, 3);
+      for (const a of this.actors) {
+        if (a.threatAlerted || (a.role !== 'hostile' && !(a.role === 'nomad_raider' && a.nomadState === 'raiding' && a.targetSettlementId === ps.id))) continue;
+        if (dMap.has(a.provId)) {
+          const dist = dMap.get(a.provId);
+          a.threatAlerted = true;
+          this.sim.speed = 0; // 自动暂停时间！
+          this.pendingThreat = {
+            settlement: ps,
+            enemy: a,
+            dist,
+            prov: this.sim.provById.get(a.provId),
+          };
+          this.sim.pushEvent(`【烽火告警】${a.name}（${a.hp}人）已逼近 ${ps.name} ${dist} 格以内！时间已自动暂停。`);
+          this.audio?.play('alarm');
+          return true;
+        }
+      }
+      return false;
+    }
+
+    resolveThreat(choice) {
+      const th = this.pendingThreat;
+      if (!th) return;
+      const { settlement: ps, enemy } = th;
+      if (choice === 'militia') {
+        this.sim.stability = Math.max(0, this.sim.stability - 3);
+        const emergRoom = Math.max(1, this.sim.getSettlementMaxArmyCap(ps) - this.getDeployedMenForSettlement('player_main'));
+        const army = this.mobilizeMilitia(ps.anchor_id, emergRoom, true);
+        if (army) {
+          this.sim.pushEvent(`【鸣锣聚众】集结 ${army.hp} 名乡勇迎敌守村，稳定 -3。`);
+        } else {
+          this.sim.pushEvent('【鸣锣备战】全邑可战男丁均已在编，改调守军回援迎敌，稳定 -3。');
+        }
+        this.audio?.play('march');
+      } else if (choice === 'fortify') {
+        this.sim.fortifySeasonsLeft = 2;
+        this.sim.pushEvent('【闭栅固守】乡民携粮入深窖，凭木栅土垣硬扛掠队（防御+35%）。');
+        this.audio?.play('found');
+      } else if (choice === 'bribe') {
+        if (this.sim.resources.grain >= 40 && this.sim.resources.salt >= 5) {
+          this.sim.resources.grain -= 40;
+          this.sim.resources.salt -= 5;
+          const northExit = this._getCampAnchorById(enemy.sourceCampId, 'nomad_tribe') || enemy.provId;
+          enemy.role = 'patrol';
+          enemy.path = this.findPathAStar(enemy.provId, northExit, false);
+          this._updateActorFacing(enemy);
+          this.sim.pushEvent(`【纳粮买路】馈粟 40、池盐 5 退敌，${enemy.name} 折返北原。`);
+          this.audio?.play('policy');
+        } else {
+          this.sim.pushEvent('粮盐不足（需 40 粮 5 盐），只得紧急闭栅守御！');
+          this.sim.fortifySeasonsLeft = 2;
+        }
+      }
+      this.pendingThreat = null;
+    }
+
+    _ensureAstarBuffers() {
+      const map = this.sim.provById;
+      if (this._astarMapRef === map) return this._astarMaxId >= 0;
+      this._astarMapRef = map;
+      let maxId = 0;
+      for (const id of map.keys()) {
+        if (!Number.isInteger(id) || id < 0) {
+          this._astarMaxId = -1;
+          return false;
+        }
+        if (id > maxId) maxId = id;
+      }
+      this._astarMaxId = maxId;
+      const n = maxId + 1;
+      this._astarProvArr = new Array(n);
+      for (const [id, p] of map.entries()) this._astarProvArr[id] = p;
+      this._astarGStamp = new Int32Array(n);
+      this._astarClosedStamp = new Int32Array(n);
+      this._astarSeqStamp = new Int32Array(n);
+      this._astarG = new Float64Array(n);
+      this._astarF = new Float64Array(n);
+      this._astarCame = new Int32Array(n);
+      this._astarSeq = new Int32Array(n);
+      this._astarStampId = 0;
+      return true;
+    }
+
+    _heapPush(node, f, seq) {
+      let idx = this._astarHeapLen++;
+      if (idx >= this._astarHeapNode.length) {
+        const nextCap = this._astarHeapNode.length * 2;
+        const nNode = new Int32Array(nextCap);
+        const nF = new Float64Array(nextCap);
+        const nSeq = new Int32Array(nextCap);
+        nNode.set(this._astarHeapNode);
+        nF.set(this._astarHeapF);
+        nSeq.set(this._astarHeapSeq);
+        this._astarHeapNode = nNode;
+        this._astarHeapF = nF;
+        this._astarHeapSeq = nSeq;
+      }
+      const hNode = this._astarHeapNode;
+      const hF = this._astarHeapF;
+      const hSeq = this._astarHeapSeq;
+      while (idx > 0) {
+        const parent = (idx - 1) >> 1;
+        const pf = hF[parent];
+        if (f > pf || (f === pf && seq >= hSeq[parent])) break;
+        hNode[idx] = hNode[parent];
+        hF[idx] = pf;
+        hSeq[idx] = hSeq[parent];
+        idx = parent;
+      }
+      hNode[idx] = node;
+      hF[idx] = f;
+      hSeq[idx] = seq;
+    }
+
+    _findPathAStarLegacy(startId, goalId, isChariot = false, options = null) {
+      if (startId === goalId) return [];
+      const startP = this.sim.provById.get(startId);
+      const goalP = this.sim.provById.get(goalId);
+      if (!startP || !goalP || !startP.passable || !goalP.passable || goalP.isFloodedNow) return [];
+      const isCaravan = Boolean(options?.isCaravan);
+      const isHeavyChariot = Boolean(isChariot && !isCaravan);
+      if (isHeavyChariot && goalP.chariot_forbidden && !goalP.is_official_road) return [];
+      const allowedSet = options?.allowedSet || null;
+      const avoidTiles = options?.avoidTiles || null;
+      const softAvoidTiles = options?.softAvoidTiles || null;
+      const strictAvoid = Boolean(options?.strictAvoid);
+      const avoidGoalToo = Boolean(options?.avoidGoalToo);
+
+      const open = [startId];
+      const cameFrom = new Map();
+      const gScore = new Map([[startId, 0]]);
+      const fScore = new Map([
+        [startId, Math.hypot(startP.centroid_200[0] - goalP.centroid_200[0], startP.centroid_200[1] - goalP.centroid_200[1])],
+      ]);
+      const closed = new Set();
+
+      while (open.length > 0) {
+        let bestIdx = 0;
+        let bestF = fScore.get(open[0]) ?? 1e9;
+        for (let i = 1; i < open.length; i++) {
+          const f = fScore.get(open[i]) ?? 1e9;
+          if (f < bestF) {
+            bestF = f;
+            bestIdx = i;
+          }
+        }
+        const cur = open.splice(bestIdx, 1)[0];
+        if (cur === goalId) {
+          const path = [];
+          let c = cur;
+          while (cameFrom.has(c)) {
+            path.push(c);
+            c = cameFrom.get(c);
+          }
+          return path.reverse();
+        }
+        closed.add(cur);
+
+        const cp = this.sim.provById.get(cur);
+        for (const nb of cp.neighbors) {
+          const isBridged = typeof this.sim.hasBridgeBetween === 'function' && this.sim.hasBridgeBetween(cur, nb.id);
+          if (closed.has(nb.id) || (nb.crossing === 'river' && !isBridged)) continue;
+          if (allowedSet && nb.id !== goalId && !allowedSet.has(nb.id)) continue;
+          const np = this.sim.provById.get(nb.id);
+          if (!np || !np.passable || np.isFloodedNow) continue;
+          if (isHeavyChariot && np.chariot_forbidden && !np.is_official_road) continue;
+          if (strictAvoid && avoidTiles && avoidTiles.has(nb.id) && (avoidGoalToo || nb.id !== goalId)) continue;
+
+          const combatRow = this.sim.keyIndex[np.combat_terrain_key] || {};
+          const spd = Number(combatRow['移速倍率']) || 1.0;
+          const roadMod = np.is_official_road ? 0.72 : 1.0; // 官道优先寻路与加速
+          const avoidPenalty = (avoidTiles && avoidTiles.has(nb.id) && nb.id !== goalId ? 25 : 0)
+            + (softAvoidTiles && softAvoidTiles.has(nb.id) && nb.id !== goalId ? 12 : 0);
+          const crossCost = (nb.crossing === 'ford' && !isBridged) ? 1.25 : 1.0;
+          const stepCost = (crossCost * roadMod) / Math.max(0.35, spd) + avoidPenalty;
+          const tentative = (gScore.get(cur) ?? 1e9) + stepCost;
+          if (tentative < (gScore.get(nb.id) ?? 1e9)) {
+            cameFrom.set(nb.id, cur);
+            gScore.set(nb.id, tentative);
+            const h = Math.hypot(np.centroid_200[0] - goalP.centroid_200[0], np.centroid_200[1] - goalP.centroid_200[1]) * 0.25;
+            fScore.set(nb.id, tentative + h);
+            if (!open.includes(nb.id)) open.push(nb.id);
+          }
+        }
+      }
+      return [];
+    }
+
+    findPathAStar(startId, goalId, isChariot = false, options = null) {
+      if (startId === goalId) return [];
+      const startP = this.sim.provById.get(startId);
+      const goalP = this.sim.provById.get(goalId);
+      if (!startP || !goalP || !startP.passable || !goalP.passable || goalP.isFloodedNow) return [];
+      const isCaravan = Boolean(options?.isCaravan);
+      const isHeavyChariot = Boolean(isChariot && !isCaravan);
+      if (isHeavyChariot && goalP.chariot_forbidden && !goalP.is_official_road) return [];
+
+      const hasPerfNow = typeof performance !== 'undefined' && typeof performance.now === 'function';
+      const t0 = hasPerfNow ? performance.now() : 0;
+      this.perf.astarCalls += 1;
+
+      try {
+        if (!Number.isInteger(startId) || !Number.isInteger(goalId) || startId < 0 || goalId < 0
+            || !this._ensureAstarBuffers() || startId > this._astarMaxId || goalId > this._astarMaxId) {
+          return this._findPathAStarLegacy(startId, goalId, isChariot, options);
+        }
+
+        const allowedSet = options?.allowedSet || null;
+        const avoidTiles = options?.avoidTiles || null;
+        const softAvoidTiles = options?.softAvoidTiles || null;
+        const strictAvoid = Boolean(options?.strictAvoid);
+        const avoidGoalToo = Boolean(options?.avoidGoalToo);
+        const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function';
+
+        const conn = this.sim.getDryConnectivity?.();
+        if (conn) {
+          const ids = isHeavyChariot ? conn.chariotId : conn.footId;
+          if (goalId < ids.length && startId < ids.length) {
+            const gc = ids[goalId];
+            if (gc < 0) {
+              this.perf.astarFastFail += 1;
+              return [];
+            }
+            const sc = ids[startId];
+            if (sc >= 0) {
+              if (sc !== gc) {
+                this.perf.astarFastFail += 1;
+                return [];
+              }
+            } else {
+              let canEscape = false;
+              const nbs = startP.neighbors;
+              for (let i = 0; i < nbs.length; i++) {
+                const nb = nbs[i];
+                if (nb.crossing === 'river' && !(hasBridgeFn && this.sim.hasBridgeBetween(startId, nb.id))) continue;
+                if (allowedSet && nb.id !== goalId && !allowedSet.has(nb.id)) continue;
+                if (strictAvoid && avoidTiles && avoidTiles.has(nb.id) && (avoidGoalToo || nb.id !== goalId)) continue;
+                if (nb.id >= 0 && nb.id < ids.length && ids[nb.id] === gc) {
+                  canEscape = true;
+                  break;
+                }
+              }
+              if (!canEscape) {
+                this.perf.astarFastFail += 1;
+                return [];
+              }
+            }
+          }
+        }
+
+        if (this._astarStampId >= 0x7fffffff) {
+          this._astarGStamp.fill(0);
+          this._astarClosedStamp.fill(0);
+          this._astarSeqStamp.fill(0);
+          this._astarStampId = 0;
+        }
+        const stamp = ++this._astarStampId;
+        const provArr = this._astarProvArr;
+        const gStamp = this._astarGStamp;
+        const closedStamp = this._astarClosedStamp;
+        const seqStamp = this._astarSeqStamp;
+        const gScore = this._astarG;
+        const fScore = this._astarF;
+        const cameFrom = this._astarCame;
+        const nodeSeq = this._astarSeq;
+
+        const goalX = goalP.centroid_200[0];
+        const goalY = goalP.centroid_200[1];
+        const startF = Math.hypot(startP.centroid_200[0] - goalX, startP.centroid_200[1] - goalY);
+
+        gStamp[startId] = stamp;
+        gScore[startId] = 0;
+        fScore[startId] = startF;
+        seqStamp[startId] = stamp;
+        nodeSeq[startId] = 0;
+        let nextSeq = 1;
+
+        this._astarHeapLen = 0;
+        this._heapPush(startId, startF, 0);
+
+        const maxExpand = options?.maxExpand ?? Math.max(6000, this.sim.provById.size);
+        let expanded = 0;
+        const keyIndex = this.sim.keyIndex;
+
+        while (this._astarHeapLen > 0) {
+          const hNode = this._astarHeapNode;
+          const hF = this._astarHeapF;
+          const hSeq = this._astarHeapSeq;
+
+          const cur = hNode[0];
+          const curF = hF[0];
+          const lastIdx = --this._astarHeapLen;
+          if (lastIdx > 0) {
+            const mNode = hNode[lastIdx];
+            const mF = hF[lastIdx];
+            const mSeq = hSeq[lastIdx];
+            let idx = 0;
+            const half = lastIdx >> 1;
+            while (idx < half) {
+              let child = (idx << 1) + 1;
+              let cf = hF[child];
+              let cseq = hSeq[child];
+              const right = child + 1;
+              if (right < lastIdx) {
+                const rf = hF[right];
+                const rseq = hSeq[right];
+                if (rf < cf || (rf === cf && rseq < cseq)) {
+                  child = right;
+                  cf = rf;
+                  cseq = rseq;
+                }
+              }
+              if (mF < cf || (mF === cf && mSeq <= cseq)) break;
+              hNode[idx] = hNode[child];
+              hF[idx] = cf;
+              hSeq[idx] = cseq;
+              idx = child;
+            }
+            hNode[idx] = mNode;
+            hF[idx] = mF;
+            hSeq[idx] = mSeq;
+          }
+
+          if (closedStamp[cur] === stamp || curF !== fScore[cur]) continue;
+
+          if (cur === goalId) {
+            const path = [];
+            let c = cur;
+            while (c !== startId) {
+              path.push(c);
+              c = cameFrom[c];
+            }
+            return path.reverse();
+          }
+
+          if (++expanded > maxExpand) {
+            this.perf.astarCapHits += 1;
+            return [];
+          }
+          closedStamp[cur] = stamp;
+
+          const cp = provArr[cur];
+          const nbs = cp.neighbors;
+          const curG = gScore[cur];
+          for (let i = 0; i < nbs.length; i++) {
+            const nb = nbs[i];
+            const nid = nb.id;
+            const isBridged = hasBridgeFn && this.sim.hasBridgeBetween(cur, nid);
+            if (closedStamp[nid] === stamp || (nb.crossing === 'river' && !isBridged)) continue;
+            if (allowedSet && nid !== goalId && !allowedSet.has(nid)) continue;
+            const np = provArr[nid];
+            if (!np || !np.passable || np.isFloodedNow) continue;
+            if (isHeavyChariot && np.chariot_forbidden && !np.is_official_road) continue;
+            if (strictAvoid && avoidTiles && avoidTiles.has(nid) && (avoidGoalToo || nid !== goalId)) continue;
+
+            const combatRow = keyIndex[np.combat_terrain_key] || {};
+            const spd = Number(combatRow['移速倍率']) || 1.0;
+            const roadMod = np.is_official_road ? 0.72 : 1.0;
+            const avoidPenalty = (avoidTiles && avoidTiles.has(nid) && nid !== goalId ? 25 : 0)
+              + (softAvoidTiles && softAvoidTiles.has(nid) && nid !== goalId ? 12 : 0);
+            const crossCost = (nb.crossing === 'ford' && !isBridged) ? 1.25 : 1.0;
+            const stepCost = (crossCost * roadMod) / Math.max(0.35, spd) + avoidPenalty;
+            const tentative = curG + stepCost;
+            const prevG = gStamp[nid] === stamp ? gScore[nid] : 1e9;
+            if (tentative < prevG) {
+              cameFrom[nid] = cur;
+              gStamp[nid] = stamp;
+              gScore[nid] = tentative;
+              const h = Math.hypot(np.centroid_200[0] - goalX, np.centroid_200[1] - goalY) * 0.25;
+              const nf = tentative + h;
+              fScore[nid] = nf;
+              if (seqStamp[nid] !== stamp) {
+                seqStamp[nid] = stamp;
+                nodeSeq[nid] = nextSeq++;
+              }
+              this._heapPush(nid, nf, nodeSeq[nid]);
+            }
+          }
+        }
+        return [];
+      } finally {
+        if (hasPerfNow) this.perf.pathfindMs += performance.now() - t0;
+      }
+    }
+
+    orderMove(actorId, goalId, opts = {}) {
+      const a = this.actors.find((it) => it.id === actorId);
+      if (!a) return { ok: false, reason: '未选中部队' };
+      if (this._isAllianceUnitLocked(a) && !opts.allianceOrder) return { ok: false, reason: '该盟军正自行执行任务。' };
+      if (a.campaignId && opts.campaignId !== a.campaignId) return { ok: false, reason: '会盟联军由属邑自行指挥。' };
+      if (!opts.allowNonPlayer && a.faction !== 'player') return { ok: false, reason: '非我方归属部队，无法下达行军指令。' };
+      if ((a.hp ?? 0) <= 0) return { ok: false, reason: '该部队已溃散消灭' };
+      if (this.isActorInCombat(a.id) && !opts.allowInCombat) {
+        return { ok: false, reason: `${a.name} 正在阵前交锋中，须开战满 3 日后在战况抽屉点「断尾撤退」方可脱战。` };
+      }
+      const moveOpts = a.role === 'player_caravan'
+        ? { ...(opts.pathOpts || {}), isCaravan: true }
+        : (opts.pathOpts || null);
+      const p = Array.isArray(opts.precomputedPath)
+        ? [...opts.precomputedPath]
+        : this.findPathAStar(a.provId, goalId, a.chariot, moveOpts);
+      if (p.length === 0 && a.provId !== goalId) {
+        return { ok: false, reason: a.chariot ? '战车不可入深山险隘或无桥渡河' : '目标不可达（可能被大河或汛涝阻隔）' };
+      }
+      if (!opts.keepAttack) {
+        a.targetAttackSettlementId = null;
+        a.surpriseAttack = false;
+      }
+      if (!opts.keepTargetActor) {
+        a.targetActorId = null;
+      }
+      if (!opts.keepIntercept) {
+        a.interceptTargetId = null;
+      }
+      delete a.historicalSupport;
+      if (a.role === 'player_scout' && !opts.keepAuto) {
+        a.autoExplore = false;
+        a.exploreTargetTile = null;
+        if (a.scoutState !== 'reporting_town') a.reportBadge = null;
+      }
+      a.path = p;
+      if (!opts.preserveProgress) a.stepProgress = 0;
+      this._updateActorFacing(a);
+      const orderMeta = this.getActorOrderMeta(a);
+      a.orderStatusText = orderMeta.statusText;
+
+      // 移动后暴露行踪，设伏 BUFF 将在 2 日内快速消散，绝不能带着设伏永久白嫖
+      if (a.ambush && a.ambushDaysLeft > 0 && p.length > 0) {
+        a.ambushMoving = true;
+        a.ambushDaysLeft = Math.min(a.ambushDaysLeft, 2);
+        this.sim.pushEvent(`【拔营暴露】${a.name} 开拔行军，设伏 BUFF 将在 ${a.ambushDaysLeft} 日内快速消散！`);
+      }
+
+      const gp = this.sim.provById.get(goalId);
+      const destName = this.sim.isExplored(goalId) ? (gp?.name || goalId) : '未探迷雾之地';
+      if (!opts.quiet) {
+        const roadNote = this.sim.isExplored(goalId) && gp?.is_official_road ? '（行经官道提速）' : '';
+        this.sim.pushEvent(`【行军下令】${a.name} 启程往 ${destName}（预计 ${orderMeta.etaDays || p.length} 日）${roadNote}。`);
+      }
+      this.audio?.play('march');
+      return {
+        ok: true,
+        steps: p.length,
+        etaDays: orderMeta.etaDays || 0,
+        orderKind: orderMeta.orderKind,
+        destProvId: goalId,
+        destName,
+        unitName: a.name,
+        totalHp: Math.max(0, a.hp || 0),
+      };
+    }
+
+    orderSelectedMove(goalId) {
+      const activeGroupId = this.selectedCorpsId || this.selectedCommanderId;
+      if (activeGroupId) {
+        const cmdUnits = this.getCommanderArmies(activeGroupId, { includePatrol: true });
+        if (cmdUnits.length > 0) {
+          let moved = 0;
+          let lastReason = '';
+          let minSteps = 999;
+          let maxEtaDays = 0;
+          let totalHp = 0;
+          let corpsOrderKind = 'march';
+          for (const u of cmdUnits) {
+            if (this.isActorInCombat(u.id)) continue;
+            if (u.isPatrolGuard && u.patrolMode !== 'campaign') {
+              this.setPatrolGuardMode('campaign', { targetCorpsId: u.attachedArmyId || 'INDEPENDENT', quiet: true });
+            }
+            const res = this.orderMove(u.id, goalId, { quiet: true, singleOnly: true });
+            if (res.ok) {
+              moved += 1;
+              minSteps = Math.min(minSteps, res.steps || 0);
+              maxEtaDays = Math.max(maxEtaDays, res.etaDays || 0);
+              totalHp += Math.max(0, u.hp || 0);
+              if (res.orderKind === 'reinforce') corpsOrderKind = 'reinforce';
+            } else if (res.reason) {
+              lastReason = res.reason;
+            }
+          }
+          if (moved > 0) {
+            const corpsName = this.getCorpsDefaultName(this._resolveCorpsIdFromCmdOrId(activeGroupId));
+            const gp = this.sim.provById.get(goalId);
+            const destName = this.sim.isExplored(goalId) ? (gp?.name || goalId) : '未探迷雾之地';
+            this.sim.pushEvent(`【军团联合进军】${corpsName}（${moved} 支分队 · ${totalHp}人）齐向 ${destName} 进发（预计 ${maxEtaDays || 1} 日抵达）！`);
+            return {
+              ok: true,
+              moved,
+              steps: minSteps === 999 ? 0 : minSteps,
+              etaDays: maxEtaDays,
+              orderKind: corpsOrderKind,
+              destProvId: goalId,
+              destName,
+              groupName: corpsName,
+              totalHp,
+              mode: 'commander',
+            };
+          }
+          return { ok: false, reason: lastReason || '所选军团麾下部队均在交战或无法抵达目标' };
+        }
+      }
+      if (!this.selectedActorId) return { ok: false, reason: '请先选中军团或己方分队/猎户' };
+      const selA = this.actors.find((it) => it.id === this.selectedActorId);
+      if (selA?.isPatrolGuard && selA.patrolMode !== 'campaign') {
+        this.setPatrolGuardMode('campaign', { targetCorpsId: selA.attachedArmyId || 'INDEPENDENT', quiet: true });
+      }
+      const res = this.orderMove(this.selectedActorId, goalId);
+      return { ...res, mode: 'single' };
+    }
+
+    _isHostileToObserver(observer, target) {
+      if (!observer || !target || target.id === observer.id || (target.hp ?? 0) <= 0) return false;
+      if (target.faction && observer.faction && target.faction === observer.faction) return false;
+      if (observer.faction === 'jieyi') {
+        if (target.faction === 'di_tribes' || target.faction === 'bandits') return true;
+        if (target.faction === 'player' && this.sim.diplomacy.jieyi === 'hostile') {
+          return target.role === 'player_army' || target.role === 'hostile';
+        }
+        return false;
+      }
+      if (observer.faction === 'quwo') {
+        if (target.faction === 'di_tribes' || target.faction === 'bandits') return true;
+        if (target.faction === 'player' && this.sim.diplomacy.quwo === 'hostile') {
+          return target.role === 'player_army' || target.role === 'hostile';
+        }
+        return false;
+      }
+      if (observer.faction === 'player') {
+        return target.role === 'hostile' || this.sim.isFactionHostile(target.faction);
+      }
+      return target.faction === 'di_tribes' || target.faction === 'bandits';
+    }
+
+    _updateScouts() {
+      const jieyi = this.sim.settlementById.get('cap_jieyi');
+
+      for (const a of this.actors) {
+        if (a.role === 'town_scout') {
+          const dMap = this.sim.bfsGraphDist([a.provId], false, a.scoutRange || 5);
+          for (const e of this.actors) {
+            if (!this._isHostileToObserver(a, e)) continue;
+            if (dMap.has(e.provId) && a.monitoredEnemyId !== e.id) {
+              a.monitoredEnemyId = e.id;
+              const ep = this.sim.provById.get(e.provId);
+              this.sim.pushEvent(`【官道斥候监敌】${a.name} 沿官道巡哨至近境，侦知敌对【${e.name}】出没于 ${ep?.name || ''}！`);
+              const patrol = this.actors.find((p) => p.id === 'ai_jieyi_patrol');
+              if (patrol && patrol.id !== e.id && !(patrol.path && patrol.path.length > 0 && patrol.priorityOrder)) {
+                patrol.path = this.findPathAStar(patrol.provId, e.provId, false);
+                this._updateActorFacing(patrol);
+              }
+              break;
+            }
+          }
+        } else if (a.role === 'hunter_scout' && a.scoutState === 'patrolling') {
+          const home = this.sim.settlementById.get(a.homeSettlementId);
+          if (!home || home.is_reserved_slot) continue;
+          const isPlayerHome = home.owner === 'player' || home.owner === 'player_bandit';
+          const watchTargets = isPlayerHome
+            ? this.actors.filter((h) => this._isHostileToObserver(a, h))
+            : this.actors.filter((h) => (h.hp ?? 0) > 0 && (h.faction === 'di_tribes' || h.faction === 'bandits'));
+          const sources = Array.from(new Set([a.provId, ...home.tiles]));
+          const dMap = this.sim.bfsGraphDist(sources, false, a.scoutRange || 4);
+          for (const e of watchTargets) {
+            if (dMap.has(e.provId) && a.reportedEnemyId !== e.id) {
+              a.reportedEnemyId = e.id;
+              a.scoutState = 'returning_village';
+              a.reportBadge = '报';
+              a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+              this._updateActorFacing(a);
+              const ep = this.sim.provById.get(e.provId);
+              this.sim.pushEvent(`【猎户窥敌】${a.name} 于 ${ep?.name || ''} 发现敌对【${e.name}】，正疾奔回【${home.name}】汇报！`);
+              break;
+            }
+          }
+          // 玩家主动发兵攻村时，中立/敌对村庄猎户也会发现我军并汇报
+          if (a.scoutState === 'patrolling' && !isPlayerHome) {
+            const pa = this.actors.find((p) => p.faction === 'player' && p.role === 'player_army' && (p.hp ?? 0) > 0 && p.targetAttackSettlementId === home.id);
+            if (pa && dMap.has(pa.provId) && jieyi) {
+              a.hostileToPlayer = true;
+              a.reportedEnemyId = pa.id;
+              a.scoutState = 'returning_village';
+              a.reportBadge = '报';
+              a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+              this._updateActorFacing(a);
+            }
+          }
+        }
+      }
+    }
+
+    _tickAmbushDay(a) {
+      if (!a.ambush || (a.ambushDaysLeft || 0) <= 0) return;
+      const curP = this.sim.provById.get(a.provId);
+      if (!this.sim.isAmbushEligibleTerrain(curP)) {
+        a.ambush = false;
+        a.ambushDaysLeft = 0;
+        a.ambushMoving = false;
+        this.sim.pushEvent(`【设伏失效】${a.name} 步入无掩体开阔平地（${this.sim.getTerrainName(curP?.terrain_id)}），设伏 BUFF 立即消散！`);
+        return;
+      }
+      if (a.path && a.path.length > 0) {
+        a.ambushMoving = true;
+        if (a.ambushDaysLeft > 2) a.ambushDaysLeft = 2;
+      }
+      a.ambushDaysLeft -= 1;
+      if (a.ambushDaysLeft <= 0) {
+        a.ambush = false;
+        a.ambushMoving = false;
+        this.sim.pushEvent(`【设伏到期】${a.name} 的掩体设伏 BUFF 已消散。`);
+      }
+    }
+
+    _getHostileRedZoneTiles() {
+      const avoid = new Set();
+      for (const h of this.actors) {
+        if ((h.role !== 'hostile' && h.role !== 'nomad_raider' && h.role !== 'roaming_bandit') || (h.hp || 0) < 10) continue;
+        avoid.add(h.provId);
+        const hp = this.sim.provById.get(h.provId);
+        if (hp) {
+          for (const nb of hp.neighbors) {
+            if (nb.crossing !== 'river') avoid.add(nb.id);
+          }
+        }
+      }
+      return avoid;
+    }
+
+    _pickAutoTradeTarget(ps, busyTargetIds = new Set(), tierSpec = null) {
+      if (!ps) return null;
+      const cfg = this.sim.tradeConfig || { routePref: 'smart', priorityTargetId: null };
+      const pref = cfg.routePref || 'smart';
+      const priId = cfg.priorityTargetId || null;
+      const avoidTiles = this._getHostileRedZoneTiles();
+      const tier = tierSpec || this.sim.getAutoTradeTierSpec();
+      const rawCandidates = [];
+
+      for (const s of this.sim.settlements) {
+        if (s.is_reserved_slot || s.owner === 'player' || s.kind === 'bandit') continue;
+        if (this.sim.isSettlementHostile(s)) continue;
+        if (!s.discoveredByPlayer && !this.sim.isExplored(s.anchor_id)) continue;
+        const isBigCity = this.sim.isOriginalMajorCapital(s) || this.sim.isOriginalMajorTown(s) || s.hierarchy === 'city' || s.hierarchy === 'town';
+        if (pref === 'cities' && !isBigCity) continue;
+        if (pref === 'local' && isBigCity) continue;
+        rawCandidates.push({
+          kind: 'settlement',
+          id: s.id,
+          name: s.name,
+          anchorId: s.anchor_id,
+          isBigCity,
+          targetObj: s,
+        });
+      }
+
+      if (pref !== 'cities') {
+        for (const nc of this.sim.nomadCamps || []) {
+          if (nc.nomadType !== 'nomad_band' && nc.tier > 1) continue;
+          if (!nc.discoveredByPlayer && !this.sim.isExplored(nc.anchor_id)) continue;
+          rawCandidates.push({
+            kind: 'nomad',
+            id: nc.id,
+            name: `戎狄散户·${nc.name}`,
+            anchorId: nc.anchor_id,
+            isBigCity: false,
+            targetObj: nc,
+          });
+        }
+      }
+
+      const reachable = [];
+      let hadOutOfStock = false;
+      for (const c of rawCandidates) {
+        if (!c.anchorId || c.anchorId === ps.anchor_id) continue;
+        const plan = this.sim.computeAutoTradePlan(tier.volumeMult, c.targetObj, tier, c.kind === 'nomad');
+        if (!plan.ok) {
+          if (plan.outOfStock) hadOutOfStock = true;
+          continue;
+        }
+        const path = this.findPathAStar(ps.anchor_id, c.anchorId, false, {
+          isCaravan: true,
+          avoidTiles,
+          strictAvoid: true,
+          avoidGoalToo: true,
+        });
+        if (path.length === 0) continue;
+        const profitRatio = plan.gain / Math.max(1, plan.cost);
+        const routeScore = (plan.crisisBonus ? 0.35 : 0) + (plan.sellMult || 1.0) * 0.6 + profitRatio - path.length * 0.02;
+        reachable.push({
+          ...c,
+          plan,
+          path,
+          steps: path.length,
+          routeScore,
+          isPriority: Boolean(priId && c.id === priId),
+          isBusy: busyTargetIds.has(c.id),
+        });
+      }
+      if (reachable.length === 0) return { none: true, hadOutOfStock };
+
+      reachable.sort((a, b) => {
+        if (a.isPriority !== b.isPriority) return a.isPriority ? -1 : 1;
+        if (a.isBusy !== b.isBusy) return a.isBusy ? 1 : -1;
+        if (Math.abs(a.routeScore - b.routeScore) > 0.05) return b.routeScore - a.routeScore;
+        return a.steps - b.steps;
+      });
+      return reachable[0];
+    }
+
+    _tickAutoTradeManager() {
+      const nowDay = this.sim.totalDays || 1;
+      this.autoCaravanRestUntil = (this.autoCaravanRestUntil || []).filter((d) => d > nowDay);
+
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const tier = this.sim.getAutoTradeTierSpec();
+      const autoCaravans = this.actors.filter((a) => a.role === 'player_caravan' && a.isAutoCaravan);
+
+      if (this.sim.phase !== 'playing' || !ps) {
+        this.autoTradeStatus = {
+          state: 'stopped',
+          text: '尚未立社，行商待命中',
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: 0,
+          standbyReason: '',
+        };
+        return;
+      }
+
+      if (tier.maxCaravans <= 0) {
+        this.autoCaravanRestUntil = [];
+        for (const c of autoCaravans) c.disbandOnReturn = true;
+        this.autoTradeStatus = {
+          state: autoCaravans.length > 0 ? 'winding_down' : 'stopped',
+          text: autoCaravans.length > 0
+            ? `已调为 0 户，在途 ${autoCaravans.length} 支商队返乡交货后解散归农`
+            : '停运（0户）',
+          activeCount: autoCaravans.length,
+          targetCount: 0,
+          restingCount: 0,
+          standbyReason: '',
+        };
+        return;
+      }
+
+      for (const c of autoCaravans) c.disbandOnReturn = false;
+
+      let standbyReason = '';
+      while (autoCaravans.length + this.autoCaravanRestUntil.length < tier.maxCaravans) {
+        const basePlan = this.sim.computeAutoTradePlan(tier.volumeMult, null, tier);
+        if (!basePlan.ok) {
+          standbyReason = basePlan.reason;
+          break;
+        }
+        const busyIds = new Set(autoCaravans.map((c) => c.targetSettlementId || c.targetNomadId).filter(Boolean));
+        const pick = this._pickAutoTradeTarget(ps, busyIds, tier);
+        if (!pick || pick.none) {
+          const pref = this.sim.tradeConfig?.routePref || 'smart';
+          standbyReason = pick?.hadOutOfStock
+            ? '已探明目标对应货物本季存货告罄，待下季补货或请扩展探图路线'
+            : (pref === 'cities'
+              ? '存货充足但未探明大城重镇（解邑/曲沃）或无大车通途'
+              : '暂无已探明且车马可达的非敌对商贸目标（请先遣猎户探查周边）');
+          break;
+        }
+        const plan = pick.plan || basePlan;
+        if (plan.costKey === 'slave') {
+          const used = this.sim.consumeSlaveTradeUnits(plan.cost);
+          plan.slaveBreakdown = { captiveUsed: used.captiveUsed, serfUsed: used.serfUsed };
+        } else {
+          this.sim.resources[plan.costKey] = Number(((this.sim.resources[plan.costKey] || 0) - plan.cost).toFixed(1));
+        }
+        const caravan = {
+          id: `auto_caravan_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 6)}`,
+          name: tier.guards > 0 ? `护卫商队(${pick.name})` : `轻装商队(${pick.name})`,
+          faction: 'player',
+          role: 'player_caravan',
+          isAutoCaravan: true,
+          isLightCaravan: true,
+          disbandOnReturn: false,
+          guards: tier.guards,
+          passedCrisisVillage: Boolean(pick.targetObj?.crisisState),
+          unitKey: 'unit_supply',
+          spriteType: 'actor_caravan',
+          provId: ps.anchor_id,
+          hp: tier.guards > 0 ? tier.guards : 4,
+          maxHp: tier.guards > 0 ? tier.guards : 4,
+          morale: tier.guards > 0 ? 75 : 55,
+          maxMorale: tier.guards > 0 ? 75 : 55,
+          chariot: false,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: 1,
+          reportBadge: '商',
+          caravanState: 'outbound',
+          targetKind: pick.kind,
+          targetSettlementId: pick.kind === 'settlement' ? pick.id : null,
+          targetNomadId: pick.kind === 'nomad' ? pick.id : null,
+          targetAnchorId: pick.anchorId,
+          targetName: pick.name,
+          homeSettlementId: ps.id,
+          tradeSpec: plan,
+          path: pick.path,
+          stepProgress: 0,
+        };
+        this._updateActorFacing(caravan);
+        this.actors.push(caravan);
+        autoCaravans.push(caravan);
+      }
+
+      if (standbyReason && autoCaravans.length === 0) {
+        this.autoTradeStatus = {
+          state: 'standby',
+          text: standbyReason,
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: this.autoCaravanRestUntil.length,
+          standbyReason,
+        };
+      } else if (autoCaravans.length > 0) {
+        const tripsSummary = autoCaravans.map((c) => `${c.caravanState === 'returning' ? '返程' : '去程'}·${c.targetName}`).join('，');
+        this.autoTradeStatus = {
+          state: 'running',
+          text: `运行中 (${autoCaravans.length}/${tier.maxCaravans} 队)：${tripsSummary}${standbyReason ? ` · 余位待命：${standbyReason}` : ''}`,
+          activeCount: autoCaravans.length,
+          targetCount: tier.maxCaravans,
+          restingCount: this.autoCaravanRestUntil.length,
+          standbyReason,
+        };
+      } else {
+        const soonest = Math.min(...this.autoCaravanRestUntil) - nowDay;
+        this.autoTradeStatus = {
+          state: 'resting',
+          text: `商队返乡休整中（约 ${Math.max(1, soonest)} 日后再发车 · 累计 ${this.autoTradeStats.completedTrips || 0} 趟）`,
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: this.autoCaravanRestUntil.length,
+          standbyReason: '',
+        };
+      }
+    }
+
+    _tryCaravanEscortRefugees(caravan, forcedRoll = null) {
+      if (!caravan || (caravan.guards || 0) < 7) return 0;
+      if (this.sim.refugeePolicy === 'closed') return 0;
+      if (
+        (this.sim.stability || 0) < 55
+        || (this.sim.resources?.grain || 0) < 180
+        || (this.sim.resources?.salt || 0) < 15
+      ) {
+        return 0;
+      }
+      const hasWave = Boolean(
+        this.sim.floodActive
+        || this.sim.flags?.disaster
+        || caravan.passedCrisisVillage
+        || this.actors.some((a) => a.role === 'refugee')
+      );
+      const stabBonusProb = (this.sim.stability || 0) >= 80 ? 0.12 : 0;
+      const prob = (hasWave ? 0.45 : 0.25) + stabBonusProb;
+      const roll = forcedRoll !== null ? forcedRoll : this.sim.random();
+      if (roll >= prob) return 0;
+      const gainHh = (hasWave && roll < 0.20) ? 2 : 1;
+      const added = typeof this.sim.addPlayerHouseholdsCapped === 'function'
+        ? this.sim.addPlayerHouseholdsCapped('external', gainHh)
+        : gainHh;
+      if (added <= 0) return 0;
+      const msg = `护卫商队返乡沿途护送 +${added} 户避乱流民投奔入籍（+姻亲/外姓自由户）！`;
+      this.sim.pushEvent(`【商道招民】${msg}`);
+      this.sim.emitToast?.(msg);
+      return added;
+    }
+
+    _applyCaravanArrivalStockTrade(caravan, targetObj, isNomad = false) {
+      if (!caravan || !targetObj || !caravan.tradeSpec) return;
+      const st = isNomad ? this.sim.ensureNomadStock(targetObj) : this.sim.ensureSettlementStock(targetObj);
+      if (!st) return;
+      const spec = caravan.tradeSpec;
+      const availGain = spec.gainKey === 'slave'
+        ? this.sim.getTargetSlaveSupply(targetObj, isNomad)
+        : Math.max(0, Math.floor(st[spec.gainKey] || 0));
+      if (availGain > 0 && spec.gain > availGain) {
+        const ratio = availGain / Math.max(1, spec.gain);
+        spec.gain = availGain;
+        const refundedCost = Math.max(0, Math.floor(spec.cost * (1 - ratio)));
+        if (refundedCost > 0) {
+          if (spec.costKey === 'slave') {
+            const capRef = Math.min(refundedCost, spec.slaveBreakdown?.captiveUsed || 0);
+            const serfRef = refundedCost - capRef;
+            this.sim.refundSlaveTradeUnits(capRef, serfRef);
+            if (spec.slaveBreakdown) {
+              spec.slaveBreakdown.captiveUsed = Math.max(0, spec.slaveBreakdown.captiveUsed - capRef);
+              spec.slaveBreakdown.serfUsed = Math.max(0, spec.slaveBreakdown.serfUsed - serfRef);
+            }
+          } else {
+            this.sim.resources[spec.costKey] = Number(((this.sim.resources[spec.costKey] || 0) + refundedCost).toFixed(1));
+          }
+          spec.cost -= refundedCost;
+        }
+      }
+      if (spec.gainKey === 'slave') {
+        const takeSlaves = Math.min(availGain, Math.max(0, Math.round(spec.gain || 0)));
+        spec.gain = takeSlaves;
+        targetObj.households = Math.max(1, Math.round(Number(targetObj.households) || 0) - takeSlaves);
+        if (targetObj.branchPop) {
+          let rem = takeSlaves;
+          for (const k of ['serf', 'external', 'inlaw', 'core']) {
+            if (rem <= 0) break;
+            const cut = Math.min(rem, Math.max(0, targetObj.branchPop[k] || 0));
+            targetObj.branchPop[k] -= cut;
+            rem -= cut;
+          }
+        }
+      } else {
+        st[spec.gainKey] = Math.max(0, Number(((st[spec.gainKey] || 0) - spec.gain).toFixed(1)));
+      }
+      if (spec.costKey === 'slave') {
+        if (!isNomad) {
+          const capRoom = Math.max(0, this.sim.getSettlementPopCap(targetObj) - Math.round(Number(targetObj.households) || 0));
+          const addHh = Math.min(spec.cost, capRoom);
+          if (addHh > 0) {
+            targetObj.households = Math.round(Number(targetObj.households) || 0) + addHh;
+            if (targetObj.branchPop) targetObj.branchPop.serf = (targetObj.branchPop.serf || 0) + addHh;
+          }
+        }
+      } else {
+        st[spec.costKey] = Math.max(0, Number(((st[spec.costKey] || 0) + spec.cost).toFixed(1)));
+      }
+      if (!isNomad && targetObj.crisisState) {
+        caravan.passedCrisisVillage = true;
+        if (spec.costKey === 'grain' || spec.costKey === 'salt') {
+          this.sim.adjustSettlementRelScore(targetObj.id, 6);
+          this.sim.pushEvent(`【雪中送炭】商队赴闹荒中的【${targetObj.name}】急售紧缺物资，该村感念义举好感额外 +6！`);
+        }
+        if ((st.grain || 0) > 25 && (st.salt || 0) > 3) {
+          targetObj.crisisState = null;
+        }
+      }
+    }
+
+    _activateOfficialBanditPursuit(raider) {
+      this.sim.banditBountyActive = true;
+      const hunters = this.actors.filter(
+        (u) => (u.id === 'ai_jieyi_patrol' || u.id === 'ai_quwo_patrol') && (u.hp ?? 0) > 0 && !this.isActorInCombat(u.id)
+      );
+      for (const h of hunters) {
+        if (raider) {
+          h.path = this.findPathAStar(h.provId, raider.provId, false);
+          this._updateActorFacing(h);
+        }
+      }
+      this.sim.pushEvent('【官府悬赏剿匪】山匪屡犯村郭商道，解邑与曲沃已发兵巡剿并张贴悬赏（击破奖 45 财 · 12 威望 · +10 城镇好感）！');
+    }
+
+    _refreshAutoTradeStatus() {
+      const nowDay = this.sim.totalDays || 1;
+      this.autoCaravanRestUntil = (this.autoCaravanRestUntil || []).filter((d) => d > nowDay);
+      const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+      const tier = this.sim.getAutoTradeTierSpec();
+      const autoCaravans = this.actors.filter((a) => a.role === 'player_caravan' && a.isAutoCaravan && !a._settled);
+      if (this.sim.phase !== 'playing' || !ps) {
+        this.autoTradeStatus = {
+          state: 'stopped',
+          text: '尚未立社，行商待命中',
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: 0,
+          standbyReason: '',
+        };
+        return this.autoTradeStatus;
+      }
+      if (tier.maxCaravans <= 0) {
+        this.autoCaravanRestUntil = [];
+        for (const c of autoCaravans) c.disbandOnReturn = true;
+        this.autoTradeStatus = {
+          state: autoCaravans.length > 0 ? 'winding_down' : 'stopped',
+          text: autoCaravans.length > 0
+            ? `已调为 0 户，在途 ${autoCaravans.length} 支商队返乡交货或避险撤散后归农`
+            : '停运（0户）',
+          activeCount: autoCaravans.length,
+          targetCount: 0,
+          restingCount: 0,
+          standbyReason: '',
+        };
+        return this.autoTradeStatus;
+      }
+      if (autoCaravans.length > 0) {
+        const tripsSummary = autoCaravans.map((c) => `${c.caravanState === 'returning' ? '返程' : '去程'}·${c.targetName}`).join('，');
+        this.autoTradeStatus = {
+          state: 'running',
+          text: `运行中 (${autoCaravans.length}/${tier.maxCaravans} 队)：${tripsSummary}`,
+          activeCount: autoCaravans.length,
+          targetCount: tier.maxCaravans,
+          restingCount: this.autoCaravanRestUntil.length,
+          standbyReason: '',
+        };
+      } else if (this.autoCaravanRestUntil.length > 0) {
+        const soonest = Math.min(...this.autoCaravanRestUntil) - nowDay;
+        this.autoTradeStatus = {
+          state: 'resting',
+          text: `商队返乡休整中（约 ${Math.max(1, soonest)} 日后再发车 · 累计 ${this.autoTradeStats.completedTrips || 0} 趟）`,
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: this.autoCaravanRestUntil.length,
+          standbyReason: '',
+        };
+      } else {
+        this.autoTradeStatus = {
+          state: 'standby',
+          text: '行商待命发车中',
+          activeCount: 0,
+          targetCount: tier.maxCaravans,
+          restingCount: 0,
+          standbyReason: '',
+        };
+      }
+      return this.autoTradeStatus;
+    }
+
+    _abortStrandedCaravan(a, hs, reasonText) {
+      if (!a || a._settled) return false;
+      a._settled = true;
+      const spec = a.tradeSpec;
+      let note = '';
+      if (spec) {
+        if (a.abortedRefund || a.caravanState === 'outbound') {
+          if (spec.costKey === 'slave') {
+            this.sim.refundSlaveTradeUnits(spec.slaveBreakdown?.captiveUsed || 0, spec.slaveBreakdown?.serfUsed ?? spec.cost);
+          } else {
+            this.sim.resources[spec.costKey] = Number(((this.sim.resources[spec.costKey] || 0) + spec.cost).toFixed(1));
+          }
+          note = `保本退还 ${spec.cost}${spec.costLabel || ''}`;
+        } else if (spec.gainKey === 'slave') {
+          const salvage = Math.max(1, Math.floor((spec.gain || 0) * 0.7));
+          this.sim.addCaptiveSerfsWithOverflow(salvage);
+          note = `弃车保货折收 +${salvage}奴隶`;
+        } else {
+          const salvage = Number((spec.gain * 0.7).toFixed(1));
+          this.sim.resources[spec.gainKey] = Number(((this.sim.resources[spec.gainKey] || 0) + salvage).toFixed(1));
+          note = `弃车保货折收 +${salvage}${spec.gainLabel || ''}`;
+        }
+      }
+      this._removeActor(a.id);
+      if (a.isAutoCaravan) {
+        const tierNow = this.sim.getAutoTradeTierSpec();
+        if (tierNow.maxCaravans > 0 && !a.disbandOnReturn) {
+          this.autoCaravanRestUntil.push((this.sim.totalDays || 1) + 4);
+        }
+        this._refreshAutoTradeStatus();
+      }
+      this.sim.pushEvent(`【商队断路撤散】${a.name} 因${reasonText}，就地撤散解除编组${note ? `（${note}）` : ''}！`);
+      return true;
+    }
+
+    _findPackCaravanPath(startId, goalId, avoidTiles = null, opts = null) {
+      if (startId === goalId) return [];
+      const strictAvoid = Boolean(opts?.strictAvoid);
+      const avoidGoalToo = Boolean(opts?.avoidGoalToo);
+      if (avoidTiles && avoidTiles.size > 0) {
+        const safePath = this.findPathAStar(startId, goalId, false, {
+          isCaravan: true,
+          avoidTiles,
+          strictAvoid,
+          avoidGoalToo,
+        });
+        if (safePath.length > 0 || strictAvoid) return safePath;
+      }
+      return this.findPathAStar(startId, goalId, false, { isCaravan: true });
+    }
+
+    _syncCaravanState(a) {
+      if (!a || a.role !== 'player_caravan' || a._settled) return 'skip';
+      const hs = this.sim.settlementById.get(a.homeSettlementId);
+      if (!hs || hs.is_reserved_slot) {
+        this._removeActor(a.id);
+        return 'removed';
+      }
+
+      const nowDay = this.sim.totalDays || 1;
+      const avoidTiles = this._getHostileRedZoneTiles();
+      const useStrict = Boolean(a.isAutoCaravan);
+
+      if (a.caravanState === 'outbound') {
+        if (a.targetKind === 'nomad') {
+          const nc = this.sim.nomadCamps.find((c) => c.id === a.targetNomadId);
+          if (!nc || (nc.nomadType !== 'nomad_band' && nc.tier > 1)) {
+            a.abortedRefund = true;
+            a.caravanState = 'returning';
+            a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+            this._updateActorFacing(a);
+            this.sim.pushEvent(`【狄帐消散折返】${a.name} 原定戎狄散户已迁并或改制，携货安全折返主邑！`);
+          } else if (nc.anchor_id !== a.targetAnchorId) {
+            a.targetAnchorId = nc.anchor_id;
+            const repath = this._findPackCaravanPath(a.provId, nc.anchor_id, avoidTiles, { strictAvoid: useStrict, avoidGoalToo: true });
+            if (repath.length > 0 || a.provId === nc.anchor_id) {
+              a.path = repath;
+              a.blockedDays = 0;
+            } else {
+              a.abortedRefund = true;
+              a.caravanState = 'returning';
+              a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+            }
+          }
+        } else {
+          const ts = a.targetSettlementId ? this.sim.settlementById.get(a.targetSettlementId) : null;
+          if (!ts || ts.is_reserved_slot || (ts.households ?? 0) <= 0 || ts.owner === 'player' || this.sim.isSettlementHostile(ts)) {
+            a.abortedRefund = true;
+            a.caravanState = 'returning';
+            a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+            this._updateActorFacing(a);
+            this.sim.pushEvent(`【商路中断折返】${a.name} 途闻【${a.targetName || ts?.name || '目标'}】已成废墟或易主翻红，携原货安全折返！`);
+          }
+        }
+      }
+
+      if (a.caravanState === 'returning' && a.provId === hs.anchor_id) {
+        return 'ok';
+      }
+
+      const goal = a.caravanState === 'outbound' ? a.targetAnchorId : hs.anchor_id;
+      const goalCheckSkip = a.caravanState === 'returning' ? hs.anchor_id : null;
+      const pathHitsRed = Boolean(
+        a.path && a.path.length > 0 && a.path.some((pid) => pid !== goalCheckSkip && avoidTiles.has(pid))
+      );
+
+      if (a.caravanState === 'outbound' && goal && a.provId !== goal && (pathHitsRed || !a.path || a.path.length === 0)) {
+        const detour = this._findPackCaravanPath(a.provId, goal, avoidTiles, { strictAvoid: useStrict, avoidGoalToo: useStrict });
+        if (detour.length > 0 && (!useStrict || !detour.some((pid) => avoidTiles.has(pid)))) {
+          a.path = detour;
+          a.blockedDays = 0;
+          this._updateActorFacing(a);
+        } else {
+          a.abortedRefund = true;
+          a.caravanState = 'returning';
+          a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+          this._updateActorFacing(a);
+          this.sim.pushEvent(`【避敌折返】${a.name} 前路遇敌封锁，携货转向绕道归乡！`);
+        }
+      }
+
+      if (a.caravanState === 'returning' && a.provId !== hs.anchor_id) {
+        const returnHitsRed = Boolean(
+          a.path && a.path.length > 0 && a.path.some((pid) => pid !== hs.anchor_id && avoidTiles.has(pid))
+        );
+        if (returnHitsRed || !a.path || a.path.length === 0) {
+          const homeDetour = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+          const cleanHome = Boolean(
+            homeDetour.length > 0
+            && (!useStrict || !homeDetour.some((pid) => pid !== hs.anchor_id && avoidTiles.has(pid)))
+          );
+          if (cleanHome) {
+            a.path = homeDetour;
+            a.blockedDays = 0;
+            this._updateActorFacing(a);
+          } else {
+            a.path = [];
+            if (a._blockedDay !== nowDay) {
+              a._blockedDay = nowDay;
+              a.blockedDays = (a.blockedDays || 0) + 1;
+            }
+            if (a.blockedDays === 1) {
+              this.sim.pushEvent(`【商队避敌暂驻】${a.name} 归途受红区阻隔，暂止安全处待机避险。`);
+            }
+            if (a.blockedDays >= 6) {
+              this._abortStrandedCaravan(a, hs, `连续 ${a.blockedDays} 日断路无安全归途`);
+              return 'removed';
+            }
+          }
+        } else {
+          a.blockedDays = 0;
+        }
+      }
+      return 'ok';
+    }
+
+    stepDay() {
+      this.newCombatStartedToday = false;
+      this.syncCommanders();
+      this.combatFloatTexts = (this.combatFloatTexts || [])
+        .map((f) => ({ ...f, ttl: (f.ttl || 1) - 1 }))
+        .filter((f) => f.ttl > 0);
+      if (this.pendingThreat || this.pendingProtectorEvent || this.pendingConquest || this.pendingMajorVictory ||
+          this.getProtectedAttackNotice() || this.getBanditExtortionNotice()) return;
+      this.sim.pendingProtectedAttackState = this.sim.pendingProtectedAttackState.filter((item) => item.status !== "travel" || this.actors.some((a) => a.id === item.scoutId && a.hp > 0));
+      this._cleanupOrphanDefenders();
+      for (const s of this.sim.settlements || []) {
+        if (!s.is_reserved_slot && s.owner !== 'player') {
+          this.handleSettlementRebellion(s.id);
+        }
+      }
+      this.syncPlayerReconUnits({ quiet: false });
+      this.handlePendingCollapses();
+      this.stepBridgeProjectsDay();
+      this._stepPatrolGuardAI();
+      this._respawnTownPatrolsIfDue();
+
+      if (typeof this.sim.stepNomadRaidChecks === 'function') {
+        const activeNomads = this.actors.filter((a) => a.role === 'nomad_raider' && (a.hp ?? 0) > 0);
+        const busyNomadCamps = new Set(activeNomads.map((a) => a.sourceCampId).filter(Boolean));
+        this.sim.stepNomadRaidChecks(busyNomadCamps, activeNomads.length);
+      }
+
+      if (Array.isArray(this.sim.pendingNpcRefugeeSpawns) && this.sim.pendingNpcRefugeeSpawns.length > 0) {
+        const list = this.sim.pendingNpcRefugeeSpawns.splice(0, this.sim.pendingNpcRefugeeSpawns.length);
+        const prevMemo = this._floodSafeMemo;
+        this._floodSafeMemo = prevMemo || new Map();
+        try {
+          for (const info of list) this.spawnNpcCrisisRefugee(info);
+        } finally {
+          this._floodSafeMemo = prevMemo;
+        }
+      }
+      if (Array.isArray(this.sim.pendingBanditRaids) && this.sim.pendingBanditRaids.length > 0) {
+        const list = this.sim.pendingBanditRaids.splice(0, this.sim.pendingBanditRaids.length);
+        for (const info of list) this.spawnHungryBanditRaider(info);
+      }
+      if (Array.isArray(this.sim.pendingNomadRaids) && this.sim.pendingNomadRaids.length > 0) {
+        const nList = this.sim.pendingNomadRaids.splice(0, this.sim.pendingNomadRaids.length);
+        for (const info of nList) this.spawnNomadRaider(info);
+      }
+      if (Array.isArray(this.sim.pendingAiWarDispatches) && this.sim.pendingAiWarDispatches.length > 0) {
+        const warList = this.sim.pendingAiWarDispatches.splice(0, this.sim.pendingAiWarDispatches.length);
+        for (const info of warList) this.dispatchAiSuzerainExpedition(info);
+      }
+      this._stepTownPatrolInterceptAI();
+      this._stepBanditTownPurge();
+      this._stepTownPurgeAI();
+      this._syncCachedTroopCounts();
+
+      this._considerAutonomousCampaign();
+      this._stepCampaign();
+      if (this.autonomousCampaign) this._stepCampaign(this.autonomousCampaign);
+      this._stepNpcAllyDeployments();
+      this.sim.warLedger?.stepHistorical?.();
+      this._tickAutoTradeManager();
+
+      if (this.combats && this.combats.length > 0) {
+        for (const army of this.actors) if (army.historicalSupport) this._stepHistoricalSupport(army);
+        this._tickCombatDay();
+        if (this.pendingConquest || this.pendingMajorVictory) {
+          this.sim.refreshVisibility(this.actors, this.getPlayerCombatVisionProvince());
+          return;
+        }
+      }
+
+      if (this.sim.ambushCooldownDays > 0) {
+        this.sim.ambushCooldownDays -= 1;
+      }
+
+      const jieyi = this.sim.settlementById.get('cap_jieyi');
+
+      for (const a of [...this.actors]) {
+        if (!this.actors.includes(a)) continue;
+        if (this.isActorInCombat(a.id) || a.deployedInCombatId) continue;
+        if (a.historicalReturnUntil) {
+          const home = this.sim.settlementById.get(a.sourceSettlementId);
+          if (!home || home.is_reserved_slot || home.owner !== a.faction || home.anchor_id === a.provId
+            || this.sim.totalDays >= a.historicalReturnUntil) {
+            this._removeActor(a.id);
+            continue;
+          }
+          if (!a.path.length) a.path = this.findPathAStar(a.provId, home.anchor_id);
+        }
+        if (a.historicalSupport) this._stepHistoricalSupport(a);
+        if (this.isActorInCombat(a.id)) continue;
+
+        if (a.protectedReportId && !this._stepProtectedScout(a)) {
+          if (this.getProtectedAttackNotice()) return;
+          continue;
+        }
+        if (this._finishProtectedRetreat(a) || !this.actors.includes(a)) continue;
+        if (this._checkProtectedRaid(a)) return;
+        this._tickAmbushDay(a);
+
+        // 动态追踪截留目标斥候
+        if (a.role === 'player_army' && a.interceptTargetId) {
+          const ts = this.actors.find((s) => s.id === a.interceptTargetId && (s.hp ?? 0) > 0);
+          if (!ts) {
+            a.interceptTargetId = null;
+          } else if (a.path.length === 0 || a.path[a.path.length - 1] !== ts.provId) {
+            a.path = this.findPathAStar(a.provId, ts.provId, a.chariot);
+          }
+        }
+        // AI 官军 / 清剿军动态追踪掠骑
+        if ((a.role === 'patrol' || a.role === 'town_purge') && a.pursuitTargetId) {
+          const te = this.actors.find((s) => s.id === a.pursuitTargetId && (s.hp ?? 0) > 0 && !this.isActorInCombat(s.id));
+          const home = this.sim.settlementById.get(a.sourceSettlementId);
+          if (!te || (te.role === 'roaming_bandit' && home &&
+              (te.banditTruces[this._banditPolity(home)] || 0) > this.sim.totalDays)) {
+            a.pursuitTargetId = null;
+            if (a.banditPurge) a.path = [];
+          } else if (a.provId !== te.provId && (a.path.length === 0 || a.path[a.path.length - 1] !== te.provId)) {
+            const chasePath = this.findPathAStar(a.provId, te.provId, Boolean(a.chariot));
+            if (chasePath.length > 0) a.path = chasePath;
+            else a.pursuitTargetId = null;
+          }
+        }
+        // 动态追击野外敌军目标（V7.0）
+        if (a.role === 'player_army' && a.targetActorId) {
+          const te = this.actors.find((s) => s.id === a.targetActorId && (s.hp ?? 0) > 0);
+          if (!te) {
+            a.targetActorId = null;
+          } else if (a.provId === te.provId && !this.isActorInCombat(a.id)) {
+            const existingHere = this.getCombatAtProv(te.provId);
+            if (existingHere) this._joinExistingCombat(existingHere, a, true);
+            else this._startCombat(a, te, { _fromStep: true });
+            continue;
+          } else if (a.path.length === 0 || a.path[a.path.length - 1] !== te.provId) {
+            a.path = this.findPathAStar(a.provId, te.provId, a.chariot);
+          }
+        }
+
+        if (a.role === 'hunter_scout' && (a.escapeDelayDays || 0) > 0) {
+          a.escapeDelayDays -= 1;
+          continue;
+        }
+
+        if (a.role === 'player_caravan') {
+          if (this._syncCaravanState(a) !== 'ok') continue;
+        }
+
+        if (a.role === 'refugee' && !this._prepareRefugeeDay(a)) continue;
+        if (a.role === 'roaming_bandit' && !this._prepareRoamingBandit(a)) continue;
+        if (a.banditPurge) {
+          const home = this.sim.settlementById.get(a.sourceSettlementId);
+          if (!home || home.is_reserved_slot || home.owner !== a.faction ||
+              (!a.pursuitTargetId && home.anchor_id === a.provId)) {
+            this._removeActor(a.id);
+            continue;
+          }
+          if (!a.pursuitTargetId && !a.path.length) a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+        }
+
+        const prevProvId = a.provId;
+        const prevStepProg = a.stepProgress || 0;
+        const hadPathBeforeMove = Boolean(a.path && a.path.length > 0);
+
+        if (hadPathBeforeMove) {
+          this._updateActorFacing(a);
+          const curP = this.sim.provById.get(a.provId);
+          const cRow = this.sim.keyIndex[curP.combat_terrain_key] || {};
+          const spd = Number(cRow['移速倍率']) || 1.0;
+          const roadMult = curP.is_official_road ? (a.role === 'town_scout' ? 1.50 : 1.35) : 1.0;
+          const scoutMult = a.role === 'player_scout'
+            ? (a.moveSpeedMult || (a.reconTier === 'hunter' ? 1.15 : 1.35))
+            : ((a.role === 'hunter_scout' || a.role === 'town_scout') ? 1.35 : 1.0);
+          const chaseMult = (a.interceptTargetId || a.pursuitTargetId) ? 1.45 : 1.0;
+          const moveSpeedMult = Number(this.sim.keyIndex[a.unitKey]?.moveSpeedMult) || 1;
+          const rawStep = a.role === 'refugee' ? this._getRefugeeDailyStep(curP) : a.role === 'player_scout'
+            ? Math.max(0.55, 0.75 * spd * roadMult * scoutMult)
+            : (a.role === 'player_caravan' && a.isAutoCaravan
+                ? (0.55 * spd * roadMult)
+                : (0.45 * spd * roadMult * scoutMult * chaseMult * moveSpeedMult));
+          a.stepProgress += rawStep;
+          if (a.stepProgress >= 1.0) {
+            const nextId = a.path[0];
+            const nextP = this.sim.provById.get(nextId);
+            if (!nextP || nextP.isFloodedNow) {
+              a.path = [];
+              a.stepProgress = 0;
+              if (a.faction === 'player') {
+                this.sim.pushEvent(`【夏汛阻道】前路【${nextP?.name || nextId}】正值洪峰漫灌无法通行，${a.name} 驻留岸边待命。`);
+              }
+              continue;
+            }
+            if (this._campaignArmyAvoidsCombat(a)) {
+              const hasBattleAhead = Boolean(this.getCombatAtProv(nextId));
+              const hasEnemyAhead = this.actors.some((e) => e.provId === nextId && this._isHostileMilitaryForCampaign(e));
+              if (hasBattleAhead || hasEnemyAhead) {
+                a.path = [];
+                a.stepProgress = 0;
+                continue;
+              }
+            }
+            const fromId = a.provId;
+            const edge = curP.neighbors?.find((nb) => nb.id === nextId);
+            const bridged = typeof this.sim.hasBridgeBetween === 'function' && this.sim.hasBridgeBetween(fromId, nextId);
+            if (!edge || (edge.crossing === 'river' && !bridged)) {
+              a.path = [];
+              a.stepProgress = 0;
+              if (a.faction === 'player') this.sim.pushEvent('【前路中断】' + a.name + '在岸边停下，原路线已无法通行。');
+              continue;
+            }
+            a.prevProvId = fromId;
+            a.lastCrossingType = bridged ? 'bridge' : (edge?.crossing || 'land');
+            a.lastCrossingDay = this.sim.totalDays || 1;
+            a.stepProgress -= 1.0;
+            a.provId = a.path.shift();
+            this._updateActorFacing(a);
+            if (a.protectedReportId && !this._stepProtectedScout(a)) {
+              if (this.getProtectedAttackNotice()) return;
+              continue;
+            }
+            if (this._finishProtectedRetreat(a)) continue;
+            if (this._checkProtectedRaid(a)) return;
+            if (a.role === 'player_scout') {
+              a.lastProvId = a.provId;
+              a.stuckDays = 0;
+            }
+            if (a.faction === 'player') {
+              this.sim.refreshVisibility(this.actors, this.getPlayerCombatVisionProvince());
+            }
+            if (a.role === 'player_army' || (a.role === 'hunter_scout' && a.hostileToPlayer)) {
+              this._checkScoutInterception();
+              if (!this.actors.includes(a)) continue;
+            }
+            if (a.role === 'hunter_scout' && a.hostileToPlayer && a.scoutState === 'reporting_town') {
+              if (this._checkHunterScoutRoadOrRelay(a)) continue;
+            }
+            if (a.role === 'player_army') {
+              const inRallyOrReturn = this._campaignArmyAvoidsCombat(a);
+              const existingHere = this.getCombatAtProv(a.provId);
+              if (!inRallyOrReturn && existingHere && !this.isActorInCombat(a.id)) {
+                this._joinExistingCombat(existingHere, a, true);
+                a.orderStatusText = this.getActorOrderMeta(a).statusText;
+                continue;
+              }
+            }
+            if (a.role === 'player_scout' && a.autoExplore && a.path.length === 0) {
+              this.autoExploreWithScout(true);
+            }
+          }
+          if (a.role === 'player_army') {
+            a.orderStatusText = this.getActorOrderMeta(a).statusText;
+          }
+
+          // 移动结算后再行卡死判定：只要跨格或小数推进有进益就不累计卡死天数
+          if (a.role === 'player_scout' && a.autoExplore && a.path && a.path.length > 0) {
+            const advanced = a.provId !== prevProvId || (a.stepProgress || 0) > prevStepProg + 0.001;
+            if (advanced) {
+              a.stuckDays = 0;
+              a.lastProvId = a.provId;
+            } else {
+              a.stuckDays = (a.stuckDays || 0) + 1;
+            }
+            if (a.stuckDays >= 2) {
+              if (a.exploreTargetTile) {
+                a.tempBlacklist = a.tempBlacklist || {};
+                a.tempBlacklist[a.exploreTargetTile] = (this.sim.totalDays || 1) + 30;
+              }
+              a.stuckDays = 0;
+              this.autoExploreWithScout(true);
+            } else if (a.exploreTargetTile && !this._isFrontierTile(a.exploreTargetTile) && a.path.length <= 1) {
+              this.autoExploreWithScout(true);
+            } else if (a.exploreTargetTile && Number.isFinite(a.maxExploreRadius)) {
+              const fMapNow = this.computeFriendlyAnchorDistMap();
+              if ((fMapNow.get(a.exploreTargetTile) ?? 9999) > a.maxExploreRadius) {
+                this.autoExploreWithScout(true);
+              }
+            }
+          }
+        }
+        if (a.role === 'roaming_bandit') {
+          this._finishRoamingBanditDay(a);
+          continue;
+        }
+        if (a.role === 'bandit_raider') {
+          const banditS = this.sim.settlementById.get(a.banditHomeId || 'v_zhongzuo');
+          const ts = a.targetSettlementId ? this.sim.settlementById.get(a.targetSettlementId) : null;
+          if (a.banditState === 'raiding') {
+            const hitCaravan = !this._banditKeepsPeaceWithPlayer(a) &&
+              this.actors.find((c) => c.role === 'player_caravan' && !c._settled && c.provId === a.provId);
+            if (hitCaravan) {
+              if ((hitCaravan.guards || 0) >= 7) {
+                a.hp = Math.max(2, (a.hp || 16) - 5);
+                a.banditState = 'returning';
+                a.carryingLoot = null;
+                if (banditS && !banditS.is_reserved_slot) {
+                  a.path = this.findPathAStar(a.provId, banditS.anchor_id, false);
+                }
+                this.sim.pushEvent(`【护卫击退山匪】${hitCaravan.name} 的 ${hitCaravan.guards} 名护卫列阵迎战，击伤退走【${a.name}】，货车毫发无损！`);
+                continue;
+              } else {
+                const cSpec = hitCaravan.tradeSpec;
+                const gLoot = Math.max(20, Math.round((cSpec?.costKey === 'grain' ? cSpec.cost : 25)));
+                a.carryingLoot = { grain: gLoot, wealth: 18 };
+                this._removeActor(hitCaravan.id);
+                if (hitCaravan.isAutoCaravan) {
+                  this.autoCaravanRestUntil.push((this.sim.totalDays || 1) + 4);
+                  this._refreshAutoTradeStatus();
+                }
+                a.banditState = 'returning';
+                if (banditS) {
+                  banditS.raidCount = (banditS.raidCount || 0) + 1;
+                  a.path = this.findPathAStar(a.provId, banditS.anchor_id, false);
+                  if (banditS.raidCount >= 2 || this.sim.provById.get(a.provId)?.is_official_road) {
+                    this._activateOfficialBanditPursuit(a);
+                  }
+                }
+                this.sim.pushEvent(`【轻商队遭劫！】1 户无护卫小商队（${hitCaravan.name}）于路遇【${a.name}】截掠失货！`);
+                continue;
+              }
+            }
+            const curProv = this.sim.provById.get(a.provId);
+            if (curProv?.is_official_road && banditS && (banditS.raidCount || 0) >= 1 && !this.sim.banditBountyActive) {
+              this._activateOfficialBanditPursuit(a);
+            }
+            if (ts && !ts.is_reserved_slot && a.provId === ts.anchor_id) {
+              const st = this.sim.ensureSettlementStock(ts);
+              const gLoot = Math.min(st?.grain || 0, 45);
+              const wLoot = Math.min(st?.wealth || 0, 20);
+              if (st) {
+                st.grain = Math.max(0, st.grain - gLoot);
+                st.wealth = Math.max(0, st.wealth - wLoot);
+                if (st.grain <= 18) ts.crisisState = 'famine';
+              }
+              this.sim.recordNpcBattleLoss(ts);
+              const beforeHh = Math.max(0, Math.round(ts.households || 15));
+              const hhLost = Math.min(2, Math.max(1, Math.floor(beforeHh / 8)));
+              ts.households = Math.max(0, beforeHh - hhLost);
+              a.carryingLoot = { grain: Math.max(25, gLoot), wealth: wLoot };
+              a.banditState = 'returning';
+              if (banditS && !banditS.is_reserved_slot) {
+                banditS.raidCount = (banditS.raidCount || 0) + 1;
+                a.path = this.findPathAStar(a.provId, banditS.anchor_id, false);
+                if (banditS.raidCount >= 2 || ts.owner === 'jieyi' || ts.owner === 'quwo') {
+                  this._activateOfficialBanditPursuit(a);
+                }
+              }
+              this.sim.pushEvent(`【山匪劫掠乡聚】${a.name} 攻掠【${ts.name}】外屯，劫得粮 ${gLoot}、财 ${wLoot}，村丁伤散 -${hhLost} 户！`);
+              if (ts.households < 5) {
+                this._checkSettlementCollapse(ts.id, '遭山匪洗掠人丁散尽');
+              }
+            } else if (!ts || ts.is_reserved_slot || (!a.path || a.path.length === 0)) {
+              a.banditState = 'returning';
+              if (banditS && !banditS.is_reserved_slot) {
+                a.path = this.findPathAStar(a.provId, banditS.anchor_id, false);
+              }
+            }
+          } else if (a.banditState === 'returning') {
+            if (!banditS || banditS.is_reserved_slot || banditS.owner === 'player') {
+              this._removeActor(a.id);
+              continue;
+            }
+            if (a.provId === banditS.anchor_id) {
+              const bSt = this.sim.ensureSettlementStock(banditS);
+              if (bSt && a.carryingLoot) {
+                bSt.grain += a.carryingLoot.grain || 0;
+                bSt.wealth += a.carryingLoot.wealth || 0;
+              }
+              banditS.noRaidSeasons = 0;
+              if (banditS.banditGarrison != null) banditS.banditGarrison += a.hp;
+              this.sim.pushEvent(`【山匪携赃归寨】${a.name} 携掠获入屯【${banditS.name}】！`);
+              this._removeActor(a.id);
+            }
+          }
+          continue;
+        }
+        if (a.role === 'nomad_raider') {
+          const camp = (this.sim.nomadCamps || []).find((c) => c.id === a.sourceCampId);
+          const ts = a.targetSettlementId ? this.sim.settlementById.get(a.targetSettlementId) : null;
+          const nowDay = this.sim.totalDays || 1;
+          if (a.nomadState === 'raiding') {
+            if (ts && !ts.is_reserved_slot && (ts.households ?? 0) > 0 && a.provId === ts.anchor_id) {
+              if (a.royalRaid) {
+                this.sim._onRoyalRaidEnded?.(a.id, false);
+                continue;
+              }
+              const hasDefender = this.actors.some((u) => (
+                u !== a && (u.hp ?? 0) > 0 && !this.isActorInCombat(u.id) && u.provId === ts.anchor_id
+                && ((u.role === 'player_army' && ts.owner === 'player')
+                  || (u.faction === 'jieyi' && (ts.owner === 'jieyi' || ts.id === 'cap_jieyi'))
+                  || (u.faction === 'quwo' && (ts.owner === 'quwo' || ts.id === 'town_quwo'))
+                  || (camp?.branch === 'quanrong' && u.role === 'patrol' && u.faction === ts.owner))
+              ));
+              if (!hasDefender) {
+                const isAutumnTag = a.isAutumnRaid || this.sim.seasonIndex === 2;
+                const tag = isAutumnTag ? '狄骑打秋风' : '戎狄掠村';
+                if (ts.owner === 'player') {
+                  if (ts.id === this.sim.playerSettlementId) {
+                    const gLoot = Math.min(Math.round(this.sim.resources.grain || 0), this.sim.fortifySeasonsLeft > 0 ? 22 : 45);
+                    const wLoot = Math.min(Math.round(this.sim.resources.wealth || 0), this.sim.fortifySeasonsLeft > 0 ? 8 : 18);
+                    this.sim.resources.grain = Math.max(0, this.sim.resources.grain - gLoot);
+                    this.sim.resources.wealth = Math.max(0, this.sim.resources.wealth - wLoot);
+                    this.sim.stability = Math.max(0, this.sim.stability - (this.sim.fortifySeasonsLeft > 0 ? 2 : 4));
+                    a.carryingLoot = { grain: Math.max(15, gLoot), wealth: wLoot };
+                    this.sim.pushEvent(`【${tag}】${a.name} 突袭我宗【${ts.name}】，掠得粮 ${gLoot}、财 ${wLoot}！`);
+                  } else {
+                    const st = this.sim.ensureSettlementStock(ts);
+                    const gLoot = Math.min(Math.round(st?.grain || 0), this.sim.fortifySeasonsLeft > 0 ? 20 : 40);
+                    const wLoot = Math.min(Math.round(st?.wealth || 0), this.sim.fortifySeasonsLeft > 0 ? 8 : 16);
+                    if (st) {
+                      st.grain = Math.max(0, st.grain - gLoot);
+                      st.wealth = Math.max(0, st.wealth - wLoot);
+                      if (st.grain <= 18) ts.crisisState = 'famine';
+                    }
+                    ts.vassalLoyalty = Math.max(0, (ts.vassalLoyalty ?? 70) - 6);
+                    a.carryingLoot = { grain: Math.max(15, gLoot), wealth: wLoot };
+                    this.sim.pushEvent(`【${tag}】${a.name} 抄掠我方属邑【${ts.name}】，损粮 ${gLoot}、财 ${wLoot}！`);
+                  }
+                  const jieyiS = this.sim.settlementById.get('cap_jieyi');
+                  const quwoS = this.sim.settlementById.get('town_quwo');
+                  const dJ = jieyiS ? Math.hypot((ts.pos_200?.[0] || 0) - (jieyiS.pos_200?.[0] || 0), (ts.pos_200?.[1] || 0) - (jieyiS.pos_200?.[1] || 0)) : 999;
+                  const dQ = quwoS ? Math.hypot((ts.pos_200?.[0] || 0) - (quwoS.pos_200?.[0] || 0), (ts.pos_200?.[1] || 0) - (quwoS.pos_200?.[1] || 0)) : 999;
+                  this.sim.recordNomadBorderThreat?.(dJ <= dQ ? 'cap_jieyi' : 'town_quwo', 2, camp?.id || null);
+                } else {
+                  const st = this.sim.ensureSettlementStock(ts);
+                  const gLoot = Math.min(Math.round(st?.grain || 0), 35 + (a.tier || 2) * 15);
+                  const wLoot = Math.min(Math.round(st?.wealth || 0), 15 + (a.tier || 2) * 10);
+                  if (st) {
+                    st.grain = Math.max(0, st.grain - gLoot);
+                    st.wealth = Math.max(0, st.wealth - wLoot);
+                    if (st.grain <= 18) ts.crisisState = 'famine';
+                  }
+                  this.sim.recordNpcBattleLoss(ts);
+                  const beforeHh = Math.max(0, Math.round(ts.households || 15));
+                  const hhLost = Math.min(3, Math.max(1, Math.floor(beforeHh / 10)));
+                  ts.households = Math.max(0, beforeHh - hhLost);
+                  ts.nomadRaidCooldownUntilDay = nowDay + 90;
+                  a.carryingLoot = { grain: Math.max(20, gLoot), wealth: Math.max(8, wLoot) };
+                  const curProv = this.sim.provById.get(a.provId);
+                  if (ts.owner === 'jieyi' || ts.id === 'cap_jieyi' || ts.protectorId === 'cap_jieyi') {
+                    this.sim.recordNomadBorderThreat?.('cap_jieyi', 3, camp?.id || null);
+                  } else if (ts.owner === 'quwo' || ts.id === 'town_quwo' || ts.protectorId === 'town_quwo') {
+                    this.sim.recordNomadBorderThreat?.('town_quwo', 3, camp?.id || null);
+                  } else {
+                    const jieyiS = this.sim.settlementById.get('cap_jieyi');
+                    const quwoS = this.sim.settlementById.get('town_quwo');
+                    const distMapJ = jieyiS ? this.sim.bfsGraphDist([jieyiS.anchor_id], false, 16) : null;
+                    const distMapQ = quwoS ? this.sim.bfsGraphDist([quwoS.anchor_id], false, 16) : null;
+                    if (distMapJ?.has(ts.anchor_id)) this.sim.recordNomadBorderThreat?.('cap_jieyi', 2, camp?.id || null);
+                    if (distMapQ?.has(ts.anchor_id)) this.sim.recordNomadBorderThreat?.('town_quwo', 2, camp?.id || null);
+                    if (curProv?.is_official_road) {
+                      this.sim.recordNomadBorderThreat?.('cap_jieyi', 1, camp?.id || null);
+                      this.sim.recordNomadBorderThreat?.('town_quwo', 1, camp?.id || null);
+                    }
+                  }
+                  this.sim.pushEvent(`【${tag}】${a.name} 攻掠【${ts.name}】，劫走粮 ${gLoot}、财 ${wLoot}，村丁伤亡 -${hhLost} 户！`);
+                  if (ts.households < 5) {
+                    this._checkSettlementCollapse(ts.id, '遭狄骑洗掠人丁散尽');
+                  }
+                }
+                if (camp) camp.raidCount = (camp.raidCount || 0) + 1;
+                a.nomadState = 'returning';
+                a.path = camp ? this.findPathAStar(a.provId, camp.anchor_id, false) : [];
+                this._updateActorFacing(a);
+              }
+            } else if (!ts || ts.is_reserved_slot || (ts.households ?? 0) <= 0 || !a.path || a.path.length === 0) {
+              const reroute = (ts && !ts.is_reserved_slot && (ts.households ?? 0) > 0)
+                ? this.findPathAStar(a.provId, ts.anchor_id, false)
+                : [];
+              if (reroute && reroute.length > 0) {
+                a.path = reroute;
+              } else {
+                const nextTgt = camp ? this._pickNomadRaidTarget(camp, a.isAutumnRaid) : null;
+                const altPath = nextTgt ? this.findPathAStar(a.provId, nextTgt.anchor_id, false) : [];
+                if (nextTgt && altPath.length > 0) {
+                  a.targetSettlementId = nextTgt.id;
+                  a.path = altPath;
+                } else {
+                  a.nomadState = 'returning';
+                  a.path = camp ? this.findPathAStar(a.provId, camp.anchor_id, false) : [];
+                }
+              }
+            }
+          } else if (a.nomadState === 'returning') {
+            if (!camp || (camp.troops || 0) <= 0) {
+              this._removeActor(a.id);
+              continue;
+            }
+            if (a.provId === camp.anchor_id) {
+              const cSt = this.sim.ensureNomadStock(camp);
+              if (cSt && a.carryingLoot) {
+                cSt.grain = Math.max(0, (cSt.grain || 0) + (a.carryingLoot.grain || 0));
+                cSt.wealth = Math.max(0, (cSt.wealth || 0) + (a.carryingLoot.wealth || 0));
+              }
+              this.sim.pushEvent(`【狄骑携赃归营】${a.name} 载掠获返回【${camp.name}】，营中粮财转丰！`);
+              this._removeActor(a.id);
+            } else if (!a.path || a.path.length === 0) {
+              const back = this.findPathAStar(a.provId, camp.anchor_id, false);
+              if (back && back.length > 0) a.path = back;
+              else this._removeActor(a.id);
+            }
+          }
+          continue;
+        }
+        if (a.banditPurge) continue;
+        if (a.role === 'town_purge') {
+          const townId = a.homeSettlementId || a.sourceSettlementId || 'cap_jieyi';
+          const town = this.sim.settlementById.get(townId);
+          const camp = (this.sim.nomadCamps || []).find((c) => c.id === a.targetCampId);
+          if (!town || town.is_reserved_slot || town.owner === 'player' || this.sim.isFactionHostile(a.faction)) {
+            this._removeActor(a.id);
+            continue;
+          }
+          if (a.purgeState === 'advancing') {
+            if (this.sim.floodActive || !camp) {
+              a.purgeState = 'returning';
+              a.pursuitTargetId = null;
+              a.path = this.findPathAStar(a.provId, town.anchor_id, false);
+              continue;
+            }
+            if (!a.pursuitTargetId && a.provId !== camp.anchor_id && (!a.path || a.path.length === 0)) {
+              const campPath = this.findPathAStar(a.provId, camp.anchor_id, false);
+              if (campPath && campPath.length > 0) a.path = campPath;
+              else a.purgeState = 'returning';
+            }
+          } else if (a.purgeState === 'returning') {
+            if (a.provId === town.anchor_id) {
+              this.sim.pushEvent(`【官军凯旋】${a.name} 圆满清剿还驻【${town.name}】。`);
+              this._removeActor(a.id);
+            } else if (!a.path || a.path.length === 0) {
+              const retPath = this.findPathAStar(a.provId, town.anchor_id, false);
+              if (retPath && retPath.length > 0) a.path = retPath;
+              else this._removeActor(a.id);
+            }
+          }
+          continue;
+        }
+        if (!hadPathBeforeMove) {
+        if (a.role === 'player_scout') {
+          if (a.scoutState === 'reporting_town' && jieyi) {
+            const home = this.sim.settlementById.get(this.sim.playerSettlementId);
+            this.sim.pushEvent(`【猎户向城镇汇报】${a.name} 抵达友好城镇【解邑】呈报危急！解邑遣【解邑巡逻队】沿官道驰援【${home?.name || '本邑'}】！`);
+            const patrol = this.actors.find((p) => p.id === 'ai_jieyi_patrol');
+            if (patrol) {
+              const targetProv = this.actors.find((e) => e.id === a.reportedEnemyId)?.provId || home?.anchor_id || a.provId;
+              patrol.path = this.findPathAStar(patrol.provId, targetProv, false);
+              this._updateActorFacing(patrol);
+            }
+            a.scoutState = null;
+            a.reportBadge = null;
+            a.reportedEnemyId = null;
+            if (home && a.provId !== home.anchor_id) {
+              a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+              this._updateActorFacing(a);
+            }
+          } else if (a.autoExplore) {
+            this.autoExploreWithScout(true);
+          }
+        } else if (a.role === 'player_caravan') {
+          if (a._settled) continue;
+          const ts = a.targetSettlementId ? this.sim.settlementById.get(a.targetSettlementId) : null;
+          const ncTarget = a.targetKind === 'nomad' ? this.sim.nomadCamps.find((c) => c.id === a.targetNomadId) : null;
+          const hs = this.sim.settlementById.get(a.homeSettlementId);
+          const destAnchor = a.targetAnchorId || ts?.anchor_id || ncTarget?.anchor_id;
+          const destName = a.targetName || ts?.name || ncTarget?.name || '外邑';
+          const avoidTiles = a.isAutoCaravan ? this._getHostileRedZoneTiles() : null;
+          const useStrict = Boolean(a.isAutoCaravan);
+
+          if (a.caravanState === 'outbound' && hs) {
+            const liveValid = a.targetKind === 'nomad'
+              ? Boolean(ncTarget && (ncTarget.nomadType === 'nomad_band' || ncTarget.tier === 1))
+              : Boolean(ts && !ts.is_reserved_slot && (ts.households ?? 0) > 0 && ts.owner !== 'player' && !this.sim.isSettlementHostile(ts));
+
+            if (!liveValid) {
+              a.abortedRefund = true;
+              a.caravanState = 'returning';
+              a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              this._updateActorFacing(a);
+              this.sim.pushEvent(`【商路中断折返】${a.name} 原定目标【${destName}】已失效，携原货急返主邑！`);
+            } else if (destAnchor && a.provId === destAnchor) {
+              this._applyCaravanArrivalStockTrade(a, a.targetKind === 'nomad' ? ncTarget : ts, a.targetKind === 'nomad');
+              a.caravanState = 'returning';
+              a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              this._updateActorFacing(a);
+              if (ts) this.sim.adjustSettlementRelScore(ts.id, a.isAutoCaravan ? 2 : 5);
+              if (!a.isAutoCaravan) {
+                this.sim.pushEvent(`【商队返程】我方商队于【${destName}】完成互市交易（好感 +5），正载货返归本邑！`);
+              }
+            } else if (destAnchor && a.provId !== destAnchor) {
+              const repath = this._findPackCaravanPath(a.provId, destAnchor, avoidTiles, { strictAvoid: useStrict, avoidGoalToo: useStrict });
+              if (repath.length > 0) {
+                a.path = repath;
+              } else {
+                a.abortedRefund = true;
+                a.caravanState = 'returning';
+                a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              }
+            }
+          } else if (a.caravanState === 'returning' && hs) {
+            if (a.provId === hs.anchor_id) {
+              a._settled = true;
+              const spec = a.tradeSpec;
+              if (a.abortedRefund && spec) {
+                if (spec.costKey === 'slave') {
+                  this.sim.refundSlaveTradeUnits(spec.slaveBreakdown?.captiveUsed || 0, spec.slaveBreakdown?.serfUsed ?? spec.cost);
+                } else {
+                  this.sim.resources[spec.costKey] = Number(((this.sim.resources[spec.costKey] || 0) + spec.cost).toFixed(1));
+                }
+                this.sim.pushEvent(`【商队退货归仓】自【${destName}】中途折返，退回 ${spec.cost}${spec.costLabel || ''}。`);
+              } else if (spec) {
+                let gainNote = '';
+                if (spec.gainKey === 'slave') {
+                  const res = this.sim.addCaptiveSerfsWithOverflow(spec.gain);
+                  const parts = [];
+                  if (res.mainAdded > 0) parts.push(`主邑隶农 +${res.mainAdded} 户`);
+                  for (const vt of res.vassalTransfers) parts.push(`拨属邑【${vt.name}】+${vt.count} 户`);
+                  if (res.captiveAdded > 0) parts.push(`待售俘奴 +${res.captiveAdded} 户`);
+                  gainNote = parts.join('、') || `奴隶 +${spec.gain} 户`;
+                } else {
+                  this.sim.resources[spec.gainKey] = Number(((this.sim.resources[spec.gainKey] || 0) + spec.gain).toFixed(1));
+                }
+                this.sim.applyPrestigeDelta(a.isAutoCaravan ? 2 : 4, 'small');
+                if (a.isAutoCaravan) {
+                  this.autoTradeStats.completedTrips = (this.autoTradeStats.completedTrips || 0) + 1;
+                  this.autoTradeStats.totalGainByKey[spec.gainKey] = (this.autoTradeStats.totalGainByKey[spec.gainKey] || 0) + spec.gain;
+                  const gLbl = spec.gainLabel || (spec.gainKey === 'salt' ? '盐' : (spec.gainKey === 'grain' ? '粮' : (spec.gainKey === 'copper' ? '铜' : (spec.gainKey === 'slave' ? '奴隶' : '财'))));
+                  const cLbl = spec.costLabel || '';
+                  this.sim.pushEvent(`【自动行商入库】商队自【${destName}】返抵，出 ${spec.cost}${cLbl} 得 +${spec.gain}${gLbl}${gainNote ? `（${gainNote}）` : ''}（第 ${this.autoTradeStats.completedTrips} 趟）。`);
+                } else {
+                  const gLbl = spec.gainLabel || (spec.gainKey === 'salt' ? '盐' : (spec.gainKey === 'grain' ? '粮' : (spec.gainKey === 'copper' ? '铜' : (spec.gainKey === 'slave' ? '奴隶' : '财'))));
+                  this.sim.pushEvent(`【商队满载归来】自【${destName}】返抵主邑，入账 ${spec.gain}${gLbl}${gainNote ? `（${gainNote}）` : ''}！`);
+                }
+                this._tryCaravanEscortRefugees(a);
+                this.audio?.play('policy');
+              }
+              this._removeActor(a.id);
+              if (a.isAutoCaravan) {
+                const tierNow = this.sim.getAutoTradeTierSpec();
+                if (tierNow.maxCaravans > 0 && !a.disbandOnReturn) {
+                  this.autoCaravanRestUntil.push((this.sim.totalDays || 1) + 12);
+                } else {
+                  this.sim.pushEvent('【商队解编归农】在途自动商队交货完毕，已平安解编归农。');
+                }
+                this._refreshAutoTradeStatus();
+              }
+            } else {
+              const repathHome = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              if (repathHome.length > 0) {
+                a.path = repathHome;
+                a.blockedDays = 0;
+              }
+            }
+          }
+        } else if (a.role === 'mercenary_raider') {
+          const ts = this.sim.settlementById.get(a.targetSettlementId);
+          const isFriendlyToPlayer = Boolean(ts && (ts.owner === 'player' || ts.owner === 'player_bandit' || ts.isVassal || ts.isKinBranch));
+          if (!ts || ts.is_reserved_slot || (ts.households ?? 0) <= 0 || isFriendlyToPlayer) {
+            this._removeActor(a.id);
+            this.sim.pushEvent(
+              isFriendlyToPlayer
+                ? `【游骑撤离】目标【${ts.name}】已归顺我宗，雇佣游骑自行退散北荒。`
+                : `【游骑撤离】原袭扰目标已成废墟，雇佣游骑自行散返北荒。`
+            );
+            continue;
+          }
+          if (a.provId === ts.anchor_id) {
+            const beforeHh = Math.max(0, Math.round(ts.households ?? 25));
+            this.sim.recordNpcBattleLoss(ts);
+            const isGreat = (a.maxHp || 22) >= 30;
+            const rawKill = isGreat ? (10 + Math.floor(this.sim.random() * 5)) : (6 + Math.floor(this.sim.random() * 5));
+            const minFloor = (this.sim.isOriginalMajorCapital(ts) || this.sim.isOriginalMajorTown(ts)) ? 20 : 0;
+            const killHh = Math.min(Math.max(0, beforeHh - minFloor), rawKill);
+            ts.households = Math.max(minFloor, beforeHh - killHh);
+            const st = this.sim.ensureSettlementStock ? this.sim.ensureSettlementStock(ts) : ts.stock;
+            if (st) {
+              const gLoot = Math.min(st.grain || 0, killHh * 6);
+              st.grain = Math.max(0, (st.grain || 0) - gLoot);
+              if (st.grain <= 18) ts.crisisState = 'famine';
+            }
+            this.sim.flags.targetDefenseDebuff[ts.id] = Math.min(0.45, (this.sim.flags.targetDefenseDebuff[ts.id] || 0) + 0.25);
+            this.sim.pushEvent(`【狄骑屠掠杀伤】受雇游骑突袭【${ts.name}】，杀掳丁口 -${killHh} 户（${beforeHh}→${ts.households}户）且守防降 -25%！`);
+            this._removeActor(a.id);
+            if (ts.households < 5) {
+              this._checkSettlementCollapse(ts.id, '遭雇佣狄骑屠掠瓦解');
+            }
+          }
+        } else if (a.role === 'refugee') {
+          if (a.targetSlotId === a.provId) this._finishRefugeeArrival(a);
+        } else if (a.role === 'player_army' && a.targetAttackSettlementId) {
+          const targetS = this.sim.settlementById.get(a.targetAttackSettlementId);
+          if (!targetS || targetS.is_reserved_slot || targetS.owner === 'player') {
+            a.targetAttackSettlementId = null;
+            a.surpriseAttack = false;
+            a.path = [];
+          } else if (a.provId === targetS.anchor_id) {
+            this._beginVillageSiege(a, targetS);
+            continue;
+          }
+        } else if (a.role === 'hunter_scout') {
+          if (a.protectedReportId) continue;
+          const home = this.sim.settlementById.get(a.homeSettlementId);
+          const isPlayerHome = home && (home.owner === 'player' || home.owner === 'player_bandit');
+          const canAppealToJieyi = Boolean(jieyi && (!isPlayerHome || this.sim.diplomacy.jieyi !== 'hostile'));
+          if (a.scoutState === 'returning_village' && home) {
+            home.alertedByScout = true;
+            if (canAppealToJieyi) {
+              this.sim.pushEvent(`【猎户回村汇报】${a.name} 赶回【${home.name}】通传敌情，旋即快马/徒步奔赴友好城镇【解邑】求援！`);
+              a.scoutState = 'reporting_town';
+              a.reportBadge = '报';
+              a.path = this.findPathAStar(a.provId, jieyi.anchor_id, false);
+            } else {
+              this.sim.pushEvent(`【猎户回村告警】${a.name} 赶回【${home.name}】禀报敌军动向（解邑已交恶，仅守本村）！`);
+              a.scoutState = 'patrolling';
+              a.reportBadge = null;
+              this._assignNextPatrolPath(a);
+            }
+            this._updateActorFacing(a);
+          } else if (a.scoutState === 'reporting_town' && home) {
+            if (!this._completeHunterScoutTownReport(a, '')) {
+              continue;
+            }
+          } else {
+            this._assignNextPatrolPath(a);
+          }
+        } else if (a.role === 'hostile' && a.targetSettlementId) {
+          const ps = this.sim.settlementById.get(a.targetSettlementId);
+          if (this.sim.isPlayerNominal(ps)) continue;
+          if (ps && !ps.is_reserved_slot && ps.owner === 'player' && a.provId === ps.anchor_id) {
+            const playerArmy = this.actors.find((p) => p.faction === 'player' && p.role === 'player_army' && (p.hp ?? 0) > 0 && p.provId === a.provId);
+            if (!playerArmy) {
+              const loot = this.sim.fortifySeasonsLeft > 0 ? 25 : 55;
+              this.sim.resources.grain = Math.max(0, this.sim.resources.grain - loot);
+              this.sim.stability = Math.max(0, this.sim.stability - (this.sim.fortifySeasonsLeft > 0 ? 3 : 8));
+              if (ps.id !== this.sim.playerSettlementId && (ps.isVassal || ps.isKinBranch)) {
+                ps.vassalLoyalty = Math.max(0, (ps.vassalLoyalty ?? 70) - 8);
+              }
+              this.sim.pushEvent(`【乡聚遭掠】${a.name} 袭扰 ${ps.name}${this.sim.fortifySeasonsLeft > 0 ? '（凭栅拒敌减损）' : ''}，失粮 ${loot}！`);
+              if (a.id === 'ai_jieyi_patrol' || a.id === 'ai_jieyi_chariot' || a.id === 'ai_quwo_patrol') {
+                a.targetSettlementId = null;
+                this._assignNextPatrolPath(a);
+              } else {
+                this._removeActor(a.id);
+              }
+              this.audio?.play('alarm');
+              continue;
+            }
+          } else if (ps && !ps.is_reserved_slot && ps.owner === 'player' && a.provId !== ps.anchor_id) {
+            a.path = this.findPathAStar(a.provId, ps.anchor_id, Boolean(a.chariot));
+            this._updateActorFacing(a);
+          } else {
+            a.targetSettlementId = null;
+            if (a.patrolTargets && a.patrolTargets.length >= 2) {
+              this._assignNextPatrolPath(a);
+            }
+          }
+        } else if (a.patrolTargets && a.patrolTargets.length >= 2) {
+          this._assignNextPatrolPath(a);
+        }
+        }
+      }
+
+      this._stepCampaign();
+      if (this.autonomousCampaign) this._stepCampaign(this.autonomousCampaign);
+      this._stepNpcAllyDeployments();
+
+      this._settleStrandedRefugees();
+
+      // 场外多支部队与并发接战 / 添油增援汇流判定（集结中或返乡中的联军主动避战，不在此触发散战）
+      const playerArmies = this.actors.filter((a) => (
+        a.faction === 'player'
+        && a.role === 'player_army'
+        && (a.hp ?? 0) > 0
+        && !a.deployedInCombatId
+        && !this._campaignArmyAvoidsCombat(a)
+      ));
+      for (const p of playerArmies) {
+        if (!this.actors.includes(p)) continue;
+        const activeCb = this.getCombatAtProv(p.provId);
+        if (activeCb) {
+          if (!this.isActorInCombat(p.id)) {
+            this._joinExistingCombat(activeCb, p, true);
+          }
+          continue;
+        }
+        const enemy = this.actors.find((a) => (
+          !a.deployedInCombatId
+          && !this.isActorInCombat(a.id)
+          && this._isFieldHostileActor(a)
+          && !((a.role === 'roaming_bandit' || a.role === 'bandit_raider') && this._banditKeepsPeaceWithPlayer(a))
+          && a.provId === p.provId
+        ));
+        if (enemy) {
+          this._startCombat(p, enemy, { _fromStep: true });
+        }
+      }
+
+      // 敌方场外部队步入正在交战的战格 -> 作为敌军生力军汇入该战局
+      for (const cb of this.combats || []) {
+        if (cb._startedThisStep) {
+          cb._startedThisStep = false;
+          continue;
+        }
+        const extraEnemy = this.actors.find((e) => (
+          !e.deployedInCombatId
+          && !this.isActorInCombat(e.id)
+          && this._isFieldHostileActor(e)
+          && !((e.role === 'roaming_bandit' || e.role === 'bandit_raider') && this._banditKeepsPeaceWithPlayer(e))
+          && e.provId === cb.prov?.id
+        ));
+        if (extraEnemy) {
+          this._joinExistingCombat(cb, extraEnemy, false);
+        }
+      }
+
+      // 斥候遇敌阵亡判定（4人斥候遇强敌则覆灭且永久减损 1 户丁口）
+      const playerScouts = this.actors.filter((s) => s.faction === 'player' && s.role === 'player_scout' && (s.hp ?? 0) > 0);
+      for (const sc of playerScouts) {
+        if (!this.actors.includes(sc)) continue;
+        const killer = this.actors.find((h) => (
+          (h.hp ?? 0) >= 6
+          && !h.deployedInCombatId
+          && this._isFieldHostileActor(h)
+          && !((h.role === 'roaming_bandit' || h.role === 'bandit_raider') && this._banditKeepsPeaceWithPlayer(h))
+          && h.provId === sc.provId
+        ));
+        if (killer) {
+          sc.autoExplore = false;
+          sc.hp = 0;
+          sc.path = [];
+          this._removeActor(sc.id);
+          this.sim.labor.recon = Math.max(0, (this.sim.labor.recon || 0) - 1);
+          if (typeof this.sim.deductPlayerHouseholds === 'function') {
+            this.sim.deductPlayerHouseholds(1, `斥候【${sc.name}】遭【${killer.name}】围杀阵亡`);
+          }
+          this.sim.pushEvent(`【斥候殉职】${sc.name} 于荒野遭【${killer.name}】截杀覆灭，永久折损 1 户丁口！`);
+          this.audio?.play('alarm');
+        }
+      }
+
+      this._stepAiVsAiCombats();
+      this._stepBorderLoiterAlertDay();
+      this.sim.refreshVisibility(this.actors, this.getPlayerCombatVisionProvince());
+      this._updateScouts();
+      this.checkVillageThreat();
+    }
+
+    _completeHunterScoutTownReport(a, relayNote = '') {
+      if (!a || a.role !== 'hunter_scout' || a.scoutState !== 'reporting_town') return false;
+      const home = this.sim.settlementById.get(a.homeSettlementId);
+      const jieyi = this.sim.settlementById.get('cap_jieyi');
+      if (!home) return false;
+      const isPlayerHome = home.owner === 'player' || home.owner === 'player_bandit';
+      const canAppealToJieyi = Boolean(jieyi && (!isPlayerHome || this.sim.diplomacy.jieyi !== 'hostile'));
+      if (!canAppealToJieyi) {
+        a.scoutState = 'patrolling';
+        a.reportBadge = null;
+        a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+        this._updateActorFacing(a);
+        return false;
+      }
+      if (isPlayerHome || !a.hostileToPlayer) {
+        if (isPlayerHome) {
+          this.sim.pushEvent(`【猎户向城镇汇报】${a.name} ${relayNote || '抵达友好城镇【解邑】'}呈报危急！解邑遣【解邑巡逻队】沿官道驰援【${home.name}】！`);
+        } else {
+          this.sim.pushEvent(`【边村防匪急报】${a.name} ${relayNote || '抵【解邑】'}通报戎狄/山匪出没，解邑巡逻队遂循官道驱逐贼寇。`);
+        }
+        const patrol = this.actors.find((p) => p.id === 'ai_jieyi_patrol');
+        if (patrol) {
+          const targetProv = this.actors.find((e) => e.id === a.reportedEnemyId)?.provId || home.anchor_id;
+          patrol.path = this.findPathAStar(patrol.provId, targetProv, false);
+          this._updateActorFacing(patrol);
+        }
+        a.scoutState = 'patrolling';
+        a.reportBadge = null;
+        a.reportedEnemyId = null;
+        a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+        this._updateActorFacing(a);
+        return true;
+      }
+
+      home.scoutReportedToTown = true;
+      const esc = this.sim.evaluateVillageAttackEscalation(home);
+      const reachTxt = relayNote || '奔抵【解邑】';
+      if (esc.mode === 'direct_hostile') {
+        this.sim.declareHostilityOnVillage(home);
+        const pUnit = this.actors.find((p) => p.id === 'ai_jieyi_patrol');
+        if (pUnit) {
+          pUnit.role = 'hostile';
+          pUnit.threatAlerted = true;
+          const targetProv = this.actors.find((e) => e.id === a.reportedEnemyId)?.provId || home.anchor_id;
+          pUnit.path = this.findPathAStar(pUnit.provId, targetProv, false);
+          this._updateActorFacing(pUnit);
+        }
+        const chUnit = this.actors.find((p) => p.id === 'ai_jieyi_chariot');
+        if (chUnit) {
+          chUnit.role = 'hostile';
+          chUnit.threatAlerted = true;
+        }
+        const rNote = esc.reason === 'large_village'
+          ? '解邑见我宗已成大村，'
+          : esc.reason === 'repeat_offender'
+            ? '此前已有严词警告，'
+            : '';
+        this.sim.pushEvent(`【密使达邑 · 直接交恶】${a.name} ${reachTxt}告急！${rNote}解邑立刻全面翻红宣战出兵问罪！`);
+        this.audio?.play('alarm');
+      } else if (home.owner === 'player') {
+        this.sim.diplomacy.jieyi = 'investigating';
+        this.sim.speed = 0;
+        this.pendingProtectorEvent = {
+          settlement: home,
+          bribeWealth: 50,
+        };
+        this.sim.pushEvent(`【消息走漏 · 庇护探查】${a.name} ${reachTxt}告发兼并！解邑使者临境探查，时间已暂停！`);
+        this.audio?.play('alarm');
+      } else {
+        this.sim.diplomacy.jieyi = 'investigating';
+        this.sim.pushEvent(`【村猎入邑禀报】${a.name} ${reachTxt}禀明摩擦，解邑遂遣使关注【${home.name}】战局！`);
+      }
+      if (home.owner === 'player') {
+        this._removeActor(a.id);
+      } else {
+        a.scoutState = 'patrolling';
+        a.reportBadge = null;
+        a.path = this.findPathAStar(a.provId, home.anchor_id, false);
+        this._updateActorFacing(a);
+      }
+      return true;
+    }
+
+    _checkHunterScoutRoadOrRelay(a) {
+      if (!a || !a.hostileToPlayer || a.role !== 'hunter_scout' || a.scoutState !== 'reporting_town') return false;
+      const curP = this.sim.provById.get(a.provId);
+      if (curP && (curP.is_official_road || curP.isRoad)) {
+        return this._completeHunterScoutTownReport(a, '踏上官道驿路接力报信，急讯瞬间传抵主城');
+      }
+      const visMap = this.sim.bfsGraphDist([a.provId], false, 4);
+      const relayUnit = this.actors.find((u) => (
+        (u.hp ?? 0) > 0
+        && (u.faction === 'jieyi' || u.faction === 'quwo')
+        && (u.role === 'town_scout' || u.role === 'patrol')
+        && !this.sim.isFactionHostile(u.faction)
+        && visMap.has(u.provId)
+      ));
+      if (relayUnit) {
+        return this._completeHunterScoutTownReport(a, `进入【${relayUnit.name}】4格视野接力传讯`);
+      }
+      return false;
+    }
+
+
+    _stepBorderLoiterAlertDay() {
+      const day = this.sim.totalDays || 1;
+      const owned = new Set();
+      for (const s of this.sim.settlements) {
+        if (!s.is_reserved_slot && s.owner === 'player') for (const id of s.tiles) owned.add(id);
+      }
+      const armed = this.actors.filter((a) => a.faction === 'player' && a.role === 'player_army' &&
+        a.hp > 0 && !a.deployedInCombatId && !this._campaignArmyAvoidsCombat(a) &&
+        !(a.isPatrolGuard && a.patrolMode !== 'campaign') && !owned.has(a.provId));
+      const menInField = this._assembledMen(armed);
+      let toast = null;
+      let nearestAlert = Infinity;
+      for (const s of this.sim.settlements) {
+        if (s.is_reserved_slot || s.owner === 'player' || s.owner === 'player_bandit') continue;
+        if (menInField <= 20 || this.sim.isWarJustificationExempt(s) ||
+            this.sim.getAllianceTruceDays(s) > 0 || s.militaryAccess) {
+          s.borderLoiterDays = 0;
+          continue;
+        }
+        const nearby = this.sim.bfsGraphDist([s.anchor_id], false, 5);
+        const threatening = armed.filter((a) => {
+          if (!nearby.has(a.provId)) return false;
+          const orderedTarget = a.targetAttackSettlementId ||
+            this._campaignFor(a.campaignId)?.targetId ||
+            (a.alliedDeployment?.mode === 'attack' ? a.alliedDeployment.targetId : null);
+          if (orderedTarget) return orderedTarget === s.id;
+          const destination = a.path?.at(-1);
+          return destination == null || nearby.has(destination);
+        });
+        if (this._assembledMen(threatening) <= 20) {
+          s.borderLoiterDays = 0;
+          continue;
+        }
+        s.borderLoiterDays = Math.min(3, (s.borderLoiterDays || 0) + 1);
+        if (s.borderLoiterDays < 2 || (s.alertedUntilDay || 0) > day) continue;
+        s.alertedUntilDay = day + 15;
+        if (s.borderLoiterDays === 2) {
+          const msg = '【' + s.name + '】巡山猎户察觉村心近郊有大军停驻，全村闭栅戒备。';
+          this.sim.pushEvent(msg);
+          const alertDistance = Math.min(...threatening.map((a) => s.tiles.includes(a.provId) ? -1 : nearby.get(a.provId)));
+          if (alertDistance < nearestAlert) {
+            nearestAlert = alertDistance;
+            toast = msg;
+          }
+        }
+      }
+      if (toast && day - (this.lastBorderAlertToastDay ?? -100) >= 5) {
+        this.lastBorderAlertToastDay = day;
+        this.sim.emitToast?.(toast);
+        this.audio?.play('alarm');
+      }
+    }
+
+    getCombatTerrainWidth(prov) {
+      if (!prov) return 50;
+      if (prov.terrain_id === 5 || prov.sub_terrain === 'narrow_pass') return 20;
+      if (prov.terrain_id === 4 || prov.terrain_id === 6 || prov.combat_terrain_key === 'terr_marsh') return 28;
+      if (prov.terrain_id === 2 || prov.terrain_id === 3 || prov.combat_terrain_key === 'terr_hills_forest') return 35;
+      return 50;
+    }
+
+    _startCombat(player, enemy, opts = {}) {
+      if (!player || !enemy || (player.hp ?? 0) <= 0 || (enemy.hp ?? 0) <= 0) return false;
+      const existing = this.getCombatAtProv(player.provId);
+      if (existing) {
+        let joined = false;
+        if (!this.isActorInCombat(player.id)) joined = this._joinExistingCombat(existing, player, true) || joined;
+        if (!this.isActorInCombat(enemy.id)) joined = this._joinExistingCombat(existing, enemy, false) || joined;
+        return joined;
+      }
+
+      const prov = this.sim.provById.get(player.provId);
+      const tRow = this.sim.keyIndex[prov.combat_terrain_key] || this.sim.keyIndex.terr_plains;
+      const isMountainOrForest = this.sim.isAmbushEligibleTerrain(prov);
+      const ambushTriggered = Boolean(player.ambush && (player.ambushDaysLeft || 0) > 0 && isMountainOrForest);
+      const surpriseTriggered = Boolean(opts.surpriseAttack);
+      if (ambushTriggered || surpriseTriggered) {
+        enemy.morale = Math.max(10, enemy.morale - (ambushTriggered ? 25 : 12));
+        if (ambushTriggered) {
+          player.ambush = false;
+          player.ambushDaysLeft = 0;
+          player.ambushMoving = false;
+        }
+      }
+
+      const combatId = `cb_${++this._combatSeq}`;
+      const combatWidth = this.getCombatTerrainWidth(prov);
+      player.path = [];
+      player.targetAttackSettlementId = null;
+      player.targetActorId = null;
+      enemy.path = [];
+      let preSiegeHouseholds = null;
+      if (opts.isVillageAttack && opts.targetSettlement && !opts.historicalWarId) {
+        const ts = opts.targetSettlement;
+        preSiegeHouseholds = Number.isFinite(ts.preSiegeHouseholds)
+          ? ts.preSiegeHouseholds
+          : Math.max(0, Math.round(Number(ts.households) || 0));
+        ts.preSiegeHouseholds = preSiegeHouseholds;
+      }
+
+      const nowDay = this.sim.totalDays || 1;
+      const crossType = opts.crossingType || ((nowDay - (player.lastCrossingDay || 0) <= 1) ? player.lastCrossingType : 'land');
+      const isWaterAttack = crossType === 'ford' || crossType === 'river';
+      let crossingMod = 1.0;
+      let resolvedCrossType = crossType === 'bridge' ? 'bridge' : 'land';
+      let crossingNote = '';
+      if (isWaterAttack) {
+        if (opts.historicalWarId || this.sim.hasTech('tech_agri_boat')) {
+          crossingMod = 0.80;
+          resolvedCrossType = 'ford_boat';
+          crossingNote = '舟楫强渡（《舟楫渡河术》）：我军攻防战力保持 ×0.80';
+        } else {
+          crossingMod = 0.15;
+          resolvedCrossType = 'ford_unbridged';
+          crossingNote = '⚠ 无桥半渡受击：我军战力暴跌至 15%（极易溃灭 · 请先修浮桥或研习舟楫渡河术）！';
+        }
+      }
+
+      const cb = {
+        id: combatId,
+        day: 1,
+        startedTotalDay: this.sim.totalDays || 1,
+        prov,
+        tRow,
+        combatWidth,
+        player,
+        enemy,
+        playerUnits: [{
+          id: player.id,
+          name: player.name,
+          contributeHp: player.hp,
+          origMaxHp: player.maxHp || player.hp,
+          originSettlementId: player.originSettlementId || player.sourceSettlementId || 'player_main',
+          leaderId: player.leaderId ?? this.corpsLeaders[this._getDefaultCorpsIdForActor(player)] ?? null,
+          isPatrolGuard: Boolean(player.isPatrolGuard),
+          isPrimary: true,
+        }],
+        enemyUnits: [{ id: enemy.id, name: enemy.name, contributeHp: enemy.hp, origMaxHp: enemy.maxHp || enemy.hp, sourceSettlementId: enemy.sourceSettlementId || enemy.banditHomeId || null, isPrimary: true }],
+        reinforcedUnitIds: [player.id, enemy.id],
+        stance: 'steady',
+        playerReserveMoraleRem: 0,
+        enemyReserveMoraleRem: 0,
+        ambushTriggered,
+        surpriseTriggered,
+        isVillageAttack: Boolean(opts.isVillageAttack),
+        historicalWarId: opts.historicalWarId || null,
+        campaignId: opts.campaignId || null,
+        targetSettlement: opts.targetSettlement || null,
+        preSiegeHouseholds,
+        crossingMod,
+        crossingType: resolvedCrossType,
+        crossingNote,
+        totalPlayerKIA: 0,
+        totalEnemyKIA: 0,
+        activeCmd: null,
+        cooldowns: {},
+        _startedThisStep: Boolean(opts._fromStep),
+        logs: [
+          `双方于【${prov.name}】（${tRow['地形区块']} · 战线宽度 ${combatWidth} 人）接战！`,
+          ...(crossingNote ? [crossingNote] : []),
+          surpriseTriggered
+            ? '我军近距突袭触发【奇袭先手】：守军仓促应战，首日攻击 +35%，敌士气 -20！'
+            : (ambushTriggered ? '我军依托地形掩体触发【伏击先手】：首日攻击 +35%，敌士气骤降 -25！' : '大地图实时交锋开始（常速照常推进 · 满 3 日方可断尾撤退）。'),
+        ],
+      };
+      this._bindCombatDamageRemainders(cb);
+      this.combats.push(cb);
+      this.sim.warLedger?.battle(cb);
+      player.deployedInCombatId = combatId;
+      enemy.deployedInCombatId = combatId;
+      if (!this.focusedCombatId) this.focusedCombatId = cb.id;
+      if (!cb.historicalWarId && !player.campaignId && !this._isAllianceUnitLocked(player)) this.newCombatStartedToday = true;
+      if (!cb.historicalWarId || this.sim.isVisible(prov.id)) {
+        this.sim.pushEvent(`【阵前接锋】${player.name} 与 ${enemy.name} 于【${prov.name}】交战（正面宽度 ${combatWidth} 人）！`);
+        this.audio?.play('combat');
+      }
+      return true;
+    }
+
+    _joinExistingCombat(cb, unit, isPlayerSide = true, historicalWarId = null) {
+      if (!cb || !unit || (unit.hp ?? 0) <= 0) return false;
+      if (cb.historicalWarId && cb.historicalWarId !== historicalWarId) return false;
+      cb.playerUnits = cb.playerUnits || [{ id: cb.player.id, name: cb.player.name, contributeHp: cb.player.hp, origMaxHp: cb.player.maxHp || cb.player.hp, isPrimary: true }];
+      cb.enemyUnits = cb.enemyUnits || [{ id: cb.enemy.id, name: cb.enemy.name, contributeHp: cb.enemy.hp, origMaxHp: cb.enemy.maxHp || cb.enemy.hp, isPrimary: true }];
+      cb.reinforcedUnitIds = cb.reinforcedUnitIds || [cb.player.id, cb.enemy.id];
+
+      if (isPlayerSide && cb.isVillageAttack && (cb.campaignId || unit.campaignId)
+        && cb.campaignId !== unit.campaignId) return false;
+      const sideUnits = isPlayerSide ? cb.playerUnits : cb.enemyUnits;
+      const sideAnchor = isPlayerSide ? cb.player : cb.enemy;
+      if (!sideAnchor || unit.id === sideAnchor.id || sideUnits.some((u) => u.id === unit.id)) return false;
+
+      this._formationStats(cb, isPlayerSide ? 'player' : 'enemy');
+      const prevHp = Math.max(1, sideAnchor.hp || 1);
+      const prevMor = sideAnchor.morale ?? 55;
+      const addHp = Math.max(1, unit.hp || 1);
+      const addMor = unit.morale ?? 55;
+
+      sideUnits.push({
+        id: unit.id,
+        name: unit.name,
+        contributeHp: addHp,
+        liveHp: addHp,
+        unitKey: unit.unitKey,
+        origMaxHp: unit.maxHp || addHp,
+        originSettlementId: unit.originSettlementId || unit.sourceSettlementId || 'player_main',
+        leaderId: isPlayerSide ? (unit.leaderId ?? this.corpsLeaders[this._getDefaultCorpsIdForActor(unit)] ?? null) : null,
+        isPatrolGuard: Boolean(unit.isPatrolGuard),
+        isPrimary: false,
+      });
+      unit.deployedInCombatId = cb.id;
+      unit.provId = cb.prov.id;
+      unit.path = [];
+      unit.targetAttackSettlementId = null;
+
+      sideAnchor.hp += addHp;
+      sideAnchor.maxHp = Math.max(sideAnchor.maxHp || 0, sideAnchor.hp);
+      const weightedMor = Math.round(((prevHp * prevMor) + (addHp * addMor)) / Math.max(1, prevHp + addHp));
+
+      if (cb.day >= 2 && !cb.reinforcedUnitIds.includes(unit.id)) {
+        cb.reinforcedUnitIds.push(unit.id);
+        const boost = Math.min(14, Math.max(8, 6 + Math.round(addHp * 0.5)));
+        const morCap = Math.max(sideAnchor.maxMorale || 100, weightedMor + boost, prevMor + boost);
+        sideAnchor.morale = Math.min(morCap, Math.max(prevMor + boost, weightedMor + boost));
+        const msg = isPlayerSide
+          ? `【${unit.name} ${addHp}人】驰援投入战阵，士气大振 +${boost}！`
+          : `敌援【${unit.name} ${addHp}人】投入战阵，敌军士气 +${boost}！`;
+        cb.logs.unshift(`第 ${cb.day} 日生力军添油：${msg}`);
+        this.sim.pushEvent(`【添油驰援】于【${cb.prov.name}】战局：${msg}`);
+        if (isPlayerSide) {
+          this.combatFloatTexts.push({
+            provId: cb.prov.id,
+            text: `🔥 ${unit.name}(${addHp}) 驰援 +${boost}士气!`,
+            ttl: 45,
+            color: '#8ef0a8',
+          });
+        }
+      } else {
+        sideAnchor.morale = Math.min(sideAnchor.maxMorale || 100, weightedMor);
+        cb.logs.unshift(`第 ${cb.day} 日：${unit.name}（${addHp}人）赶抵【${cb.prov.name}】汇合夹击！`);
+        this.sim.pushEvent(`【汇合夹击】${unit.name}（${addHp}人）赶抵【${cb.prov.name}】汇合投入战阵！`);
+      }
+      if (cb.logs.length > 10) cb.logs.length = 10;
+      this.sim.warLedger?.battle(cb);
+      this.audio?.play('march');
+      return true;
+    }
+
+    setCombatStance(stanceKey, combatId = null) {
+      const cb = this.getCombatById(combatId);
+      if (!cb) return { ok: false, msg: '无活跃战局。' };
+      if (cb.historicalWarId) return { ok: false, msg: '此战由交战诸侯指挥。' };
+      if (this._campaignFor(cb.campaignId)?.sponsorId) return { ok: false, msg: '该战局由发兵属邑自行指挥。' };
+      const valid = { hold: '扼守险隘', steady: '稳阵交锋', assault: '全军突击' };
+      if (!valid[stanceKey]) return { ok: false, msg: '无效阵前姿态。' };
+      cb.stance = stanceKey;
+      cb.logs.unshift(`第 ${cb.day} 日变阵：改采「${valid[stanceKey]}」战法。`);
+      if (cb.logs.length > 10) cb.logs.length = 10;
+      this.audio?.play('policy');
+      return { ok: true, stance: stanceKey };
+    }
+
+    retreatFromCombat(combatId = null, opts = {}) {
+      const cb = this.getCombatById(combatId);
+      if (!cb || !cb.player || !cb.enemy) return { ok: false, msg: '未找到指定战局。' };
+      if (cb.historicalWarId) return { ok: false, msg: '此战由交战诸侯指挥。' };
+      if (this._campaignFor(cb.campaignId)?.sponsorId && !opts.campaignOrder) {
+        return { ok: false, msg: '该战局由发兵属邑自行指挥。' };
+      }
+      if (!opts.bypassLock && (cb.day || 1) <= 3) {
+        const daysLeft = Math.max(1, 4 - (cb.day || 1));
+        return { ok: false, locked: true, daysLeft, msg: `开战前 3 日军阵胶着禁止撤离（尚须坚守 ${daysLeft} 日方能断尾撤退）。` };
+      }
+
+      const maxRearguardLoss = Math.max(0, (cb.player.hp || 0) - 1);
+      const lost = maxRearguardLoss > 0
+        ? Math.min(maxRearguardLoss, Math.max(1, Math.round(cb.player.hp * 0.10)))
+        : 0;
+      cb.player.hp = Math.max(1, (cb.player.hp || 1) - lost);
+      if (lost > 0) {
+        this._applySideKIALoss(cb.playerUnits, lost, true, null, null);
+      }
+      this.sim.warLedger?.retreat(cb, lost);
+      const safeNb = cb.prov.neighbors.find((n) => n.crossing === 'land' && this.sim.provById.get(n.id)?.passable && !this.sim.provById.get(n.id)?.isFloodedNow);
+      const retreatProvId = safeNb ? safeNb.id : cb.prov.id;
+
+      this._distributeCombatUnitsAfterEnd(cb, true, retreatProvId);
+      this._distributeEnemyUnitsAfterEnd(cb);
+
+      this.combats = this.combats.filter((x) => x.id !== cb.id);
+      if (this.focusedCombatId === cb.id) {
+        this.focusedCombatId = this.combats[0]?.id || null;
+        if (!this.focusedCombatId) this.combatDrawerOpen = false;
+      }
+      this.syncMobilizedLabor();
+      if (cb.isVillageAttack && cb.targetSettlement && this.sim.isSettlementBelowCollapseThreshold(cb.targetSettlement)) {
+        this._checkSettlementCollapse(cb.targetSettlement.id, '守军战损过重村落瓦解');
+      }
+      const retMsg = lost > 0
+        ? `【断尾脱战】我军舍弃 ${lost} 名断后兵卒（记入战损孤寡），保住主力成功撤出【${cb.prov.name}】！`
+        : `【孤骑突围】我军残存 1 人奋死突围撤出【${cb.prov.name}】（无人阵亡）！`;
+      this.sim.pushEvent(retMsg);
+      this.audio?.play('march');
+      return { ok: true, lost, retreatProvId };
+    }
+
+    _distributeEnemyUnitsAfterEnd(cb) {
+      if (!cb || !cb.enemy) return;
+      const units = (cb.enemyUnits && cb.enemyUnits.length > 0)
+        ? cb.enemyUnits
+        : [{ id: cb.enemy.id, name: cb.enemy.name, contributeHp: cb.enemy.hp, origMaxHp: cb.enemy.maxHp || cb.enemy.hp, isPrimary: true }];
+
+      const fieldEntries = [];
+      for (const eu of units) {
+        const ea = this.actors.find((a) => a.id === eu.id);
+        if (!ea) continue;
+        if (ea.role === 'village_defender') {
+          this._removeActor(ea.id);
+          continue;
+        }
+        fieldEntries.push({ unit: eu, actor: ea });
+      }
+      if (fieldEntries.length === 0) return;
+
+      const remainingTotal = Math.max(0, Math.round(cb.enemy.hp || 0));
+      if (remainingTotal <= 0) {
+        for (const it of fieldEntries) this._removeActor(it.actor.id);
+        return;
+      }
+
+      if (units.every((unit) => Number.isFinite(unit.liveHp))) {
+        this._formationStats(cb, 'enemy');
+        for (const { actor, unit } of fieldEntries) {
+          if (!unit.liveHp) {
+            this._removeActor(actor.id);
+            continue;
+          }
+          actor.hp = unit.liveHp;
+          if (actor.unitKey !== 'unit_archer') actor.archerCount = unit.liveArchers || 0;
+          actor.maxHp = Math.max(actor.hp, unit.origMaxHp || actor.hp);
+          actor.morale = Math.max(15, Math.min(actor.maxMorale || 100, Math.round(cb.enemy.morale || 15)));
+          actor.deployedInCombatId = null;
+        }
+        return;
+      }
+      if (fieldEntries.length === 1) {
+        const only = fieldEntries[0];
+        only.actor.hp = remainingTotal;
+        only.actor.maxHp = Math.max(only.actor.hp, only.unit.origMaxHp || only.actor.hp);
+        only.actor.morale = Math.max(15, Math.min(only.actor.maxMorale || 100, Math.round(cb.enemy.morale || 15)));
+        only.actor.deployedInCombatId = null;
+        return;
+      }
+
+      const totalContrib = Math.max(1, fieldEntries.reduce((acc, it) => acc + Math.max(1, it.unit.contributeHp || 1), 0));
+      const shares = fieldEntries.map((it) => Math.floor((remainingTotal * Math.max(1, it.unit.contributeHp || 1)) / totalContrib));
+      let rem = remainingTotal - shares.reduce((a, b) => a + b, 0);
+      for (let i = 0; i < fieldEntries.length && rem > 0; i++) {
+        shares[i] += 1;
+        rem -= 1;
+      }
+      fieldEntries.forEach((it, idx) => {
+        const sh = shares[idx];
+        if (sh <= 0) {
+          this._removeActor(it.actor.id);
+        } else {
+          it.actor.hp = sh;
+          it.actor.maxHp = Math.max(it.actor.hp, it.unit.origMaxHp || it.actor.hp);
+          it.actor.morale = Math.max(15, Math.min(it.actor.maxMorale || 100, Math.round(cb.enemy.morale || 15)));
+          it.actor.deployedInCombatId = null;
+        }
+      });
+    }
+
+    issueCombatCommand(cmdKey, combatId = null) {
+      const c = this.getCombatById(combatId);
+      if (!c || !c.player || !c.enemy || (c.player.hp ?? 0) <= 0 || (c.enemy.hp ?? 0) <= 0) return;
+      if (c.historicalWarId) return { ok: false, msg: '此战由交战诸侯指挥。' };
+      if (this._campaignFor(c.campaignId)?.sponsorId) return { ok: false, msg: '该战局由发兵属邑自行指挥。' };
+
+      if (cmdKey === 'cmd_disengage') {
+        return this.retreatFromCombat(c.id, { bypassLock: false });
+      }
+      if ((c.cooldowns[cmdKey] || 0) > 0) return;
+
+      c.activeCmd = cmdKey;
+      c.cooldowns[cmdKey] = 3;
+      if (cmdKey === 'cmd_hold_pass') c.stance = 'hold';
+      else if (cmdKey === 'cmd_all_out') c.stance = 'assault';
+      const cmdName = this.sim.keyIndex[cmdKey]?.['机制 / 战中指令'] || cmdKey;
+      c.logs.unshift(`第 ${c.day} 日下达指令：${cmdName}`);
+      this.audio?.play('combat');
+      this._tickSingleCombatDay(c);
+    }
+
+    _tickCombatDay(targetCombat = null) {
+      if (targetCombat) {
+        this._tickSingleCombatDay(targetCombat);
+        return;
+      }
+      for (const cb of [...(this.combats || [])]) {
+        if (!this.combats.includes(cb)) continue;
+        this._tickSingleCombatDay(cb);
+      }
+    }
+
+    _distributeCombatUnitsAfterEnd(cb, isPlayerWinOrRetreat, overrideProvId = null) {
+      const units = (cb.playerUnits && cb.playerUnits.length > 0)
+        ? cb.playerUnits
+        : [{ id: cb.player.id, name: cb.player.name, contributeHp: cb.player.hp, origMaxHp: cb.player.maxHp || cb.player.hp, isPrimary: true }];
+
+      if (!isPlayerWinOrRetreat) {
+        const hadPatrol = units.some((u) => u.isPatrolGuard || u.id === 'player_patrol_guard');
+        for (const u of units) {
+          this._removeActor(u.id);
+        }
+        if (hadPatrol && this.sim.labor) {
+          this.sim.labor.patrol = 0;
+        }
+        return;
+      }
+
+      if (units.every((unit) => Number.isFinite(unit.liveHp))) {
+        this._formationStats(cb, 'player');
+        for (const unit of units) {
+          const actor = this.actors.find((a) => a.id === unit.id);
+          if (!actor) continue;
+          if (!unit.liveHp) {
+            if (actor.isPatrolGuard) this.sim.labor.patrol = 0;
+            this._removeActor(actor.id);
+            continue;
+          }
+          actor.hp = unit.liveHp;
+          if (actor.unitKey !== 'unit_archer') actor.archerCount = unit.liveArchers || 0;
+          actor.maxHp = Math.max(actor.hp, unit.origMaxHp || actor.hp);
+          actor.morale = Math.max(15, Math.min(actor.maxMorale || 100, cb.player.morale));
+          actor.deployedInCombatId = null;
+          if (overrideProvId) {
+            actor.provId = overrideProvId;
+            actor.path = [];
+          }
+          if (actor.isPatrolGuard) this.sim.labor.patrol = Math.min(this.sim.labor.patrol || actor.hp, actor.hp);
+        }
+        return;
+      }
+      if (units.length === 1) {
+        const primary = this.actors.find((a) => a.id === units[0].id);
+        if (primary) {
+          primary.hp = Math.max(1, cb.player.hp);
+          primary.maxHp = Math.max(primary.hp, units[0].origMaxHp || primary.hp);
+          primary.morale = Math.max(15, cb.player.morale);
+          primary.deployedInCombatId = null;
+          if (overrideProvId) {
+            primary.provId = overrideProvId;
+            primary.path = [];
+          }
+          if (primary.isPatrolGuard && this.sim.labor) {
+            this.sim.labor.patrol = Math.min(this.sim.labor.patrol || primary.hp, primary.hp);
+          }
+        }
+        return;
+      }
+
+      const remainingTotal = Math.max(1, cb.player.hp || 1);
+      const totalContrib = Math.max(1, units.reduce((acc, u) => acc + Math.max(1, u.contributeHp || 1), 0));
+      const shares = units.map((u) => Math.floor((remainingTotal * Math.max(1, u.contributeHp || 1)) / totalContrib));
+      let rem = remainingTotal - shares.reduce((a, b) => a + b, 0);
+      for (let i = 0; i < units.length && rem > 0; i++) {
+        shares[i] += 1;
+        rem -= 1;
+      }
+      units.forEach((u, idx) => {
+        const actor = this.actors.find((a) => a.id === u.id);
+        if (!actor) return;
+        const sh = shares[idx];
+        if (sh <= 0) {
+          if (actor.isPatrolGuard && this.sim.labor) this.sim.labor.patrol = 0;
+          this._removeActor(actor.id);
+        } else {
+          actor.hp = Math.max(1, sh);
+          actor.maxHp = Math.max(actor.hp, u.origMaxHp || actor.hp);
+          actor.morale = Math.max(15, Math.min(actor.maxMorale || 100, cb.player.morale));
+          actor.deployedInCombatId = null;
+          if (overrideProvId) {
+            actor.provId = overrideProvId;
+            actor.path = [];
+          }
+          if (actor.isPatrolGuard && this.sim.labor) {
+            this.sim.labor.patrol = Math.min(this.sim.labor.patrol || actor.hp, actor.hp);
+          }
+        }
+      });
+    }
+
+
+    resolveFormationDamage(front, back, H1, H2) {
+      const F = front.hp, B = back.hp;
+      const S1 = !B ? 1 : Math.min(1, F / B);
+      const S2 = !B ? 1 : Math.min(1, F / (2 * B));
+      const rawFront = H1 * S1 + H2 * S2;
+      let rawBack = H1 * (1 - S1) + H2 * (1 - S2);
+      const remaining = (pool, raw) => {
+        if (!pool.hp) return { loss: 0, remainder: 0 };
+        const total = (pool.remainder || 0) + raw * (6 / pool.defense);
+        const loss = Math.min(pool.hp, Math.floor(total + FORMATION_EPS));
+        const remainder = total - loss;
+        return { loss, remainder: loss === pool.hp || remainder <= FORMATION_EPS ? 0 : remainder };
+      };
+      let f = { loss: 0, remainder: 0 };
+      if (F) {
+        const capacity = Math.max(0, F - (front.remainder || 0)) * front.defense / 6;
+        if (rawFront + FORMATION_EPS >= capacity) {
+          f = { loss: F, remainder: 0 };
+          if (rawFront - capacity > FORMATION_EPS) rawBack += rawFront - capacity;
+        } else {
+          f = remaining(front, rawFront);
+        }
+      }
+      const b = remaining(back, rawBack);
+      return { lossF: f.loss, lossB: b.loss, remF: f.remainder, remB: b.remainder, S1, S2, rawFront, rawBack };
+    }
+
+    _formationStats(c, side) {
+      const anchor = c[side];
+      const entries = c[side + 'Units'];
+      const effective = Array.isArray(entries) && entries.length ? entries : [{ id: anchor.id, contributeHp: anchor.hp }];
+      const total = Math.max(0, anchor.hp);
+      if (effective.some((unit) => !Number.isFinite(unit.liveHp))) {
+        let left = total;
+        const shares = effective.reduce((sum, unit) => sum + (unit.contributeHp || 0), 0) || 1;
+        effective.forEach((unit, i) => {
+          unit.liveHp = i === effective.length - 1 ? left : Math.min(left, Math.floor(total * (unit.contributeHp || 0) / shares));
+          left -= unit.liveHp;
+        });
+      }
+      const sumLive = effective.reduce((sum, unit) => sum + unit.liveHp, 0);
+      if (sumLive > total) {
+        let excess = sumLive - total;
+        for (const unit of effective) {
+          const cut = Math.min(excess, unit.liveHp);
+          unit.liveHp -= cut;
+          excess -= cut;
+          if (!excess) break;
+        }
+      }
+      const front = { hp: 0, defense: 0, rows: [], remainder: anchor.frontDamageRemainder || 0 };
+      const back = { hp: 0, defense: 0, rows: [], remainder: anchor.backDamageRemainder || 0 };
+      const append = (pool, unit, unitKey, hp, role) => {
+        if (!hp) return;
+        const spec = this.sim.keyIndex[unitKey] || this.sim.keyIndex.unit_militia_wood;
+        pool.rows.push({ unit, unitKey, hp, spec, role });
+        pool.hp += hp;
+        pool.defense += hp * (Number(spec['单人防御']) || 6);
+      };
+      for (const unit of effective) {
+        const actor = this.actors.find((item) => item.id === unit.id) || anchor;
+        const key = unit.unitKey ||= actor.unitKey || 'unit_militia_wood';
+        const ranged = this.sim.keyIndex[key]?.combatRole === 'backline';
+        unit.liveArchers ??= ranged ? unit.liveHp : Math.min(unit.liveHp, Number(actor.archerCount) || 0);
+        unit.liveArchers = Math.min(unit.liveArchers, unit.liveHp);
+        append(front, unit, key, unit.liveHp - unit.liveArchers, actor.role);
+        append(back, unit, 'unit_archer', unit.liveArchers, actor.role);
+      }
+      for (const pool of [front, back]) pool.defense = pool.hp ? pool.defense / pool.hp : 6;
+      return { front, back };
+    }
+
+    getFormationCoverage(combat, side) {
+      const { front, back } = this._formationStats(combat, side);
+      const { S1, S2 } = this.resolveFormationDamage(front, back, 0, 0);
+      return { front: front.hp, back: back.hp, normal: S1, flank: S2 };
+    }
+
+    _formationAttack(formation, terrain, width) {
+      const rows = [...formation.front.rows, ...formation.back.rows];
+      const frontContacts = Math.min(width, formation.front.hp);
+      const backContacts = Math.min(width, formation.back.hp);
+      let normal = 0, flank = 0, riders = 0;
+      for (const row of rows) {
+        const isBack = row.spec.combatRole === 'backline';
+        const hp = row.hp * (isBack ? backContacts / formation.back.hp : frontContacts / formation.front.hp);
+        const terrainKey = row.unitKey.startsWith('unit_chariot') ? '战车战力倍率'
+          : row.unitKey === 'unit_nomad' ? '游猎骑步倍率' : '轻步兵战力倍率';
+        const attack = hp * (Number(row.spec['单人攻击']) || 6) * (Number(terrain[terrainKey]) || 1);
+        if (row.spec.breachRatio === 2) flank += attack;
+        else normal += attack;
+        if (row.unitKey === 'unit_nomad') riders += attack;
+      }
+      return { normal, flank, pursuit: normal + flank ? 1 + 0.3 * riders / (normal + flank) : 1 };
+    }
+
+    _applyFormationCasualties(c, side, formation, lossF, lossB) {
+      const isPlayer = side === 'player';
+      const results = new Map();
+      for (const [rows, loss, isBack] of [[formation.front.rows, lossF, false], [formation.back.rows, lossB, true]]) {
+        const count = rows.reduce((sum, row) => sum + row.hp, 0);
+        let allocated = 0, subtotal = 0;
+        for (const row of rows) {
+          subtotal += row.hp;
+          const share = Math.floor(loss * subtotal / count + FORMATION_EPS) - allocated;
+          allocated += share;
+          if (!share) continue;
+          row.unit.liveHp -= share;
+          if (isBack) row.unit.liveArchers -= share;
+          results.set(row.unit, (results.get(row.unit) || 0) + share);
+        }
+      }
+      for (const [unit, loss] of results) {
+        this.sim.warLedger?.loss(c, side, unit, loss);
+        const playerOwned = c.historicalWarId ? unit.warFaction === 'player' : isPlayer;
+        const collapsed = this._applySideKIALoss([unit], loss, playerOwned, isPlayer || c.historicalWarId ? null : c.targetSettlement, c[side]);
+        for (const s of collapsed) this._checkSettlementCollapse(s.id, '战阵覆灭丁口散尽');
+      }
+    }
+
+    _applyFormationPursuit(c, side, count) {
+      const remaining = this._formationStats(c, side);
+      const frontLoss = Math.min(count, remaining.front.hp);
+      const backLoss = count - frontLoss;
+      this._applyFormationCasualties(c, side, remaining, frontLoss, backLoss);
+      c[side].hp -= count;
+      if (remaining.front.hp === frontLoss) c[side].frontDamageRemainder = 0;
+      if (remaining.back.hp === backLoss) c[side].backDamageRemainder = 0;
+    }
+
+    _bindCombatDamageRemainders(c, saved = {}) {
+      c.player.frontDamageRemainder = saved.frontDamageRemainder ?? saved.roamingBanditDamageRemainder ?? 0;
+      c.player.backDamageRemainder = saved.backDamageRemainder ?? 0;
+      c.enemy.frontDamageRemainder = saved.enemyFrontDamageRemainder ?? 0;
+      c.enemy.backDamageRemainder = saved.enemyBackDamageRemainder ?? 0;
+      Object.defineProperties(c, {
+        frontDamageRemainder: {
+          get() { return c.player.frontDamageRemainder; },
+          set(value) { c.player.frontDamageRemainder = value; },
+        },
+        backDamageRemainder: {
+          get() { return c.player.backDamageRemainder; },
+          set(value) { c.player.backDamageRemainder = value; },
+        },
+        roamingBanditDamageRemainder: {
+          get() { return c.frontDamageRemainder; },
+          set(value) { c.frontDamageRemainder = value; },
+        },
+      });
+      return c;
+    }
+
+    _tickSingleCombatDay(c) {
+      if (!c || !c.player || !c.enemy) return;
+      const width = c.combatWidth || this.getCombatTerrainWidth(c.prov);
+      c.combatWidth = width;
+      if (!Object.getOwnPropertyDescriptor(c, 'frontDamageRemainder')) this._bindCombatDamageRemainders(c, { ...c });
+
+      let pAtkMod = 1.0;
+      if (c.day === 1 && c.ambushTriggered) {
+        pAtkMod = this.sim.hasTech('tech_pol_2') ? 1.50 : 1.35;
+      } else if (c.day === 1 && c.surpriseTriggered) {
+        pAtkMod = 1.20;
+      }
+      pAtkMod *= (c.crossingMod ?? 1.0);
+      let pCasMod = !c.historicalWarId && this.sim.fortifySeasonsLeft > 0 ? 0.72 : 1.0;
+      if ((c.crossingMod ?? 1.0) < 0.5) pCasMod *= 1.35;
+      let eMorHit = 0;
+
+      const effMode = c.activeCmd || (c.stance === 'hold' ? 'cmd_hold_pass' : (c.stance === 'assault' ? 'cmd_all_out' : null));
+      if (effMode === 'cmd_hold_pass') {
+        pAtkMod *= 0.6;
+        pCasMod *= 0.6;
+      } else if (effMode === 'cmd_all_out') {
+        pAtkMod *= 1.3;
+        pCasMod *= 1.2;
+        eMorHit += 8;
+      } else if (effMode === 'cmd_feint') {
+        pAtkMod *= 0.9;
+      }
+
+      const effPlayerHp = Math.max(1, Math.min(c.player.hp, width));
+      const effEnemyHp = Math.max(1, Math.min(c.enemy.hp, width));
+      const resPlayerHp = Math.max(0, c.player.hp - width);
+      const resEnemyHp = Math.max(0, c.enemy.hp - width);
+
+
+      const pf = this._formationStats(c, 'player');
+      const ef = this._formationStats(c, 'enemy');
+      const pp = this._formationAttack(pf, c.tRow, width);
+      const ep = this._formationAttack(ef, c.tRow, width);
+      const roamingBandits = ef.front.hp > 0 && !ef.back.hp && ef.front.rows.every((row) => row.role === 'roaming_bandit');
+      let regularFront = 0;
+      let banditMoraleShock = 0;
+      if (roamingBandits) {
+        c.enemy.morale = Math.min(c.enemy.morale, ROAMING_BANDIT_MORALE);
+        const ratio = Math.min(1, width / Math.max(1, pf.front.hp)) * (c.crossingMod ?? 1);
+        const regular = pf.front.rows.reduce((sum, row) => sum + (REGULAR_UNIT_KEYS.has(row.unitKey) ? row.hp : 0), 0);
+        const militia = pf.front.rows.reduce((sum, row) => sum + (row.unitKey === 'unit_militia_wood' ? row.hp : 0), 0);
+        regularFront = Math.floor(regular * ratio + FORMATION_EPS);
+        banditMoraleShock = this._getBanditMoraleShock(regularFront, Math.floor(militia * ratio + FORMATION_EPS));
+      }
+      const pMorSpec = this.getMoraleCombatMultipliers(c.player.morale);
+      const eMorSpec = this.getMoraleCombatMultipliers(c.enemy.morale);
+      const fortMult = (c.isVillageAttack && (c.enemy.fortMult || 1) > 1) ? c.enemy.fortMult : 1.0;
+      const pBase = pAtkMod * pMorSpec.atkMult * eMorSpec.defTakenMult;
+      const eBase = fortMult * (effMode === 'cmd_hold_pass' ? 0.6 : 1) * eMorSpec.atkMult * pMorSpec.defTakenMult;
+      const pPower = (pp.normal + pp.flank) * pBase;
+      const ePower = (ep.normal + ep.flank) * eBase;
+      const minELoss = (c.crossingMod ?? 1.0) < 0.5 ? 0 : 1;
+      const outgoing = (attack, raw) => {
+        const sum = attack.normal + attack.flank;
+        return sum ? [raw * attack.normal / sum, raw * attack.flank / sum] : [0, 0];
+      };
+      const eRawBase = pPower / (100 * fortMult);
+      const eRawRoll = eRawBase * (0.9 + this.sim.random() * 0.2);
+      const suppressSiegeChip = Boolean(c.isVillageAttack && eRawBase < 0.30 && (pPower * 2.5 < ePower));
+      const eRaw = minELoss > 0
+        ? (suppressSiegeChip ? eRawRoll : Math.max(minELoss, Math.round(eRawRoll)))
+        : Math.round(eRawRoll);
+      const pRaw = Math.max(1, Math.round(ePower / 100 * pCasMod * (0.9 + this.sim.random() * 0.2)));
+      const hitEnemy = this.resolveFormationDamage(ef.front, ef.back, ...outgoing(pp, eRaw));
+      const hitPlayer = this.resolveFormationDamage(pf.front, pf.back, ...outgoing(ep, pRaw));
+      c.frontDamageRemainder = hitPlayer.remF;
+      c.backDamageRemainder = hitPlayer.remB;
+      c.enemy.frontDamageRemainder = hitEnemy.remF;
+      c.enemy.backDamageRemainder = hitEnemy.remB;
+      const eLoss = hitEnemy.lossF + hitEnemy.lossB;
+      const pLoss = hitPlayer.lossF + hitPlayer.lossB;
+      const actualPLoss = Math.min(c.player.hp, pLoss);
+      const actualELoss = Math.min(c.enemy.hp, eLoss);
+      c.totalPlayerKIA = (c.totalPlayerKIA || 0) + actualPLoss;
+      c.totalEnemyKIA = (c.totalEnemyKIA || 0) + actualELoss;
+
+      let pReserveMorDrop = 0;
+      if (resPlayerHp > 0) {
+        c.playerReserveMoraleRem = (c.playerReserveMoraleRem || 0) + 1.5;
+        pReserveMorDrop = Math.floor(c.playerReserveMoraleRem);
+        c.playerReserveMoraleRem -= pReserveMorDrop;
+      }
+      let eReserveMorDrop = 0;
+      if (resEnemyHp > 0) {
+        c.enemyReserveMoraleRem = (c.enemyReserveMoraleRem || 0) + 1.5;
+        eReserveMorDrop = Math.floor(c.enemyReserveMoraleRem);
+        c.enemyReserveMoraleRem -= eReserveMorDrop;
+      }
+
+      c.enemy.hp = Math.max(0, c.enemy.hp - eLoss);
+      c.player.hp = Math.max(0, c.player.hp - pLoss);
+      const baseMoraleLoss = Math.round(eLoss * 1.4 + eMorHit);
+      const moraleLoss = Math.max(baseMoraleLoss, roamingBandits && regularFront >= 5 && eLoss > 0 ? 2 : 0);
+      const remainingMorale = c.enemy.morale - moraleLoss - eReserveMorDrop - banditMoraleShock - Math.min(width, pf.back.hp) * 0.25;
+      c.enemy.morale = Math.max(0, roamingBandits ? Number(remainingMorale.toFixed(2)) : remainingMorale);
+      c.player.morale = Math.max(0, c.player.morale - Math.round(pLoss * 1.2) - pReserveMorDrop - Math.min(width, ef.back.hp) * 0.25);
+
+      this._applyFormationCasualties(c, 'player', pf, hitPlayer.lossF, hitPlayer.lossB);
+      this._applyFormationCasualties(c, 'enemy', ef, hitEnemy.lossF, hitEnemy.lossB);
+
+      // V7.1 0 士气溃散追击重损（防止零士气无损白嫖撤离）
+      if (c.player.morale <= 0 && c.player.hp > 0) {
+        const pursuitP = Math.min(c.player.hp, Math.max(2, Math.round(Math.max(ePower * 1.45 / 100, c.player.hp * 0.22) * ep.pursuit)));
+        this._applyFormationPursuit(c, 'player', pursuitP);
+        c.totalPlayerKIA = (c.totalPlayerKIA || 0) + pursuitP;
+        c.logs.unshift(`【溃散追击】我军士气溃尽（×1.45 承伤），溃逃遭追斩 ${pursuitP} 人！`);
+      }
+      if (c.enemy.morale <= 0 && c.enemy.hp > 0) {
+        const pursuitE = Math.min(c.enemy.hp, Math.max(2, Math.round(Math.max((pPower * 1.45) / (100 * fortMult), c.enemy.hp * 0.22) * pp.pursuit)));
+        this._applyFormationPursuit(c, 'enemy', pursuitE);
+        c.totalEnemyKIA = (c.totalEnemyKIA || 0) + pursuitE;
+        c.logs.unshift(`【趁胜追击】敌军士气归零溃散（×1.45 承伤），我军追歼 ${pursuitE} 人！`);
+      }
+      this.syncMobilizedLabor();
+
+      const resNote = resPlayerHp > 0 ? `（宽${width}·后备${resPlayerHp}人焦躁士气-1.5/日）` : '';
+      c.logs.unshift(`第 ${c.day} 日交锋（${pMorSpec.label} 攻×${pMorSpec.atkMult}）：歼敌 ${actualELoss} 人，我阵亡 ${actualPLoss} 人（孤寡 ${this.sim.casualtyFifths || 0}/5）${resNote}。`);
+      const hasLordInBattle = (c.playerUnits || []).some((u) => {
+        const act = this.actors.find((a) => a.id === u.id);
+        const lid = u.leaderId ?? act?.leaderId ?? null;
+        return lid === 'leader_lord';
+      });
+      if (hasLordInBattle && pLoss >= 2 && (this.sim.totalDays - (this.sim.flags?.pendingLordCombatInjuryDay ?? -999)) > 30) {
+        const injProb = pLoss >= 3 ? 0.25 : 0.14;
+        if (this.sim.random() < injProb) {
+          this.sim.flags.pendingLordCombatInjuryDay = this.sim.totalDays;
+          c.logs.unshift(`第 ${c.day} 日战急：流矢擦伤家主肩甲，须防创口发热！`);
+        }
+      }
+      if (c.logs.length > 10) c.logs.length = 10;
+
+      for (const k of Object.keys(c.cooldowns)) {
+        if (c.cooldowns[k] > 0) c.cooldowns[k] -= 1;
+      }
+      if (c.campaignId && !this.combats.includes(c)) return;
+      c.activeCmd = null;
+      c.day += 1;
+
+      const playerDead = c.player.hp <= 0 || c.player.morale <= 0;
+      const enemyDead = c.enemy.hp <= 0 || c.enemy.morale <= 0;
+
+      if (playerDead && enemyDead) {
+        this._concludeCombat(c, 'mutual_wipe');
+      } else if (enemyDead) {
+        this._concludeCombat(c, 'win');
+      } else if (playerDead) {
+        this._concludeCombat(c, 'lose');
+      }
+    }
+
+    _awardRoamingBanditCaptives(defeatedMen) {
+      const raw = Math.floor(Math.max(0, Math.round(Number(defeatedMen) || 0)) / 5);
+      if (raw <= 0) return { raw: 0, mainAdded: 0, vassalTransfers: [], captiveAdded: 0, summary: '' };
+      const res = this.sim.addCaptiveSerfsWithOverflow(raw);
+      const parts = [];
+      if (res.mainAdded > 0) parts.push(`主邑隶农 +${res.mainAdded} 户`);
+      for (const vt of res.vassalTransfers) parts.push(`超限拨属邑【${vt.name}】+${vt.count} 户`);
+      if (res.captiveAdded > 0) parts.push(`余 ${res.captiveAdded} 户编入待售俘奴（可经商队出货贩卖）`);
+      return { ...res, summary: parts.length ? `俘获游匪编口：${parts.join('、')}` : '' };
+    }
+
+    _concludeCombat(c, outcome) {
+      this.sim.warLedger?.finishBattle(c, outcome);
+      this.combats = (this.combats || []).filter((x) => x.id !== c.id);
+      if (this.focusedCombatId === c.id) {
+        this.focusedCombatId = this.combats[0]?.id || null;
+        if (!this.focusedCombatId) this.combatDrawerOpen = false;
+      }
+
+      if (c.historicalWarId) {
+        for (const side of ['player', 'enemy']) {
+          this._formationStats(c, side);
+          for (const unit of c[side + 'Units']) {
+            const actor = this.actors.find((item) => item.id === unit.id);
+            if (!actor) continue;
+            if (actor.role === 'village_defender' || unit.liveHp <= 0) this._removeActor(actor.id);
+            else {
+              actor.hp = unit.liveHp;
+              if (actor.unitKey !== 'unit_archer') actor.archerCount = unit.liveArchers || 0;
+              actor.morale = Math.max(20, c[side].morale);
+              actor.deployedInCombatId = null;
+            }
+          }
+        }
+        this.sim.warLedger?.finishHistoricalCombat(c, outcome);
+        this.syncMobilizedLabor();
+        return;
+      }
+
+      const campaign = this._campaignFor(c.campaignId);
+      const sponsor = this._campaignSponsor(campaign);
+
+      const enemyActors = (c.enemyUnits && c.enemyUnits.length > 0) ? c.enemyUnits : [{ id: c.enemy.id }];
+
+      if (outcome === 'mutual_wipe') {
+        this._distributeCombatUnitsAfterEnd(c, false);
+        for (const eu of enemyActors) this._removeActor(eu.id);
+        if (c.isVillageAttack && c.targetSettlement) {
+          c.targetSettlement.preSiegeHouseholds = null;
+          const tsId = c.targetSettlement.id;
+          // 攻城未克而两败俱伤：仅清理参战双方与本战临时守村乡勇，严禁借此清剿城邑大阵营巡防部队
+          this._removeActorsWhere((a) => a.role === 'village_defender' && (a.homeSettlementId === tsId || a.ownerVillageId === tsId));
+          if (this.sim.isSettlementBelowCollapseThreshold(c.targetSettlement)) {
+            this._checkSettlementCollapse(tsId, '攻防惨烈丁口散尽成墟');
+          }
+        }
+        this.syncMobilizedLabor();
+        if (campaign) this._endCampaignOrders('联军未能攻克目标。', campaign);
+        if (!sponsor) this.sim.stability = Math.max(0, this.sim.stability - 6);
+        this.sim.pushEvent(`【两败俱伤】${c.player.name}与${c.enemy.name}拼杀俱溃${sponsor ? '。' : '，稳定度 -6！'}`);
+        return;
+      }
+
+      if (outcome === 'win') {
+        const survivingActor = this.actors.find((a) => a.id === c.enemy.id);
+        const origin = survivingActor ? this.sim.settlementById.get(survivingActor.homeSettlementId || survivingActor.sourceSettlementId || survivingActor.ownerVillageId) : null;
+        this.sim.recordNpcBattleLoss(c.targetSettlement || origin || this._getDiplomaticAggressor(survivingActor));
+        if (!sponsor) this.sim.flags.hasWonBattle = true;
+        this._distributeCombatUnitsAfterEnd(c, true);
+        let defeatedBanditRaider = c.enemy.role === 'bandit_raider';
+        const capturedLoot = { grain: 0, wealth: 0 };
+        let defeatedRoamingBandit = false;
+        let defeatedRoamingBanditMen = 0;
+        let defeatedNomadRaider = c.enemy.role === 'nomad_raider';
+        let defeatedNomadCampId = c.enemy.sourceCampId || null;
+        let clearedQuanrongCamp = false;
+        const defeatedRoyalRaiders = [];
+        for (const eu of enemyActors) {
+          const eAct = this.actors.find((a) => a.id === eu.id);
+          if (eAct && eAct.role === 'bandit_raider') defeatedBanditRaider = true;
+          if (eAct?.role === 'roaming_bandit') {
+            defeatedRoamingBandit = true;
+            defeatedRoamingBanditMen += Math.max(0, Math.round(eu.contributeHp || eAct.maxHp || eAct.hp || 0));
+            capturedLoot.grain += eAct.carryingLoot.grain;
+            capturedLoot.wealth += eAct.carryingLoot.wealth;
+          }
+          if (eAct && eAct.role === 'nomad_raider') {
+            defeatedNomadRaider = true;
+            if (!defeatedNomadCampId && eAct.sourceCampId) defeatedNomadCampId = eAct.sourceCampId;
+            if (eAct.nomadState === 'guarding') clearedQuanrongCamp = true;
+            if (eAct.royalRaid) defeatedRoyalRaiders.push(eAct.id);
+          }
+          this._removeActor(eu.id);
+        }
+        for (const id of defeatedRoyalRaiders) this.sim._onRoyalRaidEnded?.(id, true);
+
+        if (c.isVillageAttack && c.targetSettlement) {
+          const ts = c.targetSettlement;
+          if (campaign && (campaign.phase !== 'siege' || this._campaignTarget(campaign) !== ts)) {
+            ts.preSiegeHouseholds = null;
+            this._endCampaignOrders('战果已失效。', campaign);
+            this.syncMobilizedLabor();
+            return;
+          }
+          const isOrigCap = this.sim.isOriginalMajorCapital(ts);
+          const isOrigMajor = isOrigCap || this.sim.isOriginalMajorTown(ts);
+          // 破寨瞬间先清剿本村残余溃散守军与在途巡边猎户；仅原城/镇易主时清除对应阵营野战巡防
+          this.purgeSettlementFormerUnits(ts.id, { purgeFaction: isOrigMajor });
+          if (sponsor && this.sim.isDirectPlayerSubject(sponsor)) {
+            ts.preSiegeHouseholds = null;
+            this._payCampaignBounty(c);
+            const result = this.sim.resolveConquestChoice(ts.id, 'subvassal', { parentId: sponsor.id, autonomous: true });
+            if (!result.ok) {
+              const defender = this.sim.ensureSettlementStock(ts);
+              const winner = this.sim.ensureSettlementStock(sponsor);
+              const gained = {};
+              for (const key of ['grain', 'wealth', 'salt']) {
+                gained[key] = Math.floor((defender[key] || 0) * 0.35);
+                defender[key] -= gained[key];
+                winner[key] += gained[key];
+              }
+              this.sim.pushEvent(`【属邑自主战果】${sponsor.name}从${ts.name}缴得 ${gained.grain} 粮、${gained.wealth} 财、${gained.salt} 盐。`);
+            }
+            this._endCampaignOrders('发起邑已结算战果。', campaign);
+            this.syncMobilizedLabor();
+            return;
+          }
+          if (campaign?.sponsorId) {
+            this._endCampaignOrders('发起邑已易主，联军返乡。', campaign);
+            this.syncMobilizedLabor();
+            return;
+          }
+          if (!ts.scoutReportedToTown) {
+            this.sim.flags.hasSilentAnnex = true;
+          }
+          if (isOrigCap) {
+            ts.preSiegeHouseholds = null;
+            if (campaign) this._payCampaignBounty(c);
+            const capRes = this.sim.conquerJieyiCapital();
+            if (campaign) this._holdCampaignForOrders(campaign, ts.anchor_id);
+            this.pendingMajorVictory = {
+              settlement: ts,
+              prestigeNet: capRes.prestigeNet || 0,
+              saltGain: capRes.saltGain || 80,
+              wealthGain: capRes.wealthGain || 180,
+              grainGain: capRes.grainGain || 220,
+            };
+            this.sim.speed = 0;
+            this.audio?.play('found');
+          } else {
+            // V6.3 / V7.3：攻克聚落后记录战前/战损/现存户数并自动暂停弹出处置弹窗
+            const preSiegeHh = Number.isFinite(c.preSiegeHouseholds)
+              ? c.preSiegeHouseholds
+              : (Number.isFinite(ts.preSiegeHouseholds) ? ts.preSiegeHouseholds : Math.max(0, Math.round(Number(ts.households) || 0)));
+            const survivingHh = Math.max(0, Math.round(Number(ts.households) || 0));
+            const siegeLostHh = Math.max(0, preSiegeHh - survivingHh);
+            if (campaign) {
+              this._payCampaignBounty(c);
+              campaign.phase = 'disposition';
+            }
+            this.pendingConquest = {
+              campaignId: campaign?.id || null,
+              settlement: ts,
+              preSiegeHouseholds: preSiegeHh,
+              siegeLostHouseholds: siegeLostHh,
+              survivingHouseholds: survivingHh,
+            };
+            this.sim.speed = 0;
+            this.sim.pushEvent(`【攻克【${ts.name}】 · 请择处置】守军已溃散归降（战前 ${preSiegeHh} 户 · 战损 -${siegeLostHh} 户 · 现存 ${survivingHh} 户）！请宗主在「纳为外姓附庸 / 破村掳口」间择一定夺！`);
+            this.audio?.play('found');
+          }
+        } else if (defeatedRoamingBandit) {
+          this.sim.resources.grain += capturedLoot.grain;
+          this.sim.resources.wealth += capturedLoot.wealth;
+          const capRes = this._awardRoamingBanditCaptives(defeatedRoamingBanditMen);
+          const capNote = capRes.summary ? `，${capRes.summary}` : '';
+          this.sim.pushEvent(`【剿灭游匪】缴回所掠粮 ${capturedLoot.grain}、财 ${capturedLoot.wealth}${capNote}。`);
+          if (capRes.raw > 0) this.sim.emitToast?.(`剿灭游匪俘获 ${capRes.raw} 户隶农！`);
+        } else if (defeatedBanditRaider) {
+          this.sim.resources.wealth += 45;
+          this.sim.applyPrestigeDelta(12, 'mid');
+          this.sim.adjustSettlementRelScore('cap_jieyi', 10);
+          this.sim.adjustSettlementRelScore('town_quwo', 10);
+          this.sim.banditBountyActive = false;
+          this.sim.emitToast?.('剿灭下山贼匪！获官府悬赏 +45 财货 · +12 威望 · +10 城镇好感！');
+          this.sim.pushEvent(`【剿匪领赏】我军于【${c.prov.name}】击破【${c.enemy.name}】！解邑与曲沃发下悬赏：+45 财货 · +12 威望 · 城镇好感 +10！`);
+          this.audio?.play('found');
+        } else if (defeatedNomadRaider) {
+          const nowDay = this.sim.totalDays || 1;
+          if (defeatedNomadCampId) {
+            const camp = (this.sim.nomadCamps || []).find((nc) => nc.id === defeatedNomadCampId);
+            if (camp) {
+              camp.suppressedUntilDay = Math.max(camp.suppressedUntilDay || 0, nowDay + 90);
+              if (clearedQuanrongCamp) {
+                camp.troops = 0;
+                camp.initialHostile = false;
+                camp.cleared = true;
+              } else if (!camp.cleared) {
+                camp.troops = Math.max(8, (camp.troops || 20) - Math.min(5, Math.max(1, (camp.troops || 20) - 8)));
+              }
+              if (camp.branch === 'quanrong') {
+                const copper = clearedQuanrongCamp ? 8 + 2 * camp.tier : 8;
+                this.sim.resources.copper += copper;
+                this.sim.pushEvent(`【缴获关西兵戈】自${camp.name}缴获战马与青铜兵戈，入公仓 ${copper} 铜铁。`);
+              }
+            }
+          }
+          const coopTowns = [];
+          for (const tId of ['cap_jieyi', 'town_quwo']) {
+            const fac = tId === 'cap_jieyi' ? 'jieyi' : 'quwo';
+            if (this.sim.isFactionHostile(fac)) continue;
+            const hasActivePurge = this.actors.some((u) => (
+              u.role === 'town_purge' && u.sourceSettlementId === tId && (!defeatedNomadCampId || u.targetCampId === defeatedNomadCampId)
+            ));
+            const fr = this.sim.townFrontierState?.[tId];
+            if (hasActivePurge || (fr && (fr.threat || 0) >= 1 && (!defeatedNomadCampId || !fr.offendingCampId || fr.offendingCampId === defeatedNomadCampId))) {
+              coopTowns.push(tId);
+              if (fr) fr.threat = Math.max(0, (fr.threat || 0) - 2);
+            }
+          }
+          if (coopTowns.length > 0) {
+            this.sim.resources.wealth += 30;
+            this.sim.applyPrestigeDelta(15, 'mid');
+            for (const tId of coopTowns) this.sim.adjustSettlementRelScore(tId, 10);
+            const tNames = coopTowns.map((id) => this.sim.settlementById.get(id)?.name || id).join('与');
+            this.sim.emitToast?.(`协剿狄骑有功！获${tNames}厚赏 +30 财 · +15 威望 · 好感 +10！`);
+            this.sim.pushEvent(`【协剿获赏】我军配合【${tNames}】截杀【${c.enemy.name}】！获赏 +30 财货 · +15 威望 · ${tNames}好感 +10！`);
+          } else {
+            this.sim.resources.wealth += 25;
+            this.sim.applyPrestigeDelta(15, 'mid');
+            this.sim.pushEvent(`【破狄夺马】我军于【${c.prov.name}】截破【${c.enemy.name}】！缴获 +25 财货，威望上升！`);
+          }
+          this.audio?.play('found');
+        } else {
+          this.sim.applyPrestigeDelta(20, 'mid');
+          this.sim.resources.grain += 35;
+          this.sim.pushEvent(`【战报大捷】我军于 ${c.prov.name} 击退 ${c.enemy.name}！获粮 +35，威望上升。`);
+          this.audio?.play('found');
+        }
+        this.syncMobilizedLabor();
+        return;
+      }
+
+      if (outcome === 'lose') {
+        this._distributeCombatUnitsAfterEnd(c, false);
+        this._distributeEnemyUnitsAfterEnd(c);
+        this.syncMobilizedLabor();
+        if (c.isVillageAttack && c.targetSettlement) {
+          c.targetSettlement.preSiegeHouseholds = null;
+          if (this.sim.isSettlementBelowCollapseThreshold(c.targetSettlement)) {
+            this._checkSettlementCollapse(c.targetSettlement.id, '守军死战减员过半村落瓦解');
+          }
+        }
+        if (campaign) this._endCampaignOrders('联军未能攻克目标。', campaign);
+        if (!sponsor) this.sim.stability = Math.max(0, this.sim.stability - 8);
+        this.sim.pushEvent(sponsor ? '【乡勇溃散】属邑部队战力不支，溃回村中。' : '【乡勇溃散】部队战力不支溃回村中，稳定度 -8！');
+      }
+    }
+
+    _serializeSingleCombat(c) {
+      if (!c) return null;
+      return {
+        id: c.id || null,
+        day: c.day,
+        startedTotalDay: c.startedTotalDay || 1,
+        provId: c.prov?.id || null,
+        combatWidth: c.combatWidth || 50,
+        playerId: c.player?.id || null,
+        enemyId: c.enemy?.id || null,
+        playerUnits: JSON.parse(JSON.stringify(c.playerUnits || [])),
+        enemyUnits: JSON.parse(JSON.stringify(c.enemyUnits || [])),
+        reinforcedUnitIds: [...(c.reinforcedUnitIds || [])],
+        stance: c.stance || 'steady',
+        playerReserveMoraleRem: c.playerReserveMoraleRem || 0,
+        enemyReserveMoraleRem: c.enemyReserveMoraleRem || 0,
+        frontDamageRemainder: c.frontDamageRemainder || 0,
+        backDamageRemainder: c.backDamageRemainder || 0,
+        enemyFrontDamageRemainder: c.enemy.frontDamageRemainder || 0,
+        enemyBackDamageRemainder: c.enemy.backDamageRemainder || 0,
+        ambushTriggered: Boolean(c.ambushTriggered),
+        surpriseTriggered: Boolean(c.surpriseTriggered),
+        isVillageAttack: Boolean(c.isVillageAttack),
+        historicalWarId: c.historicalWarId || null,
+        campaignId: c.campaignId || null,
+        targetSettlementId: c.targetSettlement?.id || null,
+        preSiegeHouseholds: Number.isFinite(c.preSiegeHouseholds) ? c.preSiegeHouseholds : null,
+        crossingMod: c.crossingMod ?? 1.0,
+        crossingType: c.crossingType || null,
+        crossingNote: c.crossingNote || '',
+        totalPlayerKIA: c.totalPlayerKIA || 0,
+        totalEnemyKIA: c.totalEnemyKIA || 0,
+        activeCmd: c.activeCmd || null,
+        cooldowns: { ...(c.cooldowns || {}) },
+        logs: [...(c.logs || [])],
+      };
+    }
+
+    _restoreSingleCombat(cs, idx = 0) {
+      if (!cs || !cs.playerId || !cs.enemyId) return null;
+      const player = this.actors.find((a) => a.id === cs.playerId && (a.hp ?? 0) > 0);
+      const enemy = this.actors.find((a) => a.id === cs.enemyId && (a.hp ?? 0) > 0);
+      const prov = cs.provId ? this.sim.provById.get(cs.provId) : null;
+      if (!player || !enemy || !prov) return null;
+      const tRow = this.sim.keyIndex[prov.combat_terrain_key] || this.sim.keyIndex.terr_plains;
+      const targetSettlement = cs.targetSettlementId ? (this.sim.settlementById.get(cs.targetSettlementId) || null) : null;
+      const id = cs.id || `cb_${++this._combatSeq}`;
+      return this._bindCombatDamageRemainders({
+        id,
+        day: cs.day || 1,
+        startedTotalDay: cs.startedTotalDay || 1,
+        prov,
+        historicalWarId: cs.historicalWarId || null,
+        campaignId: cs.campaignId || null,
+        tRow,
+        combatWidth: cs.combatWidth || this.getCombatTerrainWidth(prov),
+        player,
+        enemy,
+        playerUnits: Array.isArray(cs.playerUnits) && cs.playerUnits.length > 0
+          ? JSON.parse(JSON.stringify(cs.playerUnits))
+          : [{ id: player.id, name: player.name, contributeHp: player.hp, origMaxHp: player.maxHp || player.hp, isPrimary: true }],
+        enemyUnits: Array.isArray(cs.enemyUnits) && cs.enemyUnits.length > 0
+          ? JSON.parse(JSON.stringify(cs.enemyUnits))
+          : [{ id: enemy.id, name: enemy.name, contributeHp: enemy.hp, origMaxHp: enemy.maxHp || enemy.hp, isPrimary: true }],
+        reinforcedUnitIds: Array.isArray(cs.reinforcedUnitIds) ? [...cs.reinforcedUnitIds] : [player.id, enemy.id],
+        stance: cs.stance || 'steady',
+        playerReserveMoraleRem: cs.playerReserveMoraleRem || 0,
+        enemyReserveMoraleRem: cs.enemyReserveMoraleRem || 0,
+        ambushTriggered: Boolean(cs.ambushTriggered),
+        surpriseTriggered: Boolean(cs.surpriseTriggered),
+        isVillageAttack: Boolean(cs.isVillageAttack),
+        targetSettlement,
+        preSiegeHouseholds: Number.isFinite(cs.preSiegeHouseholds) ? cs.preSiegeHouseholds : (Number.isFinite(targetSettlement?.preSiegeHouseholds) ? targetSettlement.preSiegeHouseholds : null),
+        crossingMod: cs.crossingMod ?? 1.0,
+        crossingType: cs.crossingType || null,
+        crossingNote: cs.crossingNote || '',
+        totalPlayerKIA: cs.totalPlayerKIA || 0,
+        totalEnemyKIA: cs.totalEnemyKIA || 0,
+        activeCmd: cs.activeCmd || null,
+        cooldowns: { ...(cs.cooldowns || {}) },
+        logs: [...(cs.logs || [])],
+      }, cs);
+    }
+
+    exportActorsState() {
+      const firstCombat = this.combats && this.combats.length > 0 ? this.combats[0] : null;
+      const extraCombats = this.combats && this.combats.length > 1 ? this.combats.slice(1) : [];
+      const th = this.pendingThreat;
+      const pev = this.pendingProtectorEvent;
+      const pq = this.pendingConquest;
+      const pmv = this.pendingMajorVictory;
+      return {
+        geoVersion: this.sim?.meta?.geoVersion || 'v9_true_geo',
+        expansionActorsInitialized: true,
+        selectedActorId: this.selectedActorId,
+        activeCommanderId: this.activeCommanderId || 'cmd_1',
+        selectedCommanderId: this.selectedCommanderId ?? null,
+        selectedCorpsId: this.selectedCorpsId ?? null,
+        activeCorpsId: this.activeCorpsId || 'corps_levy_1',
+        corpsLeaders: { ...(this.corpsLeaders || {}) },
+        focusedCombatId: this.focusedCombatId || null,
+        campaignSeq: this._campaignSeq,
+        lastBorderAlertToastDay: this.lastBorderAlertToastDay ?? -100,
+        campaign: this.campaign ? JSON.parse(JSON.stringify(this.campaign)) : null,
+        autonomousCampaign: this.autonomousCampaign ? JSON.parse(JSON.stringify(this.autonomousCampaign)) : null,
+        townPatrolRecovery: { ...(this.townPatrolRecovery || {}) },
+        banditPurgeUntil: { ...this.banditPurgeUntil },
+        combatSeq: this._combatSeq || 0,
+        commanders: JSON.parse(JSON.stringify(this.commanders || [])),
+        actors: JSON.parse(JSON.stringify(this.actors)),
+        autoCaravanRestUntil: [...(this.autoCaravanRestUntil || [])],
+        autoTradeStats: JSON.parse(JSON.stringify(this.autoTradeStats || { completedTrips: 0, totalGainByKey: {} })),
+        autoTradeStatus: JSON.parse(JSON.stringify(this.autoTradeStatus || {})),
+        combatState: firstCombat ? this._serializeSingleCombat(firstCombat) : null,
+        extraCombatsState: extraCombats.map((cb) => this._serializeSingleCombat(cb)).filter(Boolean),
+        pendingThreatState: th ? {
+          settlementId: th.settlement?.id || null,
+          enemyId: th.enemy?.id || null,
+          dist: th.dist ?? 1,
+          provId: th.prov?.id || null,
+        } : null,
+        pendingProtectorState: pev ? {
+          settlementId: pev.settlement?.id || null,
+          bribeWealth: pev.bribeWealth || 50,
+        } : null,
+        pendingConquestState: pq ? {
+          campaignId: pq.campaignId || null,
+          settlementId: pq.settlement?.id || null,
+          preSiegeHouseholds: Number.isFinite(pq.preSiegeHouseholds) ? pq.preSiegeHouseholds : null,
+          siegeLostHouseholds: Number.isFinite(pq.siegeLostHouseholds) ? pq.siegeLostHouseholds : null,
+          survivingHouseholds: Number.isFinite(pq.survivingHouseholds) ? pq.survivingHouseholds : null,
+        } : null,
+        pendingMajorVictoryState: pmv ? {
+          settlementId: pmv.settlement?.id || 'cap_jieyi',
+          prestigeNet: pmv.prestigeNet || 0,
+          saltGain: pmv.saltGain || 80,
+          wealthGain: pmv.wealthGain || 180,
+          grainGain: pmv.grainGain || 220,
+        } : null,
+      };
+    }
+
+    importActorsState(saved) {
+      if (!saved || typeof saved !== 'object' || !Array.isArray(saved.actors)) return false;
+      const migInfo = this.sim?._lastGeoMigrationInfo;
+      const targetGeo = this.sim?.meta?.geoVersion || null;
+      const isLegacyGeoMigration = Boolean(migInfo?.active && targetGeo && saved.geoVersion !== targetGeo);
+      const actorIds = new Set();
+      for (const a of saved.actors) {
+        if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !a.id) return false;
+        if (!isLegacyGeoMigration && !this.sim.provById.has(a.provId)) return false;
+        if (a.path !== undefined) {
+          if (!Array.isArray(a.path)) return false;
+          if (!isLegacyGeoMigration) {
+            for (const pid of a.path) {
+              if (!this.sim.provById.has(pid)) return false;
+            }
+          }
+        }
+        actorIds.add(a.id);
+      }
+
+      const rawCombats = [];
+      if (Array.isArray(saved.combatsState)) {
+        rawCombats.push(...saved.combatsState);
+      } else {
+        if (saved.combatState) rawCombats.push(saved.combatState);
+        if (Array.isArray(saved.extraCombatsState)) rawCombats.push(...saved.extraCombatsState);
+      }
+      if (!isLegacyGeoMigration) {
+        for (const cs of rawCombats) {
+          if (typeof cs !== 'object' || !cs.provId || !this.sim.provById.has(cs.provId)) return false;
+          if (!actorIds.has(cs.playerId) || !actorIds.has(cs.enemyId)) return false;
+          if (cs.targetSettlementId && !this.sim.settlementById.has(cs.targetSettlementId)) return false;
+        }
+      }
+
+      if (!isLegacyGeoMigration && saved.pendingThreatState) {
+        const pt = saved.pendingThreatState;
+        if (typeof pt !== 'object') return false;
+        if (pt.provId !== undefined && pt.provId !== null && !this.sim.provById.has(pt.provId)) return false;
+        if (pt.settlementId && !this.sim.settlementById.has(pt.settlementId)) return false;
+        if (pt.enemyId && !actorIds.has(pt.enemyId)) return false;
+      }
+      if (saved.pendingProtectorState?.settlementId && !this.sim.settlementById.has(saved.pendingProtectorState.settlementId)) {
+        return false;
+      }
+      if (saved.pendingConquestState?.settlementId && !this.sim.settlementById.has(saved.pendingConquestState.settlementId)) {
+        return false;
+      }
+      if (saved.pendingMajorVictoryState?.settlementId && !this.sim.settlementById.has(saved.pendingMajorVictoryState.settlementId)) {
+        return false;
+      }
+
+      if (!isLegacyGeoMigration && !this._validateCampaignSave(saved, actorIds, rawCombats)) return false;
+      this._campaignSeq = saved.campaignSeq || 0;
+      this.lastBorderAlertToastDay = saved.lastBorderAlertToastDay ?? -100;
+      this.campaign = (!isLegacyGeoMigration && saved.campaign) ? JSON.parse(JSON.stringify(saved.campaign)) : null;
+      this.autonomousCampaign = (!isLegacyGeoMigration && saved.autonomousCampaign) ? JSON.parse(JSON.stringify(saved.autonomousCampaign)) : null;
+      this.townPatrolRecovery = (saved.townPatrolRecovery && typeof saved.townPatrolRecovery === 'object' && !Array.isArray(saved.townPatrolRecovery))
+        ? { ...saved.townPatrolRecovery }
+        : {};
+      this.banditPurgeUntil = { ...(saved.banditPurgeUntil || {}) };
+      this.actors = JSON.parse(JSON.stringify(saved.actors));
+      if (isLegacyGeoMigration) {
+        const fallbackPid = this.sim.settlementById.get(this.sim.playerSettlementId)?.anchor_id
+          || this.sim.settlementById.get('cap_jieyi')?.anchor_id
+          || 1;
+        for (const a of this.actors) {
+          a.path = [];
+          a.stepProgress = 0;
+          let mappedPid = null;
+          if (a.sourceCampId && migInfo.campAnchors?.has(a.sourceCampId)) {
+            mappedPid = migInfo.campAnchors.get(a.sourceCampId);
+          } else if ((a.homeSettlementId || a.sourceSettlementId) && migInfo.settlementAnchors?.has(a.homeSettlementId || a.sourceSettlementId)) {
+            mappedPid = migInfo.settlementAnchors.get(a.homeSettlementId || a.sourceSettlementId);
+          } else if (a.faction === 'player' && this.sim.playerSettlementId) {
+            mappedPid = this.sim.settlementById.get(this.sim.playerSettlementId)?.anchor_id || fallbackPid;
+          } else if (migInfo.oldToNewTile?.has(a.provId)) {
+            mappedPid = migInfo.oldToNewTile.get(a.provId);
+          }
+          if (!mappedPid || !this.sim.provById.get(mappedPid)?.passable) {
+            mappedPid = fallbackPid;
+          }
+          a.provId = mappedPid;
+          if (Array.isArray(a.patrolTargets)) {
+            const remappedTargets = a.patrolTargets
+              .map((tid) => migInfo.oldToNewTile?.get(tid) || (this.sim.provById.get(tid)?.passable ? tid : null))
+              .filter(Boolean);
+            a.patrolTargets = remappedTargets.length >= 2 ? [...new Set(remappedTargets)] : [mappedPid];
+            a.patrolIdx = 0;
+          }
+        }
+      }
+      this.selectedActorId = (saved.selectedActorId && this.actors.some((a) => a.id === saved.selectedActorId))
+        ? saved.selectedActorId
+        : null;
+      if (Array.isArray(saved.commanders) && saved.commanders.length >= 2) {
+        this.commanders = JSON.parse(JSON.stringify(saved.commanders));
+      } else {
+        this.commanders = [
+          { id: 'cmd_1', slot: 1, name: '家主亲领', title: '中军主将', icon: '⚔', unlocked: true, bonusAtk: 0.05 },
+          { id: 'cmd_2', slot: 2, name: '偏师副将', title: '偏师统领', icon: '🛡', unlocked: false, officerName: null, bonusSpeed: 0.08 },
+        ];
+      }
+      this.activeCommanderId = saved.activeCommanderId || 'cmd_1';
+      this.selectedCommanderId = saved.selectedCommanderId !== undefined ? saved.selectedCommanderId : null;
+      this.activeCorpsId = saved.activeCorpsId || 'corps_levy_1';
+      this.selectedCorpsId = saved.selectedCorpsId !== undefined ? saved.selectedCorpsId : null;
+      this.corpsLeaders = (saved.corpsLeaders && typeof saved.corpsLeaders === 'object' && !Array.isArray(saved.corpsLeaders))
+        ? { ...saved.corpsLeaders }
+        : {};
+      this.syncCommanders();
+
+      this.autoCaravanRestUntil = Array.isArray(saved.autoCaravanRestUntil) ? [...saved.autoCaravanRestUntil] : [];
+      this.autoTradeStats = saved.autoTradeStats
+        ? JSON.parse(JSON.stringify(saved.autoTradeStats))
+        : { completedTrips: 0, totalGainByKey: {} };
+      this.autoTradeStatus = (saved.autoTradeStatus && typeof saved.autoTradeStatus.text === 'string')
+        ? JSON.parse(JSON.stringify(saved.autoTradeStatus))
+        : { state: 'stopped', text: '行商未启用（0户）', activeCount: 0, targetCount: 0, restingCount: 0, standbyReason: '' };
+
+      this._combatSeq = isLegacyGeoMigration ? 0 : (saved.combatSeq || rawCombats.length || 0);
+      this.combats = [];
+      if (!isLegacyGeoMigration) {
+        for (let i = 0; i < rawCombats.length; i++) {
+          const restored = this._restoreSingleCombat(rawCombats[i], i);
+          if (restored) this.combats.push(restored);
+        }
+      }
+      this.focusedCombatId = (saved.focusedCombatId && this.combats.some((c) => c.id === saved.focusedCombatId))
+        ? saved.focusedCombatId
+        : (this.combats[0]?.id || null);
+      this.combatDrawerOpen = false;
+      this.newCombatStartedToday = false;
+      this.combatFloatTexts = [];
+      if (this.combats.length === 0) {
+        this._removeActorsWhere((a) => a.role === 'village_defender');
+      }
+
+      this.pendingThreat = null;
+      if (!isLegacyGeoMigration && saved.pendingThreatState && saved.pendingThreatState.enemyId) {
+        const pt = saved.pendingThreatState;
+        const settlement = pt.settlementId ? this.sim.settlementById.get(pt.settlementId) : null;
+        const enemy = this.actors.find((a) => a.id === pt.enemyId);
+        const prov = pt.provId ? this.sim.provById.get(pt.provId) : null;
+        if (settlement && enemy) {
+          this.pendingThreat = { settlement, enemy, dist: pt.dist ?? 1, prov };
+          this.sim.speed = 0;
+        }
+      }
+
+      this.pendingProtectorEvent = null;
+      if (saved.pendingProtectorState && saved.pendingProtectorState.settlementId) {
+        const pp = saved.pendingProtectorState;
+        const settlement = this.sim.settlementById.get(pp.settlementId);
+        if (settlement && !settlement.is_reserved_slot) {
+          this.pendingProtectorEvent = { settlement, bribeWealth: pp.bribeWealth || 50 };
+          this.sim.speed = 0;
+        }
+      }
+
+      this.pendingConquest = null;
+      if (saved.pendingConquestState && saved.pendingConquestState.settlementId) {
+        const pcq = saved.pendingConquestState;
+        const settlement = this.sim.settlementById.get(pcq.settlementId);
+        if (settlement && !settlement.is_reserved_slot) {
+          const curHh = Math.max(0, Math.round(Number(settlement.households) || 0));
+          const preHh = Number.isFinite(pcq.preSiegeHouseholds)
+            ? pcq.preSiegeHouseholds
+            : (Number.isFinite(settlement.preSiegeHouseholds) ? settlement.preSiegeHouseholds : curHh);
+          const survHh = Number.isFinite(pcq.survivingHouseholds) ? pcq.survivingHouseholds : curHh;
+          const lostHh = Number.isFinite(pcq.siegeLostHouseholds) ? pcq.siegeLostHouseholds : Math.max(0, preHh - survHh);
+          this.pendingConquest = {
+            settlement,
+            campaignId: pcq.campaignId || null,
+            preSiegeHouseholds: preHh,
+            siegeLostHouseholds: lostHh,
+            survivingHouseholds: survHh,
+          };
+          this.sim.speed = 0;
+        }
+      }
+
+      this.pendingMajorVictory = null;
+      if (saved.pendingMajorVictoryState && saved.pendingMajorVictoryState.settlementId) {
+        const pmv = saved.pendingMajorVictoryState;
+        const settlement = this.sim.settlementById.get(pmv.settlementId);
+        if (settlement) {
+          this.pendingMajorVictory = {
+            settlement,
+            prestigeNet: pmv.prestigeNet || 0,
+            saltGain: pmv.saltGain || 80,
+            wealthGain: pmv.wealthGain || 180,
+            grainGain: pmv.grainGain || 220,
+          };
+          this.sim.speed = 0;
+        }
+      }
+
+      this.syncPlayerReconUnits({ quiet: true });
+      this.syncMobilizedLabor();
+      for (const a of this.actors) {
+        if (a.id === 'ai_di_raider') {
+          a.name = '北岭游骑';
+          if (!a.sourceCampId) a.sourceCampId = 'camp_22';
+        }
+        if (a.faction === 'player' && a.role === 'player_army') {
+          a.corpsId = this._getDefaultCorpsIdForActor(a);
+          a.orderStatusText = this.getActorOrderMeta(a).statusText;
+        }
+      }
+      if (!saved.expansionActorsInitialized || isLegacyGeoMigration) this._ensureExpansionActorsOnce();
+      this._restoreRefugeeTerritories();
+      if (isLegacyGeoMigration) {
+        for (const a of this.actors) if (a.role === 'roaming_bandit') this._clearBanditOrder(a);
+      }
+      if (this.sim) this.sim._lastGeoMigrationInfo = null;
+      this.sim.refreshVisibility(this.actors, this.getPlayerCombatVisionProvince());
+      return true;
+    }
+  }
+
+  return { ActorsManager };
+})();

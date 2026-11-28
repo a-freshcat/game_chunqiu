@@ -1,0 +1,111 @@
+{
+  "atlas": "atlas_settlements_v6_2.png",
+  "width": 976,
+  "height": 792,
+  "sprites": {
+    "t1_village": {
+      "x": 74,
+      "y": 59,
+      "w": 96,
+      "h": 80,
+      "anchor_x": 48.0,
+      "anchor_y": 52.0
+    },
+    "t2_palisade_neu": {
+      "x": 308,
+      "y": 51,
+      "w": 116,
+      "h": 96,
+      "anchor_x": 58.0,
+      "anchor_y": 62.4
+    },
+    "t2_palisade_ply": {
+      "x": 552,
+      "y": 51,
+      "w": 116,
+      "h": 96,
+      "anchor_x": 58.0,
+      "anchor_y": 62.4
+    },
+    "t2_magnate": {
+      "x": 786,
+      "y": 42,
+      "w": 136,
+      "h": 114,
+      "anchor_x": 68.0,
+      "anchor_y": 74.1
+    },
+    "t2_magnate_ply": {
+      "x": 54,
+      "y": 240,
+      "w": 136,
+      "h": 114,
+      "anchor_x": 68.0,
+      "anchor_y": 74.1
+    },
+    "t3_town_quwo": {
+      "x": 282,
+      "y": 228,
+      "w": 168,
+      "h": 138,
+      "anchor_x": 84.0,
+      "anchor_y": 89.7
+    },
+    "t3_town_ply": {
+      "x": 526,
+      "y": 228,
+      "w": 168,
+      "h": 138,
+      "anchor_x": 84.0,
+      "anchor_y": 89.7
+    },
+    "t4_city_jieyi": {
+      "x": 742,
+      "y": 208,
+      "w": 224,
+      "h": 178,
+      "anchor_x": 112.0,
+      "anchor_y": 115.7
+    },
+    "t4_city_ply": {
+      "x": 10,
+      "y": 406,
+      "w": 224,
+      "h": 178,
+      "anchor_x": 112.0,
+      "anchor_y": 115.7
+    },
+    "bandit_camp": {
+      "x": 308,
+      "y": 447,
+      "w": 116,
+      "h": 96,
+      "anchor_x": 58.0,
+      "anchor_y": 62.4
+    },
+    "nomad_t1_band": {
+      "x": 566,
+      "y": 459,
+      "w": 88,
+      "h": 72,
+      "anchor_x": 44.0,
+      "anchor_y": 46.8
+    },
+    "nomad_t2_tribe": {
+      "x": 792,
+      "y": 444,
+      "w": 124,
+      "h": 102,
+      "anchor_x": 62.0,
+      "anchor_y": 66.3
+    },
+    "nomad_t3_great": {
+      "x": 38,
+      "y": 625,
+      "w": 168,
+      "h": 136,
+      "anchor_x": 84.0,
+      "anchor_y": 88.4
+    }
+  }
+}

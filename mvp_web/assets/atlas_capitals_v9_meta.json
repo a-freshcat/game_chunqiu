@@ -1,0 +1,68 @@
+{
+  "atlas": "atlas_capitals_v9.png",
+  "width": 1440,
+  "height": 1520,
+  "sprites": {
+    "t7_royal_zhou": {
+      "x": 40,
+      "y": 30,
+      "w": 640,
+      "h": 520,
+      "anchor_x": 320.0,
+      "anchor_y": 420,
+      "pixelRatio": 2
+    },
+    "t6_seat_cap_yi": {
+      "x": 804,
+      "y": 66,
+      "w": 552,
+      "h": 448,
+      "anchor_x": 276.0,
+      "anchor_y": 354,
+      "pixelRatio": 2,
+      "banner": [
+        296,
+        165
+      ]
+    },
+    "t6_capital_ply": {
+      "x": 84,
+      "y": 646,
+      "w": 552,
+      "h": 448,
+      "anchor_x": 276.0,
+      "anchor_y": 353,
+      "pixelRatio": 2,
+      "banner": [
+        346,
+        218
+      ]
+    },
+    "t5_city_jieyi": {
+      "x": 858,
+      "y": 714,
+      "w": 444,
+      "h": 312,
+      "anchor_x": 222.0,
+      "anchor_y": 228,
+      "pixelRatio": 2,
+      "banner": [
+        264,
+        132
+      ]
+    },
+    "t5_city_player": {
+      "x": 138,
+      "y": 1184,
+      "w": 444,
+      "h": 312,
+      "anchor_x": 222.0,
+      "anchor_y": 228,
+      "pixelRatio": 2,
+      "banner": [
+        195,
+        135
+      ]
+    }
+  }
+}

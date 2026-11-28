@@ -1,0 +1,1811 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111416">
+  <title>河东残鼎 V9.2 · 东周王畿与河西</title>
+  <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="data/balance_config_v5.js" defer></script>
+  <script src="data/provinces_v5_meta.js" defer></script>
+  <script src="data/provinces_v5_png.js" defer></script>
+  <script src="data/atlas_v5.js" defer></script>
+  <script src="data/events_v5_108.js" defer></script>
+  <script src="js/audio_sfx.js" defer></script>
+  <script src="js/sim_engine.js" defer></script>
+  <script src="js/actors_combat.js" defer></script>
+  <script src="js/events_engine.js" defer></script>
+  <script src="js/map_renderer.js" defer></script>
+  <script src="js/war_ledger.js" defer></script>
+  <script src="js/war_ledger_panel.js" defer></script>
+  <script src="js/ui_hud.js" defer></script>
+  <script src="js/prologue.js" defer></script>
+</head>
+<body>
+  <!-- ======================== 阶段 0：30 秒序幕与路线抉择 ======================== -->
+  <div id="prologue-shell" class="prologue-shell">
+    <header class="masthead">
+      <div class="wordmark">
+        <img class="crest-mini" src="assets/ui/hedong_crest.png" alt="" width="30" height="30">
+        <span>河东残鼎</span>
+      </div>
+      <div class="period">春秋 · 公元前 730—前 640 年 · V9.2 立体山河沙盘 · 桌面与网页双端同版</div>
+    </header>
+
+    <div class="player" id="player" data-view="cover">
+      <section class="reel" id="reel" aria-label="游戏序幕">
+        <div class="screen">
+          <video id="prologue-video" src="assets/hedong-prologue.mp4" preload="auto" playsinline aria-label="河东残鼎四幕序幕"></video>
+          <div class="chapter" id="chapter" hidden>
+            <span class="chapter-index" id="chapter-index"></span>
+            <span class="chapter-name" id="chapter-name"></span>
+          </div>
+          <div class="cover" id="cover">
+            <p class="cover-kicker"><span aria-hidden="true"></span> 春秋序幕 <span aria-hidden="true"></span></p>
+            <h1>河东残鼎</h1>
+            <p class="epigraph">一鼎一简，十三户残部沿途收拢旧民，共十五户入河东。</p>
+            <div class="cover-actions">
+              <button class="start" id="start-prologue" type="button"><span aria-hidden="true">▸</span> <span id="start-label">开启绘卷</span></button>
+              <button class="start secondary" id="skip-to-sandbox" type="button">跳过序幕 · 直入沙盘 ↠</button>
+            </div>
+          </div>
+        </div>
+        <div class="bamboo" id="captions" aria-live="polite" hidden>
+          <p id="caption-first"></p>
+          <p id="caption-second"></p>
+        </div>
+      </section>
+
+      <section class="setup-panel" id="setup-panel" hidden>
+        <div class="setup-grid">
+          <div class="setup-col">
+            <p class="kicker">其一 · 定立足之策</p>
+            <h2>宗火未灭，何以为继？</h2>
+            <p class="setup-note">随行十三户宗亲私属，沿途再拢二户流亡旧部，共 <b>15 户</b>（5 核心宗亲 + 4 远亲依附 + 6 私属隶农）入河东。开局民户力农、村外配猎户斥候，暂无常备大军。</p>
+            <div class="route-cards">
+              <button class="route-card active" type="button" data-route="farm">
+                <span class="rc-top"><b>垦荒复宗</b><kbd>1</kbd></span>
+                <span class="rc-sub">河谷/台地择水立界 · 目标：扎根晋南，立社筑城</span>
+                <span class="rc-meta">开局需择 <b>近水</b> 且距邻村疆界 <b>≥ 2 格</b> 空地立社。</span>
+              </button>
+              <button class="route-card" type="button" data-route="bandit">
+                <span class="rc-top"><b>占山成王</b><kbd>2</kbd></span>
+                <span class="rc-sub">入中左匪谷设寨 · 目标：据险截商，控四五聚落以号令</span>
+                <span class="rc-meta">中条深山隘口<b>禁绝战车</b>，须防【解邑】官道巡军与诸村猎户报信。</span>
+              </button>
+            </div>
+          </div>
+          <div class="setup-col">
+            <p class="kicker">其二 · 离乡仓促度（前 3 年初始配置）</p>
+            <h2>携囊何如？</h2>
+            <div class="diff-cards">
+              <button class="diff-card active" type="button" data-diff="easy">
+                <span class="rc-top"><b>选项 A · 略存余资</b><span>宽裕开局</span></span>
+                <span class="rc-meta" id="diff-desc-easy">公仓 500 粮 / 60 盐 / 120 财 · 平年盐价 2 粮/盐 · 半套青铜农具(+8%)</span>
+              </button>
+              <button class="diff-card" type="button" data-diff="hard">
+                <span class="rc-top"><b>选项 B · 仓皇避祸</b><span>硬核开局</span></span>
+                <span class="rc-meta" id="diff-desc-hard">公仓 350 粮 / 35 盐 / 60 财 · 平年盐价 3 粮/盐 · 纯木石农具(0%)</span>
+              </button>
+            </div>
+            <button class="enter-world-btn" id="enter-world" type="button">入主河东 · 踏勘立社 ▸</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <nav class="transport" id="transport" aria-label="序幕播放">
+      <div class="transport-start">
+        <button class="text-button playback" id="playback" type="button" aria-label="播放"><span id="play-icon" aria-hidden="true">▶</span></button>
+        <span class="time" id="clock">00:00 <span>/</span> 00:30</span>
+      </div>
+      <div class="timeline" aria-label="跳转幕次">
+        <button type="button" data-act="0"><span class="track"><span></span></span><span>失邑</span></button>
+        <button type="button" data-act="1"><span class="track"><span></span></span><span>流亡</span></button>
+        <button type="button" data-act="2"><span class="track"><span></span></span><span>望土</span></button>
+        <button type="button" data-act="3"><span class="track"><span></span></span><span>立命</span></button>
+      </div>
+      <div class="transport-end">
+        <button class="text-button audio-toggle" type="button" id="audio-toggle" aria-pressed="true">原声</button>
+        <button class="text-button skip" type="button" id="skip-prologue">跳至抉择 <span aria-hidden="true">↠</span></button>
+      </div>
+    </nav>
+  </div>
+
+  <!-- ======================== 阶段 1：P 社桌面端风格 · 河东 V5 沙盘 ======================== -->
+  <div id="game-shell" class="game-shell" hidden>
+    <!-- 顶部资源与时间控制 -->
+    <header class="hud-top">
+      <div class="hud-resources" id="hud-resources" aria-label="公仓国用">
+        <div class="res-plaque" tabindex="0" data-tip-key="grain" aria-describedby="res-tooltip">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2c2 2.5 2.5 5 0 7.5C5.5 7 6 4.5 8 2Zm-4 5c2.2 1.2 3.2 2.8 3 4.8C4.8 11.4 3.6 9.5 4 7Zm8 0c.4 2.5-.8 4.4-3 4.8-.2-2 .8-3.6 3-4.8ZM7.4 9.5h1.2V15H7.4z"/></svg>
+          <span class="res-k">粮</span>
+          <b id="res-grain">500</b>
+          <em class="res-delta" id="res-grain-delta">+0</em>
+        </div>
+        <div class="res-plaque" tabindex="0" data-tip-key="salt" aria-describedby="res-tooltip">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 13 6.5 11 13H5L3 6.5 8 2Zm0 2.2L5.2 6.8 6.3 11h3.4l1.1-4.2L8 4.2Z"/></svg>
+          <span class="res-k">盐</span>
+          <b id="res-salt">60</b>
+          <em class="res-delta neg" id="res-salt-delta">-7</em>
+        </div>
+        <div class="res-plaque" tabindex="0" data-tip-key="wealth" aria-describedby="res-tooltip">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="6.4" y="6.4" width="3.2" height="3.2"/></svg>
+          <span class="res-k">财</span>
+          <b id="res-wealth">120</b>
+        </div>
+        <div class="res-plaque" tabindex="0" data-tip-key="wood" aria-describedby="res-tooltip">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 10.5 10.5 2 14 5.5 5.5 14 2 10.5Zm7.2-5.3 1.6 1.6"/></svg>
+          <span class="res-k">木石</span>
+          <b id="res-wood">180</b>
+          <em class="res-delta pos" id="res-wood-delta">+14</em>
+        </div>
+        <button type="button" class="res-plaque res-btn res-plaque-jump" data-tip-key="stab" data-jump-tab="policy" data-jump-subtab="decrees" aria-describedby="res-tooltip" title="点击直达「礼政 · 国策」">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11M3.5 5.5h9M3.5 5.5 2 9.5h3l-1.5-4Zm9 0L11 9.5h3l-1.5-4ZM5 13h6"/></svg>
+          <span class="res-k">稳定</span>
+          <b id="res-stab">60</b>
+        </button>
+        <button type="button" class="res-plaque res-btn res-plaque-jump" data-tip-key="pres" data-jump-tab="policy" data-jump-subtab="decrees" aria-describedby="res-tooltip" title="点击直达「礼政 · 国策」">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="m8 1.8 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6Z"/></svg>
+          <span class="res-k">威望</span>
+          <b id="res-pres">15</b>
+        </button>
+        <div class="res-plaque" tabindex="0" data-tip-key="villages" aria-describedby="res-tooltip">
+          <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 14 7.5V14h-4.2v-3.8H6.2V14H2V7.5L8 2.5Z"/></svg>
+          <span class="res-k">在籍</span>
+          <b id="res-villages">0/150</b>
+        </div>
+        <button type="button" class="tool-pill res-more-btn" id="btn-res-more" aria-expanded="false" aria-controls="res-more-panel">更多 ▾</button>
+        <div class="res-more-panel" id="res-more-panel" role="group" aria-label="其他资源" hidden>
+          <div class="res-more-head">更多</div>
+          <div class="res-more-grid">
+            <button type="button" class="res-plaque res-btn res-plaque-jump" id="res-army-plaque" data-tip-key="army" data-jump-tab="policy" data-jump-subtab="draft" data-jump-target="act-raise-army" aria-describedby="res-tooltip" title="点击直达「礼政 · 征募」">
+              <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 3.8v4.2c0 3-2.1 5-5 6-2.9-1-5-3-5-6V3.8l5-2Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+              <span class="res-k">兵力</span>
+              <b id="res-army">
+                <span id="res-army-patrol" hidden>巡卫 <span id="res-army-patrol-count">0</span><span class="res-army-divider" aria-hidden="true"> · </span></span><span id="res-army-levy">征兵 0/7</span>
+              </b>
+            </button>
+            <button type="button" class="res-plaque res-btn res-plaque-jump" id="res-pop-plaque" data-tip-key="pop" data-jump-tab="govern" data-jump-subtab="labor" aria-describedby="res-tooltip" title="点击直达「治邑 · 人力」">
+              <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5a2.3 2.3 0 1 1 0 4.6 2.3 2.3 0 0 1 0-4.6Zm-4 10c0-2.1 1.8-3.6 4-3.6s4 1.5 4 3.6v1H4v-1Z"/></svg>
+              <span class="res-k">户籍</span>
+              <b id="res-pop">15/50</b>
+            </button>
+            <button type="button" class="res-plaque res-btn res-plaque-jump" id="res-tech-plaque" data-tip-key="tech" data-jump-tab="tech" data-jump-subtab="tree" aria-describedby="res-tooltip" title="点击直达「格物 · 科技」">
+              <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 2h5v1.6L9.4 5v2.4l3.5 5.2a1.2 1.2 0 0 1-1 1.9H4.1a1.2 1.2 0 0 1-1-1.9L6.6 7.4V5L5.5 3.6V2Z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+              <span class="res-k">科技</span>
+              <b id="res-tech-rate">+0/季</b>
+            </button>
+            <div class="res-plaque" tabindex="0" data-tip-key="copper" aria-describedby="res-tooltip">
+              <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10l-1.2 6H4.2L3 4Zm2 6.5 1 3.5h1.5l-.6-3.5m4.1 0-.6 3.5H10l1-3.5"/></svg>
+              <span class="res-k">铜</span>
+              <b id="res-copper">10</b>
+            </div>
+            <button type="button" class="res-plaque res-btn" id="res-vassals-plaque" data-tip-key="vassals" aria-describedby="res-tooltip" title="点击展开「辖下属邑总览」（外姓附庸 / 本氏宗亲分封）">
+              <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10v2H3zm2 3.5h6v5.5H5z"/></svg>
+              <span class="res-k">附庸</span>
+              <b><span id="res-vassals">0/1</span>·宗<span id="res-kin">0</span> ▾</b>
+            </button>
+          </div>
+        </div>
+        <!-- 属邑总览快捷浮窗 -->
+        <div class="vassals-popover" id="vassals-overview-popover" hidden>
+          <div class="vassals-pop-head">
+            <span>辖下属邑总览（点击跳转治理）</span>
+            <button class="tool-pill" id="vassals-pop-close" type="button" aria-label="关闭总览">✕</button>
+          </div>
+          <div class="npc-card campaign-status" id="vassals-campaign-status" hidden>
+            <div class="npc-subhead">会盟征讨</div><p class="hint-text" data-campaign-status></p>
+            <button class="npc-btn warn" type="button" data-campaign-cancel>撤回征讨令</button>
+            <button class="npc-btn gold" type="button" data-campaign-continue hidden>在地图选续征目标</button>
+          </div>
+          <button class="npc-btn gold" id="vassal-batch-open" type="button">批量征召</button>
+          <div id="vassals-overview-list" class="vassals-ov-list"></div>
+        </div>
+      </div>
+      <div class="res-tooltip" id="res-tooltip" role="tooltip" hidden></div>
+
+      <div class="hud-right-tools">
+        <div class="hud-toggles">
+          <button class="tool-pill" id="btn-locator-top" type="button" title="晋国、王畿与河西方舆">🌏 方舆</button>
+          <button class="tool-pill active" id="btn-bgm" type="button" aria-pressed="true" title="古琴编钟纯净背景音">琴音</button>
+          <button class="tool-pill active" id="btn-sfx" type="button" aria-pressed="true" title="击磬锣鼓交互音效">音效</button>
+          <button class="tool-pill active" id="btn-edge-scroll" type="button" aria-pressed="true" title="类 P 社窗口四边自动滚屏">滚屏</button>
+          <button class="tool-pill" id="btn-fullscreen" type="button" title="切换全屏桌面模式 [F11]">全屏</button>
+          <button class="tool-pill" id="btn-war-ledger" type="button" aria-controls="war-ledger-panel" aria-expanded="false">战争簿</button>
+          <button class="tool-pill" id="btn-settings" type="button" title="音量、滚屏与本地存档 [Esc]">⚙ 设置</button>
+          <button class="tool-pill" id="btn-help-top" type="button" title="快捷键与操作指南 [F1]">？</button>
+        </div>
+
+        <div class="clock-plaque">
+          <div class="clock-meta">
+            <span class="hud-year-bce" id="hud-year-bce">前 730 年</span>
+            <span class="hud-date" id="hud-date">第 1 年 · 春 · 第 1 日</span>
+            <span class="speed-pips" id="speed-pips" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          </div>
+          <div class="hud-clock">
+            <button class="spd-btn active" data-speed="0" type="button" title="空格键 [Space] 暂停/继续">暂停</button>
+            <button class="spd-btn" data-speed="0.5" type="button" title="0.5 倍速（半速）">0.5×</button>
+            <button class="spd-btn" data-speed="1" type="button" title="1 倍速 [1]">1×</button>
+            <button class="spd-btn" data-speed="2" type="button" title="2 倍速 [2]">2×</button>
+            <button class="spd-btn" data-speed="4" type="button" title="4 倍速 [3]">4×</button>
+            <button class="spd-btn secondary" id="btn-next-season" type="button" title="步进至下一季末结算">+1 季</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 全屏大地图画布 + 桌面级浮动青铜浮窗 -->
+    <main class="hud-main">
+      <div class="map-viewport" id="map-viewport">
+        <canvas id="world-canvas"></canvas>
+        <div class="game-toast" id="game-toast" hidden></div>
+        <button class="hud-restore-pill" id="btn-hud-restore" type="button" hidden title="恢复全部界面 [H]">👁 恢复界面 [H]</button>
+
+        <!-- 左上：行动指引条 + 历史大事件兆候与备战锦囊（默认折叠成 1 行） -->
+        <div class="top-left-stack">
+          <div class="map-banner" id="map-banner">
+            <div class="corner-ornament tl" aria-hidden="true"></div>
+            <div class="corner-ornament tr" aria-hidden="true"></div>
+            <div class="hud-brand">
+              <div class="crest-socket">
+                <img src="assets/ui/hedong_crest.png" alt="河东残鼎徽章" width="26" height="26">
+              </div>
+              <div class="brand-text">
+                <div class="hud-title" id="hud-faction-name">河东宗族 · 垦荒</div>
+                <div class="hud-diplomacy-tag" id="hud-diplomacy-tag">解邑：友好庇护 · 诸村：中立 · 狄匪：敌对</div>
+              </div>
+            </div>
+            <div class="banner-head-row">
+              <b id="banner-title">请在大地图择一合规空地立社</b>
+              <button class="banner-compact-btn" id="btn-banner-compact" type="button" aria-expanded="true" title="缩略/展开聚落横幅">▾</button>
+            </div>
+            <span id="banner-desc">左键拖拽，或将鼠标移至地图边缘滚屏 · WASD/方向键平移 · 滚轮缩放 · [F1] 快捷键</span>
+          </div>
+
+          <div class="forecast-dock" id="forecast-dock">
+            <button class="forecast-toggle warn" id="btn-forecast-toggle" type="button" aria-expanded="false">
+              <span class="fc-badge" id="forecast-badge">将临</span>
+              <span class="fc-headline" id="forecast-headline">【汾河夏汛】大河漫堤之兆</span>
+              <span class="fc-caret" id="forecast-caret">备战锦囊 ▸</span>
+            </button>
+            <div class="forecast-card" id="forecast-card" hidden>
+              <div class="fc-timing" id="forecast-timing">距今 1 季（第 1 年 · 夏）</div>
+              <div class="fc-history" id="forecast-history">史鉴：春秋汾水每逢夏汛易致河谷减产，提前分配水利民夫与储粮修路可化解。</div>
+              <div class="fc-tips" id="forecast-tips"></div>
+            </div>
+          </div>
+
+          <section class="tutorial-dock" id="tutorial-dock" aria-label="宗社初立新手引导">
+            <div class="tut-head">
+              <span class="tut-badge" id="tut-badge">五步引路</span>
+              <span class="tut-step-num" id="tut-progress-num">第 1/5 步</span>
+              <div class="tut-dots" id="tut-dots" aria-hidden="true"></div>
+              <button class="tut-ctrl-btn" id="btn-tut-collapse" type="button" aria-expanded="true" title="折叠或展开新手引导">▾</button>
+              <button class="tut-skip-btn" id="btn-tut-skip" type="button">跳过引导</button>
+            </div>
+            <div class="tut-body" id="tut-body">
+              <div class="tut-title" id="tut-title">第 1 步 · 择水立社</div>
+              <div class="tut-desc" id="tut-desc">选址看「距水 1–2 格」：临河沃土高产需防汛，2 格台地稳健避涝；点击大地图合规空地立社建村。</div>
+              <div class="tut-checklist" id="tut-checklist"></div>
+              <div class="tut-actions" id="tut-actions"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 左下：竹简史官纪事（可展开 20 条与分类筛选） + 可折叠沙盘调试浮层 -->
+        <div class="chronicle-dock">
+          <div class="dbg-popover chronicle-drawer" id="chronicle-drawer" hidden>
+            <div class="chronicle-drawer-head">
+              <span class="dbg-title" style="margin:0;">竹简史官纪事（近 20 条）</span>
+              <button class="tool-pill" id="chronicle-drawer-close" type="button" aria-label="收起纪事列表">✕</button>
+            </div>
+            <div class="chronicle-filters" role="group" aria-label="纪事分类筛选">
+              <button class="chronicle-flt-btn active" data-cflt="all" type="button">全部</button>
+              <button class="chronicle-flt-btn" data-cflt="war" type="button">战事</button>
+              <button class="chronicle-flt-btn" data-cflt="disaster" type="button">灾异</button>
+              <button class="chronicle-flt-btn" data-cflt="diplomacy" type="button">外交</button>
+              <button class="chronicle-flt-btn" data-cflt="economy" type="button">经济</button>
+            </div>
+            <div class="chronicle-history-list tab-scroll-area" id="chronicle-history-list"></div>
+          </div>
+          <div class="dbg-popover" id="dbg-popover" hidden>
+            <div class="dbg-title">沙盘演算工坊（V5.2 测试辅助）</div>
+            <div class="dbg-grid">
+              <button id="dbg-flood" type="button">触发夏汛漫堤</button>
+              <button id="dbg-refugee" type="button">刷出流民建村</button>
+              <button id="dbg-skirmish" type="button">刷出狄人逼近 3 格</button>
+              <button id="dbg-recenter" type="button">居中主邑视野</button>
+              <button id="dbg-event-rand" type="button">随机触发108事件</button>
+              <div class="dbg-ev-row">
+                <input id="dbg-event-id" type="text" value="EVT_CB_01" placeholder="事件ID如EVT_TECH_03" aria-label="事件编号">
+                <button id="dbg-event-trigger" type="button">按号触发</button>
+              </div>
+            </div>
+          </div>
+          <div class="chronicle-bar">
+            <button class="dbg-toggle-btn" id="btn-chronicle-toggle" type="button" aria-expanded="false" title="展开最近 20 条纪事并按类别筛选">纪事 ▴</button>
+            <button class="dbg-toggle-btn" id="btn-dbg-toggle" type="button" aria-expanded="false">沙盘工坊 ▴</button>
+            <div class="event-scroll">
+              <div class="event-ticker" id="event-ticker">【序幕】十五户宗亲抵达河东，待择地立桩。</div>
+              <div class="event-sub-ticker" id="event-sub-ticker">提示：大地图淡色箭头标示他方算子下一步走向；官道（金虚线）移速+35%。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧竖排页签导轨（面板收起时留 40px 导轨）与彻底隐藏还原按钮 -->
+        <nav class="side-rail" id="side-rail" aria-label="政务分栏竖排导轨">
+          <button class="rail-tab active" data-rail-tab="govern" type="button" title="治邑政务"><span>治</span><i class="rail-badge" id="rail-badge-govern" hidden></i></button>
+          <button class="rail-tab" data-rail-tab="policy" type="button" title="礼政战备"><span>礼</span><i class="rail-badge" id="rail-badge-policy" hidden></i></button>
+          <button class="rail-tab" data-rail-tab="tech" type="button" title="格物工艺"><span>格</span><i class="rail-badge" id="rail-badge-tech" hidden></i></button>
+          <button class="rail-tab" data-rail-tab="inspect" type="button" title="方舆村情"><span>舆</span><i class="rail-badge" id="rail-badge-inspect" hidden></i></button>
+          <button class="rail-collapse-btn" id="btn-side-collapse" type="button" title="收起/展开政务面板" aria-expanded="true">▸</button>
+          <button class="rail-hide-btn" id="btn-side-hide" type="button" title="完全隐藏右侧栏 [Tab]">✕</button>
+        </nav>
+        <button class="side-restore-pill" id="btn-side-restore" type="button" hidden title="展开右侧政务面板 [Tab]">◂ 政务</button>
+
+        <!-- 右侧：可收起、可拖拽调宽的 P 社浮窗抽屉 -->
+        <aside class="side-panel" id="side-panel" aria-label="治邑政务浮窗">
+          <div class="side-resizer" id="side-resizer" title="左右拖拽调整浮窗宽度 (300–480px)"></div>
+          <div class="corner-ornament tl" aria-hidden="true"></div>
+          <div class="corner-ornament tr" aria-hidden="true"></div>
+          <div class="corner-ornament bl" aria-hidden="true"></div>
+          <div class="corner-ornament br" aria-hidden="true"></div>
+
+          <div class="insp-tablist" role="tablist" aria-label="治邑分栏">
+            <button class="insp-tab" type="button" role="tab" id="tab-btn-govern" data-tab="govern" aria-selected="true" tabindex="0"><span>治邑</span><i class="tab-dot" id="tab-dot-govern" hidden></i></button>
+            <button class="insp-tab" type="button" role="tab" id="tab-btn-policy" data-tab="policy" aria-selected="false" tabindex="-1"><span>礼政</span><i class="tab-dot" id="tab-dot-policy" hidden></i></button>
+            <button class="insp-tab" type="button" role="tab" id="tab-btn-tech" data-tab="tech" aria-selected="false" tabindex="-1"><span>格物</span><i class="tab-dot" id="tab-dot-tech" hidden></i></button>
+            <button class="insp-tab" type="button" role="tab" id="tab-btn-inspect" data-tab="inspect" aria-selected="false" tabindex="-1"><span>方舆</span><i class="tab-dot" id="tab-dot-inspect" hidden></i></button>
+          </div>
+
+          <!-- 页签一：治邑（立社期独立 / 已立社分 人力·营建·民户 三子页） -->
+          <section class="insp-tabpanel" id="tabpanel-govern" role="tabpanel" aria-labelledby="tab-btn-govern">
+            <div class="tab-panel-body tab-scroll-area" id="panel-founding">
+              <p class="kicker">第一步 · 盲图踏勘（未识全貌）</p>
+              <h3 id="found-prov-name">点击素图任意地块勘察人烟</h3>
+              <div class="kv-list" id="found-prov-stats"></div>
+              <p class="validation-msg" id="found-validation">尚未遣斥探图，图面仅可辨识「此地有人」或「此地无人」。请择一无人且近水处立桩建村，余境须立社后遣斥候逐片探明。</p>
+              <button class="primary-btn" id="btn-confirm-found" type="button" disabled>在此立桩建村</button>
+              <button class="ghost-btn" id="btn-auto-found" type="button">寻一处无人良地</button>
+              <button class="ghost-btn" id="btn-locator-found" type="button">🌏 晋国、王畿与河西方舆</button>
+            </div>
+
+            <div class="settled-panel-shell" id="panel-settlement" hidden>
+              <header class="panel-sticky-head">
+                <div class="panel-head">
+                  <div class="sticky-title-col">
+                    <p class="kicker" id="settle-zone-tag">内圈 · 乡聚</p>
+                    <h3 id="settle-name">主邑</h3>
+                  </div>
+                  <span class="tier-badge" id="settle-tier">T1 散村</span>
+                </div>
+                <div class="sticky-kpi-row">
+                  <span>空闲民夫 <b id="labor-free">0</b></span>
+                  <span>劳作效率 <b id="sticky-work-eff">100%</b></span>
+                  <span>户籍 <b id="sticky-pop-cap">15/50</b></span>
+                </div>
+                <div class="sub-tablist" role="tablist" aria-label="治邑子页" data-parent-tab="govern">
+                  <button class="sub-tab" type="button" role="tab" id="subtab-govern-labor" data-parent-tab="govern" data-subtab="labor" aria-selected="true" tabindex="0">人力</button>
+                  <button class="sub-tab" type="button" role="tab" id="subtab-govern-build" data-parent-tab="govern" data-subtab="build" aria-selected="false" tabindex="-1">营建</button>
+                  <button class="sub-tab" type="button" role="tab" id="subtab-govern-households" data-parent-tab="govern" data-subtab="households" aria-selected="false" tabindex="-1">民户</button>
+                </div>
+              </header>
+
+              <div class="tab-panel-body tab-scroll-area">
+                <!-- 治邑 · 人力 -->
+                <div class="sub-tabpanel" id="subpanel-govern-labor" role="tabpanel" aria-labelledby="subtab-govern-labor" data-subpanel="govern:labor">
+                  <div class="eff-banner" id="work-efficiency-banner">战时征丁劳作效率：100%（常驻巡卫、守备与斥候均豁免折减）</div>
+                  <div class="prefs-summary-bar" id="labor-prefs-bar">
+                    <span class="prefs-summary-text" id="labor-prefs-summary">冬闲:采伐 · 新户:农耕 · 商队:智能</span>
+                    <button type="button" class="tool-pill" id="btn-labor-prefs-toggle" aria-expanded="false" aria-controls="labor-prefs-drawer">⚙ 配置</button>
+                  </div>
+                  <div class="prefs-drawer" id="labor-prefs-drawer" hidden>
+                    <div class="auto-labor-prefs-card" id="auto-labor-prefs-card">
+                      <div class="trade-prefs-grid">
+                        <label for="winter-labor-select">❄ 冬闲副业</label>
+                        <select id="winter-labor-select" name="winterLaborTarget">
+                          <option value="craft">采伐/采矿（默认 · 次春自动归农）</option>
+                          <option value="salt">煎熬苦盐（须解锁苦盐且备足木石）</option>
+                          <option value="road">修筑官道（完工自动顺延采伐）</option>
+                          <option value="water">水利兴修（加固堤防）</option>
+                          <option value="rest">冬藏休养（每10户冬季额外回稳 +1.5）</option>
+                        </select>
+                        <label for="new-pop-slot-select">🌱 新户去向</label>
+                        <select id="new-pop-slot-select" name="newPopDefaultSlot">
+                          <option value="farm">自动补农耕（默认 · 先保5:1守备底线）</option>
+                          <option value="craft">自动补采伐/采矿</option>
+                          <option value="water">自动补水利防灾</option>
+                          <option value="idle">保持闲置待分配</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="trade-prefs-card" id="auto-trade-prefs">
+                      <div class="trade-prefs-grid">
+                        <label for="trade-buy-select">求购目标</label>
+                        <select id="trade-buy-select" aria-label="自动行商求购目标">
+                          <option value="smart">智能补缺（盐&lt;45优先买盐，否则换财）</option>
+                          <option value="salt">食盐</option>
+                          <option value="wealth">财货</option>
+                          <option value="grain">粮食</option>
+                          <option value="wood">木石（建村/架桥）</option>
+                          <option value="metal">铜铁金属</option>
+                          <option value="slave">奴隶（购入隶农）</option>
+                        </select>
+                        <label for="trade-sell-select">出货物资</label>
+                        <select id="trade-sell-select" aria-label="自动行商出货物资">
+                          <option value="smart">智能出盈（优先出货余量最高项）</option>
+                          <option value="grain">余粮</option>
+                          <option value="wealth">财货</option>
+                          <option value="wood">木石</option>
+                          <option value="bitter_salt">土苦盐</option>
+                          <option value="slave">奴隶（出货俘奴/隶农）</option>
+                        </select>
+                        <label for="trade-route-select">商路偏好</label>
+                        <select id="trade-route-select" aria-label="自动行商商路偏好">
+                          <option value="smart">智能择优（已探明最近友好/中立/戎狄散户）</option>
+                          <option value="cities">专赴大城重镇（解邑城/曲沃镇）</option>
+                          <option value="local">仅限近邻乡聚与戎狄</option>
+                        </select>
+                      </div>
+                      <div class="trade-status-line stopped" id="auto-trade-status">停运（0户）｜ 公仓红线留底：粮150 · 盐20 · 财30 · 木30</div>
+                    </div>
+                  </div>
+
+                  <div class="labor-rows">
+                    <div class="labor-row">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">禾</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">农耕产粮</span>
+                          <small id="farm-yield-hint">供公仓与民食</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="farm" data-delta="-5" aria-label="农耕产粮减少5户">-5</button>
+                        <button type="button" data-labor="farm" data-delta="-1" aria-label="农耕产粮减少1户">-</button>
+                        <b id="lb-farm">10</b>
+                        <button type="button" data-labor="farm" data-delta="1" aria-label="农耕产粮增加1户">+</button>
+                        <button type="button" data-labor="farm" data-delta="5" aria-label="农耕产粮增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row" id="labor-row-water">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">水</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">水利防灾</span>
+                          <small id="water-def-hint">(Lv.1 · 需4户达Lv.2)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="water" data-delta="-5" aria-label="水利防灾减少5户">-5</button>
+                        <button type="button" data-labor="water" data-delta="-1" aria-label="水利防灾减少1户">-</button>
+                        <b id="lb-water">2</b>
+                        <button type="button" data-labor="water" data-delta="1" aria-label="水利防灾增加1户">+</button>
+                        <button type="button" data-labor="water" data-delta="5" aria-label="水利防灾增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">石</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">采伐/采矿</span>
+                          <small id="craft-yield-hint">木石建材与铜矿</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="craft" data-delta="-5" aria-label="采伐采矿减少5户">-5</button>
+                        <button type="button" data-labor="craft" data-delta="-1" aria-label="采伐采矿减少1户">-</button>
+                        <b id="lb-craft">1</b>
+                        <button type="button" data-labor="craft" data-delta="1" aria-label="采伐采矿增加1户">+</button>
+                        <button type="button" data-labor="craft" data-delta="5" aria-label="采伐采矿增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row road-labor-row" id="labor-row-road" hidden>
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">道</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">修筑官道</span>
+                          <small id="road-speed-hint">(0户 · 暂未动工)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="road" data-delta="-5" aria-label="修筑官道减少5户">-5</button>
+                        <button type="button" data-labor="road" data-delta="-1" aria-label="修筑官道减少1户">-</button>
+                        <b id="lb-road">0</b>
+                        <button type="button" data-labor="road" data-delta="1" aria-label="修筑官道增加1户">+</button>
+                        <button type="button" data-labor="road" data-delta="5" aria-label="修筑官道增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">贾</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">行商贸易</span>
+                          <small id="trade-tier-hint">(0户 · 停运)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="trade" data-delta="-5" aria-label="行商贸易减少5户">-5</button>
+                        <button type="button" data-labor="trade" data-delta="-1" aria-label="行商贸易减少1户">-</button>
+                        <b id="lb-trade">0</b>
+                        <button type="button" data-labor="trade" data-delta="1" aria-label="行商贸易增加1户">+</button>
+                        <button type="button" data-labor="trade" data-delta="5" aria-label="行商贸易增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row" id="labor-row-salt" hidden>
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">盐</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">煎熬苦盐</span>
+                          <small id="hint-labor-salt">(每户耗10木产14盐)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="salt" data-delta="-5" aria-label="煎熬苦盐减少5户">-5</button>
+                        <button type="button" data-labor="salt" data-delta="-1" aria-label="煎熬苦盐减少1户">-</button>
+                        <b id="lb-salt">0</b>
+                        <button type="button" data-labor="salt" data-delta="1" aria-label="煎熬苦盐增加1户">+</button>
+                        <button type="button" data-labor="salt" data-delta="5" aria-label="煎熬苦盐增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row" id="labor-row-recon">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">目</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">斥候/猎户</span>
+                          <small id="hint-labor-recon">(0/2户 · 未派猎户)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="recon" data-delta="-5" aria-label="斥候猎户减少5户">-5</button>
+                        <button type="button" data-labor="recon" data-delta="-1" aria-label="斥候猎户减少1户">-</button>
+                        <b id="lb-recon">0</b>
+                        <button type="button" data-labor="recon" data-delta="1" aria-label="斥候猎户增加1户">+</button>
+                        <button type="button" data-labor="recon" data-delta="5" aria-label="斥候猎户增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row" id="labor-row-patrol" hidden>
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">卫</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">巡逻卫队</span>
+                          <small id="hint-labor-patrol">(常驻脱产 · 不占征兵亦不折减劳作)</small>
+                        </div>
+                      </div>
+                      <div class="stepper">
+                        <button type="button" data-labor="patrol" data-delta="-5" title="减编5户" aria-label="巡逻卫队减少5户">-5</button>
+                        <button type="button" data-labor="patrol" data-delta="-1" aria-label="巡逻卫队减少1户">-</button>
+                        <b id="lb-patrol">0</b>
+                        <button type="button" data-labor="patrol" data-delta="1" aria-label="巡逻卫队增加1户">+</button>
+                        <button type="button" data-labor="patrol" data-delta="5" title="增编5户" aria-label="巡逻卫队增加5户">+5</button>
+                      </div>
+                    </div>
+                    <div class="labor-row labor-row-auto" id="labor-row-guard">
+                      <div class="labor-info">
+                        <span class="labor-ico" aria-hidden="true">⛓</span>
+                        <div class="labor-meta">
+                          <span class="labor-name">隶农监工 · 自动配置</span>
+                          <small id="serf-guard-hint">(5:1自动看管 · T4巡逻卫队可兼任替代)</small>
+                        </div>
+                      </div>
+                      <div class="stepper labor-auto-val"><b id="lb-guard">2</b><small class="labor-auto-tag">户</small></div>
+                    </div>
+                  </div>
+
+                  <details class="sub-block locked-gov-fold" id="govern-locked-details">
+                    <summary class="sub-title"><span>未解锁高阶政务</span><b id="locked-gov-count">0 项</b></summary>
+                    <div id="govern-locked-list" class="locked-gov-list"></div>
+                  </details>
+                </div>
+
+                <!-- 治邑 · 营建 -->
+                <div class="sub-tabpanel" id="subpanel-govern-build" role="tabpanel" aria-labelledby="subtab-govern-build" data-subpanel="govern:build" hidden>
+                  <div class="govern-actions-grid">
+                    <button class="act-btn primary-cta" id="btn-upgrade-main" type="button">
+                      <span class="act-head"><b>营建升阶主邑</b><span class="badge-tag" id="upgrade-main-badge">T1→T2</span></span>
+                      <small id="upgrade-main-desc">需达人口与资财条件</small>
+                    </button>
+                  </div>
+                  <div class="road-project-box" id="road-project-box">
+                    <div class="road-project-head">
+                      <span id="road-project-title">可修通途：接通官道</span>
+                      <button class="road-action-btn" id="btn-road-project" type="button">动工修路（耗20木石）</button>
+                    </div>
+                    <div id="road-progress-wrap" hidden>
+                      <div class="bar-track road-track"><div class="bar-fill road" id="road-progress-bar"></div></div>
+                      <small class="road-progress-meta" id="road-progress-meta">已通 0/0 格 · 请分配民夫修路</small>
+                    </div>
+                  </div>
+                  <div class="npc-card" id="govern-bridge-summary">
+                    <div class="act-head"><b>跨河架桥与津渡工程</b><span class="badge-tag" id="govern-bridge-badge">待命</span></div>
+                    <p class="hint-text" id="govern-bridge-desc">需部队驻守河岸方格并于「方舆 · 军政」动工架桥。</p>
+                    <button class="npc-btn" id="btn-goto-bridge" type="button" hidden>赴方舆河津架桥 ▸</button>
+                  </div>
+                  <div class="sub-block">
+                    <div class="sub-title"><span>防务、堤防与斥候战备</span></div>
+                    <div class="status-callout" id="village-defense-status">开局民户力农（暂无常备军）；村外猎户巡哨探边（视野3格 · 探雾半径14格）。</div>
+                  </div>
+                </div>
+
+                <!-- 治邑 · 民户 -->
+                <div class="sub-tabpanel" id="subpanel-govern-households" role="tabpanel" aria-labelledby="subtab-govern-households" data-subpanel="govern:households" hidden>
+                  <div class="sub-block" style="margin-top:0;padding-top:0;border-top:0">
+                    <div class="sub-title"><span>四圈层户籍与生息</span><span>总计 <b id="hh-total">15</b> 户</span></div>
+                    <div class="hh-grid">
+                      <div><span>核心宗亲</span><b id="hh-core">5</b></div>
+                      <div><span>远亲姻亲</span><b id="hh-inlaw">4</b></div>
+                      <div><span>普通外姓</span><b id="hh-ext">0</b></div>
+                      <div><span>私属隶农</span><b id="hh-serf">6</b></div>
+                    </div>
+                    <div class="clan-birth-banner" id="clan-birth-banner">主邑生息</div>
+                    <div class="concubine-banner" id="concubine-growth-banner" hidden></div>
+                    <div class="captive-slave-banner" id="captive-slave-banner" hidden>
+                      <span id="captive-slave-text">⛓ 待售俘奴：0 户（可经商队出货贩卖）</span>
+                      <button type="button" class="draft-preset-btn" id="btn-sell-captives-quick">就地折现(+15财/户)</button>
+                    </div>
+                    <div class="fifths-banner" id="casualty-fifths-banner">战损孤寡累积：0/5（每阵亡5人折扣2户 · 4人斥候全灭另扣1户）</div>
+                    <div class="village-posts-bar" id="village-posts-bar" aria-label="基层村职任命与解锁"></div>
+                  </div>
+
+                  <div class="sub-block">
+                    <div class="sub-title"><span>自由户田租与季结推演</span><span>公田税率</span></div>
+                    <div class="tax-tabs">
+                      <button class="tax-btn" type="button" data-tax="0.15">15% 薄赋</button>
+                      <button class="tax-btn active" type="button" data-tax="0.25">25% 常规</button>
+                      <button class="tax-btn" type="button" data-tax="0.40">40% 重税</button>
+                    </div>
+                    <div class="kv-list compact" id="season-forecast"></div>
+                  </div>
+
+                  <details class="sub-block" id="refugee-fold">
+                    <summary class="sub-title"><span>流民收容政令与拨粮接济</span><b id="refugee-fold-badge">0 队待济</b></summary>
+                    <div class="refugee-policy-box" id="refugee-policy-box">
+                      <div class="ref-pol-head">
+                        <span>流民收容政令</span>
+                        <label class="ref-auto-chk" title="当公仓粮<150或盐<20时，自动闭门婉拒流民免致缺粮崩溃">
+                          <input type="checkbox" id="chk-refugee-auto-close"> 仓紧限流
+                        </label>
+                      </div>
+                      <div class="ref-pol-grid" role="group" aria-label="流民收容政令">
+                        <button class="ref-pol-btn active" type="button" data-ref-policy="open_free" title="库藏达标且有空余户籍时，按实际户数编入外姓并微增威望">一视同仁</button>
+                        <button class="ref-pol-btn" type="button" data-ref-policy="paid_free" title="流民每户缴 2 财、0.2 粮后可编入外姓">纳资编户</button>
+                        <button class="ref-pol-btn" type="button" data-ref-policy="enslave_serf" title="收容并将全部来投流民强编为私属隶农，免除礼赏但损民心威望">悉充隶农</button>
+                        <button class="ref-pol-btn" type="button" data-ref-policy="closed" title="闭关拒纳一切外来流民，来投者将绕道他邑或自往荒野寻地立村">闭关拒纳</button>
+                      </div>
+                      <div class="ref-pol-desc" id="refugee-policy-desc">一视同仁：无条件接纳流民编入外姓（+全额户数 · 威望+1），共度春秋时艰。</div>
+                      <div class="refugee-relief-box" id="refugee-relief-box">
+                        <div class="ref-relief-head">
+                          <span>拨粮接济（直属邑 3 步内可见流民）</span>
+                          <b id="refugee-relief-count">0 队</b>
+                        </div>
+                        <div class="ref-relief-empty" id="refugee-relief-empty">当前接济范围内无可见流民队</div>
+                        <div class="ref-relief-controls" id="refugee-relief-controls" hidden>
+                          <select id="refugee-relief-target" aria-label="选择待接济流民队"></select>
+                          <div class="draft-size-controls">
+                            <input type="range" id="refugee-relief-range" min="1" max="1" value="1" aria-label="拨粮数量滑块" />
+                            <input type="number" id="refugee-relief-input" min="1" max="1" value="1" aria-label="拨粮数量输入" />
+                          </div>
+                          <div class="ref-relief-preview" id="refugee-relief-preview"></div>
+                          <button type="button" class="npc-btn gold" id="btn-confirm-refugee-relief">确认拨粮接济</button>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
+                  <details open class="sub-block" id="govern-vassals-wrap">
+                    <summary class="sub-title"><span>辖下属邑总览（点击跳转）</span><b id="govern-vassals-count">0 邑</b></summary>
+                    <div class="npc-card campaign-status" id="govern-campaign-status" hidden>
+                      <div class="npc-subhead">会盟征讨</div><p class="hint-text" data-campaign-status></p>
+                      <button class="npc-btn warn" type="button" data-campaign-cancel>撤回征讨令</button>
+                      <button class="npc-btn gold" type="button" data-campaign-continue hidden>在地图选续征目标</button>
+                    </div>
+                    <div class="npc-inline-row" style="margin-bottom:6px">
+                      <button class="npc-btn gold" id="btn-goto-vassal-batch" type="button" style="flex:1">⚔ 赴「礼政 · 征募」批量征召属邑协军 ▸</button>
+                    </div>
+                    <div id="govern-vassals-list" class="vassals-ov-list"></div>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 页签二：礼政（吸顶摘要 + 国策·征募·名分 三子页） -->
+          <section class="insp-tabpanel" id="tabpanel-policy" role="tabpanel" aria-labelledby="tab-btn-policy" hidden>
+            <header class="panel-sticky-head">
+              <div class="panel-head">
+                <div class="sticky-title-col">
+                  <p class="kicker">礼政 · 社祭令典与兵防</p>
+                  <h3 id="policy-sticky-title">主邑礼政</h3>
+                </div>
+                <span class="tier-badge" id="policy-sticky-tier">T1 散村</span>
+              </div>
+              <div class="sticky-kpi-row">
+                <span>稳定 <b id="sticky-pol-stab">60</b></span>
+                <span>威望 <b id="sticky-pol-pres">15</b></span>
+                <span>在野/可征 <b id="sticky-pol-levy">0/7</b></span>
+              </div>
+              <div class="sub-tablist" role="tablist" aria-label="礼政子页" data-parent-tab="policy">
+                <button class="sub-tab" type="button" role="tab" id="subtab-policy-decrees" data-parent-tab="policy" data-subtab="decrees" aria-selected="true" tabindex="0">国策</button>
+                <button class="sub-tab" type="button" role="tab" id="subtab-policy-draft" data-parent-tab="policy" data-subtab="draft" aria-selected="false" tabindex="-1">征募</button>
+                <button class="sub-tab" type="button" role="tab" id="subtab-policy-status" data-parent-tab="policy" data-subtab="status" aria-selected="false" tabindex="-1">名分</button>
+              </div>
+            </header>
+
+            <div class="tab-panel-body tab-scroll-area">
+              <!-- 礼政 · 国策 -->
+              <div class="sub-tabpanel" id="subpanel-policy-decrees" role="tabpanel" aria-labelledby="subtab-policy-decrees" data-subpanel="policy:decrees">
+                <div class="policy-stat-chips">
+                  <button type="button" class="res-plaque policy-chip" id="stab-eq-badge" data-tip-key="stab" aria-describedby="res-tooltip" title="悬停或聚焦查看稳定均衡点明细">均衡 65 / 现60</button>
+                  <button type="button" class="res-plaque policy-chip" id="pres-floor-badge" data-tip-key="pres" aria-describedby="res-tooltip" title="悬停或聚焦查看威望底盘与衰减明细">底盘 30</button>
+                </div>
+                <div class="policy-stack">
+                  <button class="act-btn" id="act-relief" type="button">
+                    <span class="act-head"><b>开仓赈济</b><span class="badge-tag" id="act-relief-badge">可用</span></span>
+                    <small id="act-relief-desc">耗30粮 · 稳+6 · 冷却 2 季</small>
+                  </button>
+                  <button class="act-btn" id="act-sacrifice" type="button">
+                    <span class="act-head"><b>乡社祭祀</b><span class="badge-tag" id="act-sacrifice-badge">秋冬</span></span>
+                    <small id="act-sacrifice-desc">限秋冬举行（每年 1 次）· 耗50粮5盐20财 · 稳+3</small>
+                  </button>
+                </div>
+                <div class="sub-block" id="policy-v71-stab-burn">
+                  <div class="sub-title"><span>主动耗稳国策（以稳换势 · 配合村职降耗）</span></div>
+                  <div class="policy-stack">
+                    <button class="act-btn" id="act-corvee" type="button">
+                      <span class="act-head"><b>⚒ 大兴徭役</b><span class="badge-tag" id="act-corvee-badge">可用</span></span>
+                      <small id="act-corvee-desc">耗稳 -10（有田畯 -5）· 冷却 2 季 → 本季修路/架桥/防洪进度 ×2.0</small>
+                    </button>
+                    <button class="act-btn" id="act-total-war" type="button">
+                      <span class="act-head"><b>⚔ 倾邑死战</b><span class="badge-tag" id="act-total-war-badge">可用</span></span>
+                      <small id="act-total-war-desc">耗稳 -15（有伍长 -10）· 冷却 4 季 → 2 季内兵限 0.50× 提至 0.68×</small>
+                    </button>
+                    <button class="act-btn" id="act-reform" type="button">
+                      <span class="act-head"><b>📜 强推变法</b><span class="badge-tag" id="act-reform-badge">可用</span></span>
+                      <small id="act-reform-desc">耗稳 -15 · 冷却 2 季 → 强推授田改制：科技 +25 · 威望 +12 · 释隶 2 户</small>
+                    </button>
+                  </div>
+                </div>
+                <div class="sub-block" id="policy-v71-prestige-spend">
+                  <div class="sub-title"><span>威望消耗国策（以望招贤誓师 · 祭祀护威望）</span></div>
+                  <div class="policy-stack">
+                    <div class="talent-decree-box">
+                      <label for="talent-role-select">求贤定向</label>
+                      <select id="talent-role-select" name="talentSearchTarget">
+                        <option value="steward">家宰（理政 +1 · 科技 +20）</option>
+                        <option value="smith">冶炼工师（研速 +35% · +12铜/+6铁 · 科技 +45）</option>
+                        <option value="general">军略武官（可任军团将领·+12士气 · 军略+1）</option>
+                      </select>
+                    </div>
+                    <button class="act-btn" id="act-talent-decree" type="button">
+                      <span class="act-head"><b>📜 发布求贤令</b><span class="badge-tag" id="act-talent-badge">可用</span></span>
+                      <small id="act-talent-desc">耗 50 威望 + 80 财 · 冷却 4 季 → 15 日后延揽具名高士入仕</small>
+                    </button>
+                    <button class="act-btn" id="act-rally-crusade" type="button">
+                      <span class="act-head"><b>🔥 誓师讨逆</b><span class="badge-tag" id="act-rally-badge">可用</span></span>
+                      <small id="act-rally-desc">耗 25 威望 · 冷却 2 季 → 本季全军士气 +20 且上限破 120，征附庸免扣忠心</small>
+                    </button>
+                  </div>
+                </div>
+                <details class="sub-block">
+                  <summary class="sub-title"><span>河东外交与官道巡防态势</span></summary>
+                  <div class="kv-list" id="diplomacy-overview"></div>
+                </details>
+              </div>
+
+              <!-- 礼政 · 征募 -->
+              <div class="sub-tabpanel" id="subpanel-policy-draft" role="tabpanel" aria-labelledby="subtab-policy-draft" data-subpanel="policy:draft" hidden>
+                <div class="sub-title"><span>征召</span><span>主邑</span></div>
+                <div class="policy-stack">
+                  <div class="draft-size-box" id="draft-size-box">
+                    <div class="draft-size-head">
+                      <span>本次征发人数</span>
+                      <b id="draft-size-label">0 / 0 人</b>
+                    </div>
+                    <div class="draft-size-controls">
+                      <input type="range" id="draft-count-range" min="1" max="15" value="15" aria-label="征发乡勇人数滑块" />
+                      <input type="number" id="draft-count-input" min="1" max="15" value="15" aria-label="征发乡勇人数输入" />
+                    </div>
+                    <div class="draft-size-presets">
+                      <button type="button" class="draft-preset-btn" data-draft-preset="min">少部(5)</button>
+                      <button type="button" class="draft-preset-btn" data-draft-preset="half">半编</button>
+                      <button type="button" class="draft-preset-btn" data-draft-preset="max">满编</button>
+                    </div>
+                    <div class="draft-split-section" id="draft-split-section">
+                      <div class="draft-size-head">
+                        <span>兵种配比（前排 / 弓箭手）</span>
+                        <b id="draft-split-label">前排 15 / 弓箭手 0</b>
+                      </div>
+                      <div class="draft-size-controls">
+                        <input type="range" id="draft-archer-range" min="0" max="15" value="0" aria-label="征发弓箭手人数滑块" />
+                        <input type="number" id="draft-archer-input" min="0" max="15" value="0" aria-label="征发弓箭手人数输入" />
+                      </div>
+                      <div class="draft-split-presets">
+                        <button type="button" class="draft-preset-btn draft-split-preset-btn" data-draft-split="none">纯前排</button>
+                        <button type="button" class="draft-preset-btn draft-split-preset-btn" data-draft-split="guard2">2:1 护阵</button>
+                        <button type="button" class="draft-preset-btn draft-split-preset-btn" data-draft-split="guard1">1:1 护阵</button>
+                      </div>
+                      <small class="draft-archer-hint" id="draft-archer-hint">对步/弓需前排 ≥ 1:1 护阵；对游骑/战车需前排 ≥ 2:1 · 弓箭手每名另耗 3 木石 / 2 财</small>
+                    </div>
+                  </div>
+                  <button class="act-btn primary-cta" id="act-raise-army" type="button">
+                    <span class="act-head"><b id="act-raise-title">征召</b><span class="badge-tag" id="act-raise-badge">战时</span></span>
+                    <small id="act-raise-desc">耗30粮 · 稳-6 · 依人口上限自选人数集结</small>
+                  </button>
+                  <button class="act-btn" id="act-disband-levy" type="button" hidden>
+                    <span class="act-head"><b>🌾 解甲归农（遣散全部征召兵）</b><span class="badge-tag" id="act-disband-badge">稳+2</span></span>
+                    <small id="act-disband-desc">解散当前主邑全部在野征召兵，立即恢复 100% 劳作效率并稳定度 +2（不影响常驻巡卫）</small>
+                  </button>
+                </div>
+
+                <details class="sub-block" id="vassal-batch-wrap">
+                  <summary class="sub-title"><span>批量属邑征召</span><b id="vassal-batch-head-tag">展开配编</b></summary>
+                  <div class="npc-card">
+                    <fieldset class="campaign-responders"><legend>出兵属邑</legend><div id="vassal-batch-list"></div></fieldset>
+                    <div class="npc-inline-row campaign-amounts">
+                      <label for="vassal-batch-count">总人数</label>
+                      <input type="range" id="vassal-batch-count-range" aria-label="批量征召总人数" min="1" step="1">
+                      <input type="number" id="vassal-batch-count" aria-label="批量征召总人数" min="1" step="1">
+                    </div>
+                    <div class="npc-inline-row campaign-amounts">
+                      <label for="vassal-batch-archers">其中弓手</label>
+                      <input type="range" id="vassal-batch-archers-range" aria-label="批量征召弓手人数" min="0" step="1">
+                      <input type="number" id="vassal-batch-archers" aria-label="批量征召弓手人数" min="0" step="1">
+                    </div>
+                    <p class="hint-text" id="vassal-batch-preview" role="status"></p>
+                    <button class="npc-btn gold" id="vassal-batch-submit" type="button">确认征召</button>
+                  </div>
+                </details>
+
+                <div class="sub-block policy-stack">
+                  <div class="npc-card" id="policy-patrol-entry">
+                    <div class="act-head"><b>🛡 常驻巡逻卫队入口</b><span class="badge-tag" id="policy-patrol-badge">未解锁</span></div>
+                    <p class="hint-text" id="policy-patrol-status">T4 重镇大邑开启常驻脱产巡卫，于「治邑 · 人力」调编。</p>
+                    <button class="npc-btn" id="btn-goto-patrol" type="button">前往「治邑 · 人力」调编巡卫 ▸</button>
+                  </div>
+                  <button class="act-btn" id="act-ambush" type="button">
+                    <span class="act-head"><b id="act-ambush-title">林野/山地设伏 BUFF</b><span class="badge-tag" id="act-ambush-badge">需掩体</span></span>
+                    <small id="act-ambush-desc">需立于密林/丘陵/山麓/险隘等有掩体地形 · 持续15日（移动后2日内快速消散）</small>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 礼政 · 名分 -->
+              <div class="sub-tabpanel" id="subpanel-policy-status" role="tabpanel" aria-labelledby="subtab-policy-status" data-subpanel="policy:status" hidden>
+                <div class="policy-stack">
+                  <button class="act-btn primary-cta" id="act-found-state" type="button">
+                    <span class="act-head"><b>👑 筑城称国 · 建号立邦</b><span class="badge-tag" id="state-policy-badge">未建号</span></span>
+                    <small id="state-policy-desc"></small>
+                  </button>
+                  <div class="npc-card" aria-label="东周王室">
+                    <div class="act-head"><b>👑 东周王室</b><span class="badge-tag" id="zhou-favor">好感 15</span></div>
+                    <p class="hint-text" id="zhou-tribute-status">每四季可朝贡一次。</p>
+                    <div class="npc-btn-grid">
+                      <button class="npc-btn" type="button" data-zhou-tribute="salt">贡盐 · 120 财 + 15 盐</button>
+                      <button class="npc-btn" type="button" data-zhou-tribute="copper">贡铜 · 120 财 + 12 铜</button>
+                    </div>
+                  </div>
+                  <button class="act-btn" id="act-money-recruit" type="button">
+                    <span class="act-head"><b>重金招户</b><span class="badge-tag" id="money-recruit-policy-badge">待查</span></span>
+                    <small id="money-recruit-policy-desc">向民心动摇的近邻聚落散财招徕外户</small>
+                  </button>
+                  <button class="act-btn" id="btn-free-serfs" type="button" hidden>
+                    <span class="act-head"><b>颁行爰田·释奴授田</b><span class="badge-tag">编户</span></span>
+                    <small>每次释2户隶农编入外姓 · 稳+4 威望+15（需点亮《爰田改制》）</small>
+                  </button>
+                  <button class="act-btn" id="btn-brew-salt" type="button" hidden>
+                    <span class="act-head"><b>碱滩刮卤煎苦盐</b><span class="badge-tag">自救</span></span>
+                    <small>耗12木石柴薪 → 产+6苦盐（防绝盐掉稳）</small>
+                  </button>
+                  <div class="npc-card" id="policy-status-notes">
+                    <div class="npc-subhead">宗法改制 · 赐姓与结亲说明</div>
+                    <p class="hint-text" id="policy-lineage-desc">建号称国后可赐国号名分并庇护诸村；外姓联姻请于「方舆 · 外交」择友好聚落缔婚。</p>
+                    <button class="npc-btn" id="btn-goto-inspect-marry" type="button">赴「方舆 · 外交」办理联姻结亲 ▸</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 页签三：格物（吸顶摘要 + 科技·宗室 二子页） -->
+          <section class="insp-tabpanel" id="tabpanel-tech" role="tabpanel" aria-labelledby="tab-btn-tech" hidden>
+            <header class="panel-sticky-head">
+              <div class="panel-head">
+                <div class="sticky-title-col">
+                  <p class="kicker">格物 · 春秋工艺与宗室承嗣</p>
+                  <h3>研习工艺</h3>
+                </div>
+                <span class="tier-badge">三线研习</span>
+              </div>
+              <div class="sticky-kpi-row">
+                <span>每季产出 <b id="sticky-tech-out">+0 点</b></span>
+                <span>已研 <b id="sticky-tech-done">0/13</b></span>
+                <span>待分 <b id="sticky-tech-pool">0 点</b></span>
+              </div>
+              <div class="sub-tablist" role="tablist" aria-label="格物子页" data-parent-tab="tech">
+                <button class="sub-tab" type="button" role="tab" id="subtab-tech-tree" data-parent-tab="tech" data-subtab="tree" aria-selected="true" tabindex="0">科技</button>
+                <button class="sub-tab" type="button" role="tab" id="subtab-tech-clan" data-parent-tab="tech" data-subtab="clan" aria-selected="false" tabindex="-1">宗室</button>
+              </div>
+            </header>
+
+            <div class="tab-panel-body tab-scroll-area">
+              <!-- 格物 · 科技 -->
+              <div class="sub-tabpanel" id="subpanel-tech-tree" role="tabpanel" aria-labelledby="subtab-tech-tree" data-subpanel="tech:tree">
+                <div class="status-callout tech-out-line" id="tech-output-banner">每季研习产出：+0 点</div>
+                <div class="tech-tree-grid" id="tech-tree-grid"></div>
+                <div class="tech-detail-bar" id="tech-detail-bar">
+                  <b id="tech-detail-title">点选任意可研科技切换主研方向</b>
+                  <small id="tech-detail-desc">共三线十三项工艺（含舟楫渡河术）；亦可在「方舆 · 商学」遣子弟游学或偷师加速研习。</small>
+                </div>
+              </div>
+
+              <!-- 格物 · 宗室 -->
+              <div class="sub-tabpanel" id="subpanel-tech-clan" role="tabpanel" aria-labelledby="subtab-tech-clan" data-subpanel="tech:clan" hidden>
+                <div class="lord-card" id="lord-summary-card"></div>
+                <div class="npc-card" id="clan-officers-card">
+                  <div class="act-head"><b>宗室将领与延揽贤才</b><span class="badge-tag" id="clan-officers-count">0 位</span></div>
+                  <div id="clan-officers-list" class="kv-list compact"></div>
+                  <div class="exp-action-row">
+                    <button class="npc-btn" id="btn-clan-goto-talent" type="button">赴「礼政 · 国策」发求贤令 ▸</button>
+                    <button class="npc-btn" id="btn-clan-focus-cmd" type="button">定位底部军团委任将领</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 页签四：方舆（吸顶目标摘要 + 外交·商学·军政 三子页） -->
+          <section class="insp-tabpanel" id="tabpanel-inspect" role="tabpanel" aria-labelledby="tab-btn-inspect" hidden>
+            <header class="panel-sticky-head">
+              <div class="panel-head">
+                <div class="sticky-title-col">
+                  <p class="kicker" id="inspect-sticky-kicker">方舆 · 地块与列邦</p>
+                  <h3 id="inspect-sticky-name">未选定目标</h3>
+                </div>
+                <span class="tier-badge" id="inspect-sticky-tier">地图择境</span>
+              </div>
+              <div class="sticky-kpi-row" id="inspect-sticky-kpis">
+                <span>归属 <b id="inspect-sticky-owner">-</b></span>
+                <span>态势 <b id="inspect-sticky-rel">-</b></span>
+                <span>状况 <b id="inspect-sticky-stab">-</b></span>
+              </div>
+              <div class="sub-tablist" role="tablist" aria-label="方舆子页" data-parent-tab="inspect">
+                <button class="sub-tab" type="button" role="tab" id="subtab-inspect-diplomacy" data-parent-tab="inspect" data-subtab="diplomacy" aria-selected="true" tabindex="0">外交</button>
+                <button class="sub-tab" type="button" role="tab" id="subtab-inspect-commerce" data-parent-tab="inspect" data-subtab="commerce" aria-selected="false" tabindex="-1">商学</button>
+                <button class="sub-tab" type="button" role="tab" id="subtab-inspect-military" data-parent-tab="inspect" data-subtab="military" aria-selected="false" tabindex="-1">军政</button>
+              </div>
+            </header>
+
+            <div class="tab-panel-body tab-scroll-area">
+              <!-- 方舆 · 外交 -->
+              <div class="sub-tabpanel" id="subpanel-inspect-diplomacy" role="tabpanel" aria-labelledby="subtab-inspect-diplomacy" data-subpanel="inspect:diplomacy">
+                <div class="npc-card inspect-empty-note" id="inspect-dip-empty" hidden>
+                  <p class="hint-text" id="inspect-dip-empty-msg">当前选中目标非外邦邦交聚落，请切换至「军政」查看治理或地块操作。</p>
+                  <button class="npc-btn gold" type="button" data-inspect-jump-sub="military">切换至「军政」▸</button>
+                </div>
+                <div class="sub-block" id="npc-interaction-wrap" style="margin-top:0;padding-top:0;border-top:0" hidden>
+                  <div class="sub-title"><span>邦交百戏 · 礼物、联姻与招安</span><b id="npc-rel-badge">好感 0</b></div>
+                  <div class="cb-badge invalid" id="npc-cb-badge">⚠ 师出无名</div>
+                  <div class="npc-card">
+                    <div class="npc-subhead">币帛通好与灾年赈粮</div>
+                    <div class="gift-wealth-row">
+                      <button class="npc-btn gold" id="btn-gift-wealth-light" type="button">馈帛 30财 (+10好感)</button>
+                      <button class="npc-btn gold" id="btn-gift-wealth-medium" type="button">厚币 90财 (+28好感)</button>
+                      <button class="npc-btn gold" id="btn-gift-wealth-heavy" type="button">重聘 220财 (+60好感)</button>
+                    </div>
+                    <div class="hint-text" id="wealth-gift-hint">币帛通好（不限次数）：前3次原价，第4次起溢价+25%，可达 +100 满好感。</div>
+                    <button class="npc-btn" id="btn-gift-grain" type="button">灾年赊粮 80 石（好感 +25 · 威望 +8）</button>
+                  </div>
+                  <div class="npc-card">
+                    <div class="npc-subhead">宗法交涉、盟约与招安</div>
+                    <div class="hint-text">稳定度 <b id="npc-stability"></b></div>
+                    <div class="npc-btn-grid">
+                      <button class="npc-btn" id="btn-marry-npc" type="button">联姻（好感 25 · 35财 30粮 · 好感 +30）</button>
+                      <button class="npc-btn gold" id="btn-ally-npc" type="button">缔结联盟（好感 70）</button>
+                      <button class="npc-btn" id="btn-nominal-protection" type="button">授予名义庇护</button>
+                      <button class="npc-btn gold" id="btn-money-recruit-npc" type="button">重金招户</button>
+                      <button class="npc-btn" id="btn-vassalize-npc" type="button">和平招安纳附庸 (需150威望/60好感)</button>
+                      <button class="npc-btn warn" id="btn-fabricate-cb" type="button">遣使生衅造宣战理 (25财·30日)</button>
+                      <button class="npc-btn warn" id="btn-declare-npc-war" type="button">正式宣战</button>
+                    </div>
+                    <div class="hint-text" id="npc-nominal-hint"></div>
+                    <div class="npc-vassal-hint" id="npc-vassal-hint" role="note" hidden></div>
+                  </div>
+                  <div class="npc-card" id="npc-alliance-support" hidden>
+                    <div class="npc-subhead">盟友协战</div>
+                    <div class="npc-inline-row"><select id="npc-alliance-war-select" aria-label="选择战争目标"></select></div>
+                    <div class="npc-btn-grid">
+                      <button class="npc-btn gold" id="btn-invite-npc-ally" type="button">邀请盟友参战</button>
+                      <button class="npc-btn" id="btn-npc-allied-aid" type="button" hidden>借兵</button>
+                      <button class="npc-btn" id="btn-npc-allied-attack" type="button" hidden>委托攻打</button>
+                    </div>
+                    <p class="hint-text" id="npc-alliance-hint"></p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 方舆 · 商学 -->
+              <div class="sub-tabpanel" id="subpanel-inspect-commerce" role="tabpanel" aria-labelledby="subtab-inspect-commerce" data-subpanel="inspect:commerce" hidden>
+                <div class="npc-card inspect-empty-note" id="inspect-com-empty" hidden>
+                  <p class="hint-text" id="inspect-com-empty-msg">当前选中目标非外邦市集聚落，请切换至「军政」查看治理或野外交互。</p>
+                  <button class="npc-btn gold" type="button" data-inspect-jump-sub="military">切换至「军政」▸</button>
+                </div>
+                <div id="npc-commerce-wrap" hidden>
+                  <div class="sub-title" style="margin-bottom:4px"><span>现存库存</span><b id="npc-market-profile-tag">市集</b></div>
+                  <div class="npc-stock-grid" id="npc-stock-grid" aria-label="对方实时五项库存">
+                    <div class="stock-cell" id="npc-stock-grain"><span>粮</span><b>0</b></div>
+                    <div class="stock-cell" id="npc-stock-salt"><span>盐</span><b>0</b></div>
+                    <div class="stock-cell" id="npc-stock-wealth"><span>财</span><b>0</b></div>
+                    <div class="stock-cell" id="npc-stock-wood"><span>木</span><b>0</b></div>
+                    <div class="stock-cell" id="npc-stock-copper"><span>铜</span><b>0</b></div>
+                  </div>
+                  <p class="hint-text" id="npc-market-summary"></p>
+
+                  <div class="npc-card">
+                    <div class="npc-subhead">加派商队（与主邑商队同价同品）</div>
+                    <div class="trade-prefs-grid">
+                      <label for="npc-caravan-sell-select">出货物资</label>
+                      <select id="npc-caravan-sell-select" aria-label="加派商队出货物资">
+                        <option value="grain">余粮</option>
+                        <option value="wood">木石</option>
+                        <option value="wealth">财货</option>
+                        <option value="bitter_salt">土苦盐</option>
+                        <option value="slave">奴隶（出货俘奴/隶农）</option>
+                      </select>
+                      <label for="npc-caravan-buy-select">求购目标</label>
+                      <select id="npc-caravan-buy-select" aria-label="加派商队求购目标">
+                        <option value="wealth">财货</option>
+                        <option value="salt">食盐</option>
+                        <option value="grain">粮食</option>
+                        <option value="wood">木石</option>
+                        <option value="metal">铜铁金属</option>
+                        <option value="slave">奴隶（购入隶农）</option>
+                      </select>
+                    </div>
+                    <div class="hint-text" id="npc-caravan-quote-preview" style="margin-bottom:4px"></div>
+                    <button class="npc-btn primary-cta" id="btn-send-caravan" type="button">立即加派一趟</button>
+                    <button class="npc-btn gold" id="btn-set-trade-priority" type="button">★ 设为自动商队优先目标</button>
+                  </div>
+
+                  <div class="npc-card">
+                    <div class="npc-subhead">对方已明科技（亮金★表领先我方，可学/可偷）</div>
+                    <div class="npc-tech-badges" id="npc-tech-badges"></div>
+                    <div id="npc-mission-status" class="hint-text"></div>
+                    <div class="npc-inline-row" id="npc-tech-pick-row">
+                      <select id="npc-tech-select" aria-label="选择求学或偷学科技"></select>
+                    </div>
+                    <div class="npc-btn-grid">
+                      <button class="npc-btn" id="btn-public-study" type="button">遣子弟游学 (60财50粮→+120点)</button>
+                      <button class="npc-btn gold" id="btn-steal-tech" type="button">贿赂偷师 (50财 · 30日窃技)</button>
+                      <button class="npc-btn gold" id="btn-steal-tech-heavy" type="button">重金挖徒 (80财 · 高概率+200点)</button>
+                    </div>
+                  </div>
+
+                  <details class="sub-block" id="npc-market-more">
+                    <summary class="sub-title"><span>更多行情与库存明细</span></summary>
+                    <div class="kv-list compact" id="npc-market-more-list"></div>
+                  </details>
+                </div>
+              </div>
+
+              <!-- 方舆 · 军政 -->
+              <div class="sub-tabpanel" id="subpanel-inspect-military" role="tabpanel" aria-labelledby="subtab-inspect-military" data-subpanel="inspect:military" hidden>
+                <!-- 附庸 / 宗亲分封治理 -->
+                <div class="sub-block" id="vassal-manage-wrap" style="margin-top:0;padding-top:0;border-top:0" hidden>
+                  <div class="sub-title">
+                    <span id="vassal-manage-title">属邑治理</span>
+                    <b id="vassal-manage-type">外姓附庸</b>
+                  </div>
+                  <div id="vassal-autonomous-wrap" class="npc-card">
+                    <label><input type="checkbox" id="vassal-autonomous-warfare" checked> 准许自主用兵</label>
+                    <p class="hint-text" id="vassal-autonomous-status">本邑自行选敌、支付军粮并取得战果。</p>
+                  </div>
+                  <div class="npc-card" id="vassal-loyalty-card">
+                    <div class="vassal-loy-head">
+                      <span id="vassal-loyalty-label">忠心 / 好感：72 / 100（每季 +0）</span>
+                      <span class="ambition-badge" id="vassal-ambition-badge">安分</span>
+                    </div>
+                    <div class="loyalty-bar-track"><div class="loyalty-bar-fill" id="vassal-loyalty-bar" style="width:72%;background:#6fd18b"></div></div>
+                    <small class="hint-text" id="vassal-loyalty-breakdown"></small>
+                    <button class="npc-btn gold" id="btn-vassal-comfort" type="button">🎁 赐盐帛安抚 (15财5盐或25粮 → 忠心+12)</button>
+                  </div>
+                  <div class="npc-card">
+                    <div class="npc-subhead">岁贡与三线经营</div>
+                    <div class="vassal-pill-row">
+                      <button class="vassal-pill" id="btn-vassal-trib-light" type="button">轻赋(好感↑)</button>
+                      <button class="vassal-pill active" id="btn-vassal-trib-normal" type="button">常赋(均衡)</button>
+                      <button class="vassal-pill" id="btn-vassal-trib-heavy" type="button">重赋(贡+45%)</button>
+                    </div>
+                    <div class="concubine-banner" id="vassal-tribute-preview">预计季贡：+0 粮 · +0 财</div>
+                    <div class="vassal-pill-row">
+                      <button class="vassal-pill active" id="btn-vassal-focus-agri" type="button">农耕屯田</button>
+                      <button class="vassal-pill" id="btn-vassal-focus-defense" type="button">修坞筑防</button>
+                      <button class="vassal-pill" id="btn-vassal-focus-trade" type="button">行商互市</button>
+                    </div>
+                    <p class="hint-text" id="vassal-upgrade-checklist"></p>
+                    <button class="npc-btn gold" id="btn-vassal-upgrade" type="button">🏗 赐资代升</button>
+                  </div>
+                  <div class="npc-card">
+                    <div class="npc-subhead">协军征发与遣散</div>
+                    <div class="draft-size-box vassal-levy-box" id="vassal-draft-split-box">
+                      <div class="draft-size-head">
+                        <span>属邑征召配比</span>
+                        <b id="vassal-split-label">前排 0 / 弓箭手 0</b>
+                      </div>
+                      <div class="draft-size-controls">
+                        <input type="range" id="vassal-archer-range" min="0" max="0" value="0" aria-label="属邑弓箭手配比滑块" />
+                        <input type="number" id="vassal-archer-input" min="0" max="0" value="0" aria-label="属邑弓箭手配比输入" />
+                      </div>
+                      <small class="draft-archer-hint" id="vassal-archer-hint">T3 豪强坞堡解锁弓箭手 · 每名弓箭手另耗主邑 3 木石 / 2 财</small>
+                    </div>
+                    <button class="npc-btn primary-cta" id="btn-vassal-levy" type="button">⚔ 征召独立属邑协军（本邑出兵 · 每年 1 次）</button>
+                    <button class="npc-btn" id="btn-vassal-disband" type="button" hidden>🌾 遣散本邑在外协军</button>
+                    <p class="hint-text" id="vassal-manage-note">外姓附庸计入名额上限；宗亲分封不占附庸名额，且岁贡与协军独立成军。</p>
+                  </div>
+
+                  <details class="sub-block" id="vassal-aid-fold">
+                    <summary class="sub-title"><span>拨给物资（主邑公仓 → 属邑仓库）</span></summary>
+                    <div class="npc-card" id="subject-aid" style="margin-top:4px">
+                      <form id="subject-aid-form" novalidate>
+                        <div class="npc-inline-row campaign-amounts subject-aid-grid">
+                          <label for="subject-aid-grain">粮 <input type="number" id="subject-aid-grain" name="grain" min="0" step="1" inputmode="numeric" aria-invalid="false"></label>
+                          <label for="subject-aid-salt">盐 <input type="number" id="subject-aid-salt" name="salt" min="0" step="1" inputmode="numeric" aria-invalid="false"></label>
+                          <label for="subject-aid-wood">木石 <input type="number" id="subject-aid-wood" name="wood" min="0" step="1" inputmode="numeric" aria-invalid="false"></label>
+                          <label for="subject-aid-wealth">财 <input type="number" id="subject-aid-wealth" name="wealth" min="0" step="1" inputmode="numeric" aria-invalid="false"></label>
+                        </div>
+                        <p class="hint-text" id="subject-aid-hint" role="status" aria-live="polite"></p>
+                        <button class="npc-btn gold" id="btn-subject-aid" type="submit">确认拨入属邑仓库</button>
+                      </form>
+                    </div>
+                  </details>
+
+                  <details class="sub-block" id="vassal-kin-fold">
+                    <summary class="sub-title"><span>主邑 ↔ 属邑双向迁户</span></summary>
+                    <div class="npc-card" id="kin-transfer-wrap" style="margin-top:4px" hidden>
+                      <div class="npc-subhead" id="kin-transfer-head">三、主邑 ↔ 属邑双向迁户（按主邑等级提额 · 耗10粮 · 冷却1季）</div>
+                      <div class="npc-inline-row">
+                        <select id="kin-transfer-kind" aria-label="选择调拨户籍类型">
+                          <option value="free">调拨自由户（外姓/姻亲/宗亲）</option>
+                          <option value="serf">调拨私属隶农</option>
+                        </select>
+                      </div>
+                      <div class="draft-size-box" id="transfer-size-box" style="margin:6px 0;" hidden>
+                        <div class="draft-size-head">
+                          <span>本次调拨户数</span>
+                          <b id="transfer-size-label">0 / 0 户</b>
+                        </div>
+                        <div class="draft-size-controls">
+                          <input type="range" id="transfer-count-range" min="1" max="3" value="3" aria-label="调拨户籍数量滑块" />
+                          <input type="number" id="transfer-count-input" min="1" max="3" value="3" aria-label="调拨户籍数量输入" />
+                        </div>
+                        <div class="draft-size-presets">
+                          <button type="button" class="draft-preset-btn" data-transfer-preset="min">少量</button>
+                          <button type="button" class="draft-preset-btn" data-transfer-preset="half">半数</button>
+                          <button type="button" class="draft-preset-btn" data-transfer-preset="max">最大</button>
+                        </div>
+                      </div>
+                      <div class="exp-action-row">
+                        <button class="npc-btn" id="btn-kin-pull" type="button">⬅ 迁民实主邑</button>
+                        <button class="npc-btn" id="btn-kin-push" type="button">➡ 拨户援属邑</button>
+                      </div>
+                      <p class="hint-text" id="kin-transfer-note"></p>
+                    </div>
+                  </details>
+                </div>
+
+                <!-- NPC 攻伐与会盟征讨 -->
+                <details class="sub-block" id="campaign-order-wrap" hidden>
+                  <summary class="sub-title"><span id="campaign-order-title">会盟征讨</span></summary>
+                  <div class="npc-card">
+                    <fieldset id="campaign-responders" class="campaign-responders"><legend>召集属邑</legend><div id="campaign-responder-list"></div></fieldset>
+                    <div class="npc-subhead">征服悬赏</div>
+                    <div class="npc-inline-row campaign-amounts">
+                      <label>粮 <input type="number" id="campaign-bounty-grain" min="0" step="1" inputmode="numeric"></label>
+                      <label>盐 <input type="number" id="campaign-bounty-salt" min="0" step="1" inputmode="numeric"></label>
+                      <label>财 <input type="number" id="campaign-bounty-wealth" min="0" step="1" inputmode="numeric"></label>
+                    </div>
+                    <p class="hint-text" id="campaign-order-preview" role="status"></p>
+                    <button class="npc-btn gold" id="btn-campaign-start" type="button">宣战并发布征讨令</button>
+                  </div>
+                </details>
+                <div class="sub-block" id="village-action-wrap" hidden>
+                  <div class="cb-badge invalid" id="cb-war-warning">⚠ 师出无名：无故宣战将扣威望与稳定</div>
+                  <button class="danger-btn" id="btn-attack-village" type="button">⚔️ 遣我军进攻此村（触发城邑响应）</button>
+                  <div class="cb-badge invalid" id="surprise-war-warning" role="note" hidden></div>
+                  <button class="danger-btn surprise-btn" id="btn-surprise-village" type="button" hidden>⚡ 近距奇袭此村</button>
+                  <p class="hint-text" id="attack-village-hint">直辖村落遭袭将直触发所属城/镇亲自兴兵；仅口头庇护村与远方中立村可截杀斥候或悄然吞并。</p>
+                </div>
+
+                <!-- 远野宗亲分封 / 河津架桥 / 戎狄 / 野外截击 -->
+                <div class="sub-block" id="wild-kin-found-wrap" hidden>
+                  <div class="sub-title"><span>宗亲分封 · 拓荒立分邑</span><b id="wild-kin-cap-tag">不占附庸名额</b></div>
+                  <div class="npc-card">
+                    <p class="hint-text" id="wild-kin-status">遣宗室子弟携核心户迁往此良地立寨，化作我氏宗亲分邑。</p>
+                    <button class="npc-btn gold" id="btn-found-kin-wild" type="button">🏛 遣宗亲拓荒立分邑 (3核心户·60粮·35木石·10盐)</button>
+                  </div>
+                </div>
+
+                <div class="sub-block" id="nomad-interaction-wrap" hidden>
+                  <div class="sub-title">
+                    <span>北境戎狄交互</span>
+                    <span class="nomad-tier-pill band" id="nomad-tier-pill">散户 · 游牧</span>
+                  </div>
+                  <div class="npc-card">
+                    <p class="hint-text" id="nomad-tier-desc">北境游猎营寨动态情报。</p>
+                    <div id="nomad-band-actions" class="npc-btn-grid" hidden>
+                      <button class="npc-btn" id="btn-nomad-barter" type="button">🏺 以粟易皮盐 (25粮 → +22财 +8盐)</button>
+                      <button class="npc-btn warn" id="btn-nomad-subjugate" type="button">⚔ 驱逐招降散户 (兵≥15/威望≥60 · 20粮→+4隶农)</button>
+                    </div>
+                    <div id="nomad-quanrong-actions" class="npc-btn-grid" hidden>
+                      <button class="npc-btn" id="btn-quanrong-barter" type="button">关西互市 · 25 粮换财、盐、铜铁</button>
+                      <button class="npc-btn warn" id="btn-assault-quanrong" type="button">出兵清剿犬戎营</button>
+                    </div>
+                    <div id="nomad-tribe-actions" hidden>
+                      <div class="npc-inline-row">
+                        <select id="nomad-target-select" aria-label="选择袭扰目标"></select>
+                        <button class="npc-btn warn" id="btn-hire-nomad" type="button">雇佣袭扰 (60粮10盐)</button>
+                      </div>
+                    </div>
+                    <div id="nomad-great-actions" class="npc-btn-grid" hidden>
+                      <button class="npc-btn gold" id="btn-nomad-great-bounty" type="button">🏆 讨灭大部落·献俘解邑 (30粮 → +120财 +45威望)</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="wild-actor-card" id="wild-actor-wrap" hidden>
+                  <div class="sub-title"><span id="wild-actor-title">野外敌部侦知</span><b id="wild-actor-stats">敌 10 人</b></div>
+                  <button class="danger-btn" id="btn-attack-wild-actor" type="button">⚔ 遣军追击截杀此野外敌军</button>
+                </div>
+
+                <div class="bridge-action-card" id="bridge-build-wrap" hidden>
+                  <div class="sub-title"><span>河津桥梁</span><b id="bridge-build-cost"></b></div>
+                  <select id="bridge-crossing-select" aria-label="选择对岸" hidden></select>
+                  <button class="policy-btn" id="btn-build-bridge" type="button">架设临时浮桥</button>
+                  <p class="hint-text" id="bridge-action-hint">提示：施工期间部队须驻守本岸；若对岸有敌军驻守，建造进度立即重置归零。</p>
+                </div>
+
+                <!-- 算子与斥候专差 -->
+                <div class="sub-block">
+                  <div class="sub-title"><span>图面关键算子与斥候专差</span></div>
+                  <div class="unit-outliner" id="unit-outliner"></div>
+                  <div id="scout-action-wrap" hidden>
+                    <button class="scout-btn" id="btn-auto-scout" type="button">🧭 遣【村外猎户】自动探查周边迷雾（视野3格·半径14格）</button>
+                    <div class="exp-action-row">
+                      <button class="npc-btn gold" id="btn-exp-salt" type="button">🦌 遣猎户荒滩寻盐 (10粮·15日)</button>
+                      <button class="npc-btn gold" id="btn-exp-mine" type="button">⛏ 遣猎户山麓勘矿 (10粮·15日)</button>
+                    </div>
+                    <p class="hint-text" id="exp-status-note">侦察人员空闲且余粮足即可专差寻盐或勘矿（冷却 1 季 · 概率触发秘脉或空耗干粮）。</p>
+                  </div>
+                  <div id="intercept-wrap" hidden><button class="intercept-btn" id="btn-intercept-scout" type="button"></button></div>
+                </div>
+
+                <details open class="sub-block" id="inspect-details-fold">
+                  <summary class="sub-title"><span>当前勘察地块 / 聚落详情</span></summary>
+                  <div class="kv-list compact" id="inspect-details">
+                    <div><span>选中地块</span><b>点击地图任意细碎地块</b></div>
+                  </div>
+                </details>
+                <p class="hint-text" id="army-order-hint">操作：点选【斥候/猎户】或【我军分队】，右键地图行军或直接右键敌部截击；主邑「治邑 · 人力」拨 1–2 户充任斥候即可出营探雾。</p>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <!-- 右下：地图图层小图标 + 可收起锻铜全景小地图 -->
+        <div class="minimap-dock" id="minimap-dock">
+          <div class="filter-bar" role="group" aria-label="地图图层切换">
+            <button class="flt-btn active" data-filter="political" type="button" title="政治版图图层（外交/归属着色）">版图</button>
+            <button class="flt-btn" data-filter="terrain" type="button" title="地貌地形图层（山地/平原/险隘）">地形</button>
+            <button class="flt-btn" data-filter="water" type="button" title="近水涝区图层（水距肥力/泛滥带）">水涝</button>
+            <button class="flt-btn icon" id="btn-minimap-home" type="button" title="居中主邑">⌖</button>
+            <button class="flt-btn icon" id="btn-locator-mini" type="button" title="晋国、王畿与河西方舆">🌏</button>
+            <button class="flt-btn icon" id="btn-minimap-toggle" type="button" title="收起/展开小地图 [M]" aria-expanded="true">🗺</button>
+          </div>
+          <div class="minimap-wrap" id="minimap-wrap">
+            <canvas id="minimap-canvas" width="200" height="200"></canvas>
+            <div class="minimap-label">晋国全境舆图（点击跳转 · 淡金虚线为官道）</div>
+          </div>
+        </div>
+
+        <!-- 底部居中：类《钢铁雄心4》军团统领槽 & 分队微操栏 -->
+        <div class="commander-dock" id="commander-dock" hidden></div>
+
+        <!-- 实时战况胶囊按钮（点击展开左侧非阻塞战况抽屉） -->
+        <button class="combat-pill-btn" id="combat-minimized-pill" type="button" hidden>⚔ 交战中 (1场 · 查看战报)</button>
+
+        <!-- 悬浮暗金信息卡 -->
+        <div class="map-tooltip" id="map-tooltip" hidden></div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ======================== 居中事件弹窗：敌军逼近村庄 3 格自动暂停 ======================== -->
+  <div class="event-modal" id="threat-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker" id="threat-kicker">烽火告警 · 猎户斥候急报 · 时间已暂停</p>
+          <h3 id="threat-title">敌部逼近村界三里以内！</h3>
+        </div>
+        <span class="pause-pill" id="threat-pause-badge">⏸ 已自动暂停</span>
+      </div>
+      <p class="event-body" id="threat-desc">我村猎户斥候于村外林莽侦知敌军迫近，正回村敲锣告警并兼程赶往友好城镇【解邑】求援。平时乡民力农并无常备军，请宗主即刻决断！</p>
+      <div class="event-choices">
+        <button class="choice-btn" id="threat-opt-militia" type="button">
+          <b>鸣锣聚众 · 征发木石乡勇（15 人）</b>
+          <small>立即于本村集结低战力木石乡勇（攻6 防6 士气55）迎敌守御 · 稳定 -3</small>
+        </button>
+        <button class="choice-btn" id="threat-opt-fortify" type="button">
+          <b>敛藏入窖 · 闭栅固守两季</b>
+          <small>不出征野战，凭木栅土垣拒敌（本季与下季受掠减半，乡勇守城防+35%）</small>
+        </button>
+        <button class="choice-btn" id="threat-opt-bribe" type="button">
+          <b>遣使馈粟 · 纳粮买路退敌</b>
+          <small>耗公仓 40 粮 + 5 食盐犒退来敌，免动干戈保境安民</small>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 居中事件弹窗：庇护城镇遣使探查兼并之事 ======================== -->
+  <div class="event-modal" id="protector-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker" id="protector-kicker">宗主庇护 · 使者临门勘问 · 时间已暂停</p>
+          <h3 id="protector-title">【解邑】遣使探查私吞附庸之事！</h3>
+        </div>
+        <span class="pause-pill">⏸ 已自动暂停</span>
+      </div>
+      <p class="event-body" id="protector-desc">我军既克同受【解邑】庇护之村落，消息已抵解邑宗庭。鉴于我宗尚属新附小村，解邑暂未直接兴师，特遣使者临村探查——奉上税钱贿赂可息事宁人；若拒不纳贿，必遭严词警告，再犯则立刻交恶问罪！</p>
+      <div class="event-choices">
+        <button class="choice-btn" id="protector-opt-bribe" type="button">
+          <b>奉上税钱贿赂（-50 财）· 息事宁人</b>
+          <small id="protector-bribe-desc">提交 50 财货物打点解邑使者，结束本次探查，维持【解邑】蓝色友好庇护状态</small>
+        </button>
+        <button class="choice-btn" id="protector-opt-refuse" type="button">
+          <b>拒缴税钱贿赂 · 强硬回应</b>
+          <small>省下财货但激怒解邑使者：解邑将给予严词警告（下次再攻打受庇护村落将直接翻红交恶）</small>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== EU4 式大地图非阻塞实时战况抽屉 ======================== -->
+  <div class="combat-modal combat-drawer" id="combat-modal" hidden>
+    <div class="combat-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="combat-tabs" id="combat-tabs-row" hidden></div>
+      <div class="combat-head">
+        <div>
+          <p class="kicker" id="combat-loc">中条山地 · 大地图实时交锋</p>
+          <h3 id="combat-title">两军接战（常速自动逐日跳算）</h3>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="combat-day" id="combat-day">第 1 日</span>
+          <button class="tool-pill" id="btn-combat-drawer-close" type="button" title="收起战况抽屉（战斗在地图自动继续）">✕</button>
+        </div>
+      </div>
+      <div class="combat-badges" id="combat-modifiers"></div>
+      <div class="crossing-debuff-banner" id="combat-crossing-banner" hidden></div>
+      <div class="combat-width-line" id="combat-width-line">正面宽度：50 人 · 双方均已全数展开</div>
+      <div class="combat-sides">
+        <div class="side player-side">
+          <div class="side-name" id="c-p-name">我军 · 木石乡勇</div>
+          <div class="bar-label"><span>兵力</span><b id="c-p-hp">15 人</b></div>
+          <div class="bar-track"><div class="bar-fill hp" id="c-p-hp-bar"></div></div>
+          <div class="bar-label"><span>士气</span><b id="c-p-mor">55 / 55</b></div>
+          <div class="bar-track"><div class="bar-fill mor" id="c-p-mor-bar"></div></div>
+          <div class="combat-units-list" id="c-p-units"></div>
+        </div>
+        <div class="vs-mark">⚔</div>
+        <div class="side enemy-side">
+          <div class="side-name" id="c-e-name">敌军 · 游猎狄人</div>
+          <div class="bar-label"><span>兵力</span><b id="c-e-hp">20 人</b></div>
+          <div class="bar-track"><div class="bar-fill hp enemy" id="c-e-hp-bar"></div></div>
+          <div class="bar-label"><span>士气</span><b id="c-e-mor">75 / 75</b></div>
+          <div class="bar-track"><div class="bar-fill mor" id="c-e-mor-bar"></div></div>
+          <div class="combat-units-list" id="c-e-units"></div>
+        </div>
+      </div>
+      <div class="combat-cmds">
+        <button class="cmd-btn" data-stance="hold" type="button"><b>扼守险隘</b><small>伤亡-40% 消耗拖延</small></button>
+        <button class="cmd-btn active" data-stance="steady" type="button"><b>稳阵交锋</b><small>攻守均衡 待援添油</small></button>
+        <button class="cmd-btn" data-stance="assault" type="button"><b>全军突击</b><small>攻+30% 敌士气重挫</small></button>
+        <button class="cmd-btn retreat" id="btn-combat-retreat" data-cmd="cmd_disengage" type="button"><b>断尾撤退</b><small id="combat-retreat-hint">前3日锁死</small></button>
+      </div>
+      <div class="combat-log tab-scroll-area" id="combat-log"></div>
+    </div>
+  </div>
+
+  <!-- ======================== 居中事件弹窗：前三年春汛水利预警 ======================== -->
+  <div class="event-modal" id="flood-warning-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker">河防预警 · 水文天象观测 · 时间已暂停</p>
+          <h3 id="flood-warn-title">今年夏汛水势预报</h3>
+        </div>
+        <span class="pause-pill">⏸ 已自动暂停</span>
+      </div>
+      <p class="event-body" id="flood-warn-desc"></p>
+      <div class="event-choices">
+        <button class="choice-btn" id="flood-warn-go-water" type="button">
+          <b>立即前往「执政 → 人力」加派治水修堤民夫</b>
+          <small>保证治水人户达标（≥12% 保 Lv.1、≥22% 保 Lv.2、≥30% 需科技可建 Lv.3）</small>
+        </button>
+        <button class="choice-btn" id="flood-warn-confirm" type="button">
+          <b>已知晓水情，续推政局</b>
+          <small>退出弹窗，稍后自行斟酌抗洪调度</small>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 108 动态春秋事件通用居中弹窗 ======================== -->
+  <div class="event-modal" id="dynamic-event-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker" id="dyn-ev-kicker">春秋纪事 · 动态抉择 · 时间已暂停</p>
+          <h3 id="dyn-ev-title">事件标题</h3>
+        </div>
+        <span class="pause-pill" id="dyn-ev-id">EVT_01</span>
+      </div>
+      <p class="event-body" id="dyn-ev-desc"></p>
+      <div class="event-choices" id="dyn-ev-choices"></div>
+    </div>
+  </div>
+
+  <!-- ======================== 基础设置弹窗（音量 / 交互 / 本地存档） ======================== -->
+  <div class="event-modal" id="settings-modal" hidden>
+    <div class="event-card settings-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker">系统配置 · 乐律与舆图操控</p>
+          <h3>基础设置</h3>
+        </div>
+        <button class="tool-pill" id="settings-close-x" type="button" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="settings-list">
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>古琴编钟音乐音量</b>
+            <small>调节主旋律背景琴音大小（实时保存）</small>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-bgm-vol" type="range" min="0" max="100" step="1" value="42" aria-label="背景音乐音量">
+            <span class="vol-num" id="set-bgm-val">42%</span>
+            <button class="tool-pill active" id="set-bgm-toggle" type="button">开启</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>春秋器乐音效音量</b>
+            <small>击磬、行军鼓、烽火告警、兵戈声响</small>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-sfx-vol" type="range" min="0" max="100" step="1" value="85" aria-label="交互音效音量">
+            <span class="vol-num" id="set-sfx-val">85%</span>
+            <button class="tool-pill active" id="set-sfx-toggle" type="button">开启</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>P 社四边边缘滚屏</b>
+            <small>鼠标移近地图四边自动平移视野</small>
+          </div>
+          <div class="setting-ctrl">
+            <button class="tool-pill active" id="set-edge-toggle" type="button">已开启</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>边缘滚屏感应宽度</b>
+            <small>增大后更易在地图四边触发平滑滚屏（24–96 px，默认 56 px）</small>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-edge-margin" type="range" min="24" max="96" step="4" value="56" aria-label="边缘滚屏感应宽度">
+            <span class="vol-num" id="set-edge-margin-val">56px</span>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>视角滚屏移动速度</b>
+            <small>控制边缘滚屏与 WASD/方向键的平移速率（0.5×–2.0×）</small>
+          </div>
+          <div class="setting-ctrl">
+            <input id="set-edge-speed" type="range" min="50" max="200" step="10" value="100" aria-label="视角滚屏移动速度">
+            <span class="vol-num" id="set-edge-speed-val">1.0×</span>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>全屏沉浸视图</b>
+            <small>桌面端或浏览器全屏模式切换 [F11]</small>
+          </div>
+          <div class="setting-ctrl">
+            <button class="tool-pill" id="set-fullscreen-btn" type="button">切换全屏</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">
+            <b>宗社初立 · 五步新手引导</b>
+            <small id="set-tutorial-state">状态：进行中</small>
+          </div>
+          <div class="setting-ctrl">
+            <button class="tool-pill" id="set-tutorial-restart" type="button">重开新手引导</button>
+          </div>
+        </div>
+      </div>
+      <div class="sub-block" style="margin: 8px 0 12px;">
+        <div class="sub-title"><span>宗社卷宗 · 本地存档与读档（季末自动保存）</span></div>
+        <div class="save-slots-list" id="save-slots-wrap"></div>
+      </div>
+      <div class="settings-actions">
+        <button class="ghost-btn" id="settings-reset" type="button">恢复默认设置</button>
+        <button class="primary-btn" id="settings-close" type="button">保存并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 战后处置：直属收附、交付收附或破村掳口 -->
+  <div class="event-modal" id="conquest-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <p class="kicker">破寨献俘 · 战后处置 · 时间已暂停</p>
+      <h3 id="conquest-title">已破【某某村】木栅，如何处置此邑？</h3>
+      <p id="conquest-desc">攻克敌聚落后，可受其质子纳为外姓附庸，或破村掳口夷平此寨、掳男丁为隶农并纳女口广嗣充实主邑。</p>
+      <div class="kv-list">
+        <div><span>当前附庸名额与主邑户数</span><b id="conquest-cap-info">外姓附庸 0/1 · 主邑 15 户</b></div>
+      </div>
+      <div class="conquest-choices">
+        <button class="conquest-btn" id="conquest-opt-vassal" type="button">
+          <strong>📜 一、纳为外姓附庸</strong>
+          <span>保留原氏宗族自治上贡、可征发乡勇与指定农/防/商倾向（占用 1 席外姓附庸上限，受忠心好感约束）。</span>
+        </button>
+        <div class="npc-card" id="conquest-subvassal-wrap" hidden>
+          <div class="npc-subhead">交由属邑收附</div>
+          <div class="npc-inline-row">
+            <select id="conquest-subvassal-parent" aria-label="请选择接收战败村的属邑"></select>
+            <button class="npc-btn gold" id="conquest-opt-subvassal" type="button">交付</button>
+          </div>
+          <p class="hint-text" id="conquest-subvassal-hint"></p>
+        </div>
+        <button class="conquest-btn enslave" id="conquest-opt-enslave" type="button">
+          <strong>⛓ 二、破村掳口 · 夷村实主邑</strong>
+          <span id="conquest-enslave-desc">拆毁除籍释放空位（按战后现存户数动态核算男丁充隶农、女口入纳室广嗣与实额抄没，威望 -8）。</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 攻克【解邑城】里程碑霸业 / 自由沙盘抉择弹窗 -->
+  <div class="event-modal" id="major-victory-modal" hidden>
+    <div class="event-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <p class="kicker">克城定鼎 · 破除解池垄断 · 里程碑抉择</p>
+      <h3 id="major-victory-title">已克国都【解邑城】！河东格局易主！</h3>
+      <p id="major-victory-desc">我宗亲率虎贲攻克国都【解邑城】，解邑君族降服，解池盐利归于我宗（此后每季额外入账 +25 盐），请宗主定夺后局：</p>
+      <div class="kv-list">
+        <div><span>克城战果与解池盐利</span><b id="major-victory-stats">+80 盐 · +180 财 · +220 粮 · 每季盐利 +25</b></div>
+      </div>
+      <div class="conquest-choices">
+        <button class="conquest-btn" id="major-victory-claim" type="button">
+          <strong>🏆 定鼎河东 · 登临霸业</strong>
+          <span>铭刻晋南霸业纪元（标记克城胜利），并可继续巡视河东山川与宗社庶政。</span>
+        </button>
+        <button class="conquest-btn" id="major-victory-sandbox" type="button">
+          <strong>🗺 破城立威 · 继续自由沙盘</strong>
+          <span>暂不封鼎，继续统筹解邑盐池与北境狄野，角逐三代诸侯格局。</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🌏 九州方舆定位弹窗 -->
+  <div class="event-modal" id="locator-modal" hidden>
+    <div class="event-card locator-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="locator-header">
+        <div>
+          <p class="kicker">春秋方舆 · 公元前 730—前 640 年</p>
+          <h3>晋国、王畿与河西方舆</h3>
+        </div>
+        <button class="tool-pill" id="locator-close-x" type="button" aria-label="关闭方舆定位">✕</button>
+      </div>
+      <div class="locator-img-wrap">
+        <img src="assets/hedong_jin_locator.png" alt="河东残鼎·春秋列国全局定位（前730—前640）。左图为东亚与春秋诸侯格局，右图为 V9.2 晋国、王畿与河西沙盘（太行—王屋—中条 N 形交汇、汾水东北延展、沁水入河内、解池与各城邑）。" />
+      </div>
+      <div class="locator-meta-bar">
+        <span id="locator-stats-line">全晋格局：翼城（晋侯主都）· 解邑城 · 洛邑王城 · 梁芮与秦前哨 · 初始村落 40 · 戎狄营寨 11 处</span>
+        <div class="locator-zhou-actions" aria-label="朝贡周室">
+          <span id="locator-zhou-favor">周室好感 15</span>
+          <button class="npc-btn" type="button" data-zhou-tribute="salt">贡盐 · 120 财 + 15 盐</button>
+          <button class="npc-btn" type="button" data-zhou-tribute="copper">贡铜 · 120 财 + 12 铜</button>
+        </div>
+        <button class="primary-btn" id="locator-close" type="button" style="width:auto;margin:0;padding:8px 18px;">归返全境沙盘</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ❓ 快捷键与界面操控总览弹窗 [F1] -->
+  <div class="event-modal" id="help-modal" hidden>
+    <div class="event-card settings-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker">舆图御令 · 快捷按键与收放说明</p>
+          <h3>快捷键与界面指引 [F1]</h3>
+        </div>
+        <button class="tool-pill" id="help-close-x" type="button" aria-label="关闭快捷键说明">✕</button>
+      </div>
+      <div class="help-shortcut-grid">
+        <div><kbd>Space</kbd><span>暂停 / 继续时间流逝</span></div>
+        <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd><span>切换 1× / 2× / 4× 流速</span></div>
+        <div><kbd>W A S D</kbd> / <kbd>↑↓←→</kbd><span>平滑平移大地图视野</span></div>
+        <div><kbd>Tab</kbd><span>隐藏 / 恢复右侧政务栏</span></div>
+        <div><kbd>M</kbd><span>收起 / 展开右下小地图</span></div>
+        <div><kbd>H</kbd><span>隐藏 / 恢复全部界面（全景览图）</span></div>
+        <div><kbd>Esc</kbd><span>关闭浮窗 / 收起面板或打开设置</span></div>
+        <div><kbd>F1</kbd> / <kbd>F11</kbd><span>快捷键总览 / 全屏切换</span></div>
+      </div>
+      <p class="hint-text">提示：鼠标移至屏幕最外圈四边（含顶栏上方与四角）可直接滚屏；右侧政务面板支持点击竖排导轨收起或拖拽左沿自由调整宽度，所有界面收放记忆跨网页与桌面端同步保存。</p>
+      <div class="settings-actions">
+        <button class="primary-btn" id="help-close" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="event-modal" id="state-founding-modal" role="dialog" aria-modal="true" aria-labelledby="state-founding-title" hidden>
+    <div class="event-card">
+      <p class="kicker">礼政 · 建号</p>
+      <h3 id="state-founding-title">筑城称国 · 建号立邦</h3>
+      <p id="state-founding-info"></p>
+      <p class="hint-text" id="state-royal-info"></p>
+      <form id="state-founding-form">
+        <label for="state-founding-name">国号（1–2 字）</label>
+        <input type="text" id="state-founding-name" maxlength="2" autocomplete="off">
+        <div class="exp-action-row">
+          <button class="npc-btn" type="button" data-state-name="魏">魏</button>
+          <button class="npc-btn" type="button" data-state-name="韩">韩</button>
+          <button class="npc-btn" type="button" data-state-name="耿">耿</button>
+          <button class="npc-btn" type="button" data-state-name="霍">霍</button>
+          <button class="npc-btn" type="button" data-state-name="荀">荀</button>
+          <button class="npc-btn" type="button" data-state-name="焦">焦</button>
+        </div>
+        <p class="hint-text" id="state-founding-error" role="status"></p>
+        <div class="settings-actions state-founding-actions">
+          <button class="primary-btn" type="submit" value="hegemon">霸道自立建号</button>
+          <button class="ghost-btn" type="submit" id="state-royal-submit" value="royal_investiture">奉表洛邑请命册封</button>
+          <button class="ghost-btn" id="state-founding-close" type="button">取消</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <div class="event-modal" id="money-recruit-modal" role="dialog" aria-modal="true" aria-labelledby="money-recruit-title" hidden>
+    <div class="event-card mr-modal-card">
+      <p class="kicker">礼政 · 户籍</p>
+      <div class="mr-modal-head">
+        <h3 id="money-recruit-title">重金招户</h3>
+        <span class="badge-tag" id="money-recruit-reach-badge">半径 16 格</span>
+      </div>
+      <div class="mr-summary-bar" id="money-recruit-summary"></div>
+      <div class="mr-target-row">
+        <label for="money-recruit-target">招徕目标</label>
+        <select id="money-recruit-target"></select>
+      </div>
+      <p class="mr-note" id="money-recruit-note"></p>
+      <div class="conquest-choices">
+        <button class="conquest-btn" id="money-recruit-spend-150" type="button"><strong>投入 150 财</strong><span id="money-recruit-preview-150"></span></button>
+        <button class="conquest-btn" id="money-recruit-spend-400" type="button"><strong>投入 400 财</strong><span id="money-recruit-preview-400"></span></button>
+        <button class="conquest-btn" id="money-recruit-spend-900" type="button"><strong>投入 900 财</strong><span id="money-recruit-preview-900"></span></button>
+      </div>
+      <p class="mr-feedback" id="money-recruit-feedback" hidden></p>
+      <div class="mr-auto-card" id="auto-money-recruit-box">
+        <div class="mr-auto-head">
+          <div>
+            <b>自动重金招户</b>
+            <small>换季与敌邑动摇时按策自动散财，同邑每季仍限 1 次</small>
+          </div>
+          <button class="npc-btn mr-toggle-btn" id="btn-auto-money-recruit-toggle" type="button" aria-pressed="false">已关闭</button>
+        </div>
+        <div class="mr-auto-grid">
+          <div class="mr-auto-field">
+            <label for="auto-mr-tier">出资档位</label>
+            <select id="auto-mr-tier">
+              <option value="150">150 财（1–2户·好感-20）</option>
+              <option value="400">400 财（2–4户·好感-28）</option>
+              <option value="900">900 财（3–6户·好感-35）</option>
+            </select>
+          </div>
+          <div class="mr-auto-field">
+            <label for="auto-mr-reserve">公仓留底</label>
+            <select id="auto-mr-reserve">
+              <option value="0">0 财（不留底）</option>
+              <option value="300">300 财</option>
+              <option value="600">600 财（默认）</option>
+              <option value="1200">1200 财</option>
+              <option value="2000">2000 财</option>
+            </select>
+          </div>
+          <div class="mr-auto-field">
+            <label for="auto-mr-diplo">外交避嫌</label>
+            <select id="auto-mr-diplo">
+              <option value="skip_friendly">跳过友好/盟友/联姻（好感≥20）</option>
+              <option value="cold_only">仅冷淡或敌对聚落（好感≤0）</option>
+              <option value="any">不限好感（含友好聚落）</option>
+            </select>
+          </div>
+          <div class="mr-auto-field">
+            <label for="auto-mr-cap">每季上限</label>
+            <select id="auto-mr-cap">
+              <option value="1">1 邑 / 季</option>
+              <option value="2">2 邑 / 季</option>
+              <option value="3">3 邑 / 季（默认）</option>
+              <option value="5">5 邑 / 季</option>
+              <option value="0">不限次数</option>
+            </select>
+          </div>
+        </div>
+        <div class="trade-status-line stopped" id="auto-mr-status">已关闭（默认：单次400财 · 留底600财 · 跳过友好/盟友 · 每季限3邑）</div>
+      </div>
+      <div class="settings-actions"><button class="ghost-btn" id="money-recruit-close" type="button">返回</button></div>
+    </div>
+  </div>
+  <div class="event-modal" id="bandit-extortion-modal" role="dialog" aria-modal="true" aria-labelledby="bandit-extortion-title" hidden>
+    <div class="event-card">
+      <h3 id="bandit-extortion-title">游匪索赎</h3>
+      <p id="bandit-extortion-detail"></p>
+      <div class="conquest-choices">
+        <button class="conquest-btn" id="bandit-extortion-pay" type="button">
+          <strong>交钱粮退敌</strong><span id="bandit-extortion-terms"></span>
+        </button>
+        <button class="conquest-btn" id="bandit-extortion-fight" type="button">
+          <strong>拒付迎敌</strong><span>备战，守住粮仓</span>
+        </button>
+      </div>
+    </div>
+  </div>
+  <div class="event-modal" id="protected-attack-modal" role="dialog" aria-modal="true" aria-labelledby="protected-attack-title" hidden>
+    <div class="event-card">
+      <p class="kicker">名义庇护 · 时间已暂停</p>
+      <h3 id="protected-attack-title">庇护村告急</h3>
+      <p id="protected-attack-detail"></p>
+      <div class="conquest-choices">
+        <button class="conquest-btn" id="protected-attack-demand" type="button">
+          <strong>💰 遣使问罪，索要钱粮息事宁人</strong><span id="protected-attack-demand-preview"></span>
+        </button>
+        <button class="conquest-btn" id="protected-attack-claim" type="button">
+          <strong>⚖ 绝不姑息，直接宣称问罪</strong><span>获得 540 日正当宣称 · 进攻方好感 -40 · 附庸忠心及庇护村好感 +5</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <section id="war-ledger-panel" class="war-ledger-panel" aria-labelledby="war-ledger-title" hidden>
+    <header class="war-ledger-heading">
+      <h2 id="war-ledger-title">战争簿</h2>
+      <button id="war-ledger-close" type="button" aria-label="关闭面板">✕</button>
+    </header>
+    <p id="war-ledger-status" role="status"></p>
+    <div id="war-ledger-records" class="war-ledger-scroll"></div>
+  </section>
+</body>
+</html>
