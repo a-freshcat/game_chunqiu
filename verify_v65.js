@@ -1,111 +1,13 @@
 const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
 const http = require('http');
 const { spawn } = require('child_process');
 const assert = require('assert');
+const { loadHeadlessHud } = require('./regression/headless');
+const { selectCases } = require('./regression/cases');
+const { assertRejectedSave } = require('./regression/save-fixture');
 
 const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, 'mvp_web', 'data');
-const JS_DIR = path.join(ROOT, 'mvp_web', 'js');
-
-global.window = global;
-global.performance = { now: () => 0 };
-
-function createDomAndStorage() {
-  const store = new Map();
-  const noop = () => {};
-  const parentStub = {
-    style: {},
-    addEventListener: noop,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
-    querySelectorAll: () => [],
-  };
-  const makeEl = (id = '') => ({
-    id,
-    parentElement: parentStub,
-    style: {},
-    dataset: {},
-    classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
-    attributes: {},
-    children: [],
-    textContent: '',
-    innerHTML: '',
-    value: 'smart',
-    hidden: false,
-    disabled: false,
-    title: '',
-    clientWidth: 1280,
-    clientHeight: 800,
-    closest: () => null,
-    contains: () => false,
-    setAttribute: noop,
-    getAttribute: () => null,
-    addEventListener: noop,
-    querySelectorAll: () => [],
-    querySelector: () => null,
-    getContext: () => ({
-      save: noop, restore: noop, clearRect: noop, fillRect: noop, strokeRect: noop,
-      beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, arc: noop,
-      fill: noop, stroke: noop, translate: noop, scale: noop, drawImage: noop,
-      setLineDash: noop, measureText: () => ({ width: 20 }), fillText: noop,
-      createRadialGradient: () => ({ addColorStop: noop }),
-      createImageData: (w = 1, h = 1) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      getImageData: (_x, _y, w = 1, h = 1) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData: noop,
-    }),
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
-  });
-  const els = new Map();
-  global.document = {
-    body: makeEl('body'),
-    fullscreenElement: null,
-    createElement: (tag) => makeEl(tag),
-    getElementById: (id) => {
-      if (!els.has(id)) els.set(id, makeEl(id));
-      return els.get(id);
-    },
-    querySelectorAll: () => [],
-    addEventListener: noop,
-  };
-  global.localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, String(v)),
-    removeItem: (k) => store.delete(k),
-    clear: () => store.clear(),
-  };
-  global.window.addEventListener = noop;
-  global.window.removeEventListener = noop;
-  global.Audio = class {
-    constructor() { this.loop = false; this.volume = 0; }
-    play() { return Promise.resolve(); }
-    pause() {}
-    addEventListener() {}
-  };
-  global.Image = class {
-    set src(_) { if (this.onload) setImmediate(this.onload); }
-  };
-  global.fetch = async () => ({ ok: false });
-  global.requestAnimationFrame = noop;
-  return { store, els };
-}
-
-createDomAndStorage();
-
-for (const f of [
-  path.join(DATA_DIR, 'balance_config_v5.js'),
-  path.join(DATA_DIR, 'provinces_v5_meta.js'),
-  path.join(DATA_DIR, 'atlas_v5.js'),
-  path.join(DATA_DIR, 'events_v5_108.js'),
-  path.join(JS_DIR, 'sim_engine.js'),
-  path.join(JS_DIR, 'audio_sfx.js'),
-  path.join(JS_DIR, 'actors_combat.js'),
-  path.join(JS_DIR, 'events_engine.js'),
-  path.join(JS_DIR, 'map_renderer.js'),
-  path.join(JS_DIR, 'ui_hud.js'),
-]) {
-  vm.runInThisContext(fs.readFileSync(f, 'utf8'), { filename: f });
-}
 
 function createCtrl() {
   const ctrl = global.HedongHUD.createGameController('farm', 'easy');
@@ -217,6 +119,7 @@ function httpRequest(port, method, urlPath, body = null) {
       res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Desktop request timed out on port ' + port)));
     if (data) req.write(data);
     req.end();
   });
@@ -229,7 +132,10 @@ function startDesktopServer(exePath, port, savesDir) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
-    const timer = setTimeout(() => reject(new Error(`Timeout starting desktop server on port ${port}: ${out}`)), 8000);
+    const timer = setTimeout(async () => {
+      await killChild(child);
+      reject(new Error(`Timeout starting desktop server on port ${port}: ${out}`));
+    }, 8000);
     child.stdout.on('data', (d) => {
       out += d.toString('utf8');
       if (out.includes(`LISTENING:${port}`)) {
@@ -238,6 +144,10 @@ function startDesktopServer(exePath, port, savesDir) {
       }
     });
     child.stderr.on('data', (d) => { out += d.toString('utf8'); });
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
     child.on('exit', (code) => {
       clearTimeout(timer);
       reject(new Error(`Desktop server exited early (${code}): ${out}`));
@@ -248,9 +158,12 @@ function startDesktopServer(exePath, port, savesDir) {
 function killChild(child) {
   return new Promise((resolve) => {
     if (!child || child.killed || child.exitCode !== null) return resolve();
-    child.once('exit', () => resolve());
+    const fallback = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 1000);
+    child.once('exit', () => {
+      clearTimeout(fallback);
+      resolve();
+    });
     child.kill();
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(); }, 1000);
   });
 }
 
@@ -316,31 +229,26 @@ function testReq3CorruptSaveAtomicRollbackPreservesSpeed() {
     events: ctrl.eventEngine.exportState(),
   };
 
-  // Case A: Missing resources.wealth
+  const readLiveState = () => ({
+    speed: ctrl.sim.speed,
+    lastNonZeroSpeed: ctrl.sim.lastNonZeroSpeed,
+    grain: ctrl.sim.resources.grain,
+    year: ctrl.sim.year,
+  });
   const badWealth = JSON.parse(JSON.stringify(goodPack));
   delete badWealth.sim.resources.wealth;
-  global.localStorage.setItem('hedong_v5_save_1', JSON.stringify(badWealth));
-  assert.strictEqual(ctrl.loadSlot('1'), false, 'reject save missing resources.wealth');
-  assert.strictEqual(ctrl.sim.speed, 4, 'speed=4 preserved after Case A');
-  assert.strictEqual(ctrl.sim.lastNonZeroSpeed, 4, 'lastNonZeroSpeed=4 preserved after Case A');
-  assert.strictEqual(ctrl.sim.resources.grain, 654);
-
-  // Case B: Actor with non-existent provId 999999
-  const badActorProv = JSON.parse(JSON.stringify(goodPack));
-  badActorProv.actors.actors[0].provId = 999999;
-  global.localStorage.setItem('hedong_v5_save_2', JSON.stringify(badActorProv));
-  assert.strictEqual(ctrl.loadSlot('2'), false, 'reject save with non-existent actor provId');
-  assert.strictEqual(ctrl.sim.speed, 4, 'speed=4 preserved after Case B');
-  assert.strictEqual(ctrl.sim.lastNonZeroSpeed, 4, 'lastNonZeroSpeed=4 preserved after Case B');
-
-  // Case C: Non-array firedOnce
+  const badActor = JSON.parse(JSON.stringify(goodPack));
+  badActor.actors.actors[0].provId = 999999;
   const badEvents = JSON.parse(JSON.stringify(goodPack));
   badEvents.events.firedOnce = 'corrupt_string';
-  global.localStorage.setItem('hedong_v5_save_3', JSON.stringify(badEvents));
-  assert.strictEqual(ctrl.loadSlot('3'), false, 'reject save with non-array firedOnce');
-  assert.strictEqual(ctrl.sim.speed, 4, 'speed=4 preserved after Case C');
-  assert.strictEqual(ctrl.sim.lastNonZeroSpeed, 4, 'lastNonZeroSpeed=4 preserved after Case C');
-  assert.strictEqual(ctrl.sim.year, 5);
+  const invalidSaves = [
+    ['1', badWealth, 'missing resources.wealth'],
+    ['2', badActor, 'non-existent actor provId'],
+    ['3', badEvents, 'non-array firedOnce'],
+  ];
+  for (const [slot, invalidSave, message] of invalidSaves) {
+    assertRejectedSave(ctrl.loadSlot, slot, invalidSave, readLiveState, 'reject save with ' + message);
+  }
 
   console.log('[PASS] Req 3 (P0 #2): Missing wealth, invalid provId & non-array firedOnce all rejected atomically with 4x speed preserved OK');
 }
@@ -795,20 +703,27 @@ function testAuditP1QuwoRebuiltSlotIsT1NotT3() {
 }
 
 (async () => {
-  testReq1MajorCityAndTownSiege();
-  await testReq2DesktopDiskPersistenceAcrossPortChange();
-  testReq3CorruptSaveAtomicRollbackPreservesSpeed();
-  testReq4SeasonEndAutoSaveFullDay();
-  testReq5KinTransferNoExternalLaundering();
-  testReq6ZeroWealthBlocksEvtTech03Ransom();
-  testReq7AutoCaravanRedZoneStrictAvoidAndStrandedAbort();
-  testReq8MercRaiderVassalCancelAndLowPopLoss();
-  testAuditP0DiskWriteFailurePreservesBackup();
-  testAuditP1RedZoneClearedCaravanResumesFullReturn();
-  testAuditP1MutualWipeDoesNotPurgeMajorFaction();
-  testAuditP1QuwoRebuiltSlotIsT1NotT3();
-  console.log('ALL V6.5 FINAL CLOSURE + AUDIT REGRESSION CHECKS (12 ITEMS) PASSED!');
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
+  const cases = {
+    'siege': testReq1MajorCityAndTownSiege,
+    'desktop': testReq2DesktopDiskPersistenceAcrossPortChange,
+    'bad-save': testReq3CorruptSaveAtomicRollbackPreservesSpeed,
+    'autosave': testReq4SeasonEndAutoSaveFullDay,
+    'kin-migration': testReq5KinTransferNoExternalLaundering,
+    'ransom': testReq6ZeroWealthBlocksEvtTech03Ransom,
+    'caravan-avoidance': testReq7AutoCaravanRedZoneStrictAvoidAndStrandedAbort,
+    'mercenary-recall': testReq8MercRaiderVassalCancelAndLowPopLoss,
+    'disk-backup': testAuditP0DiskWriteFailurePreservesBackup,
+    'caravan-return': testAuditP1RedZoneClearedCaravanResumesFullReturn,
+    'mutual-wipe': testAuditP1MutualWipeDoesNotPurgeMajorFaction,
+    'quwo-rebuild': testAuditP1QuwoRebuiltSlotIsT1NotT3,
+  };
+  const args = process.argv.slice(2);
+  if (args.includes('--skip-desktop')) delete cases.desktop;
+  const selected = selectCases(cases, args.filter((arg) => arg !== '--skip-desktop'));
+  if (selected.some(([name]) => name !== 'desktop')) loadHeadlessHud();
+  for (const [, run] of selected) await run();
+  console.log(selected.length + ' V6.5 regression cases passed.');
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
 });

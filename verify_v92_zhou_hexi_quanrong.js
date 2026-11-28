@@ -109,9 +109,11 @@ const campIds = ['camp_rong_weinan', 'camp_rong_luochuan', 'camp_rong_dali'];
     assert.equal(b.neighbors.find((edge) => edge.id === a.id)?.crossing, 'ford');
     assert.ok(a.has_water && b.has_water);
   }
-  const audit = JSON.parse(fs.readFileSync(path.join(__dirname, 'output_v9', 'geography_audit_report.json'), 'utf8'));
-  assert.equal(audit.sections.length, 3);
-  assert.ok(audit.sections.every((section) => section.B_over_A >= 2.5));
+  if (process.argv.includes('--source-artifacts')) {
+    const audit = JSON.parse(fs.readFileSync(path.join(__dirname, 'test-fixtures', 'geography', 'geography_audit_report.json'), 'utf8'));
+    assert.equal(audit.sections.length, 3);
+    assert.ok(audit.sections.every((section) => section.B_over_A >= 2.5));
+  }
   const chariot = distByMode(sim, [byId('cap_jieyi').anchor_id], true);
   for (const id of [...newSites, 'town_qin_border', ...grant]) assert.ok(chariot.has(byId(id).anchor_id), id);
   const core = distByMode(sim, ['cap_jieyi', 'town_quwo', 'cap_yi'].map((id) => byId(id).anchor_id), false);

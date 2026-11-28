@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const { runCases } = require('./regression/cases');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'mvp_web', 'data');
@@ -228,13 +229,12 @@ function test1WaterYield110AndNoFloodBonus() {
   const ctrl = global.HedongHUD.createGameController('trade', 'easy');
   const { sim, actorsMgr } = ctrl;
 
-  assert.strictEqual(sim.getWaterYieldMultiplier(0), 1.10, 'wd=0 -> 1.10');
-  assert.strictEqual(sim.getWaterYieldMultiplier(1), 1.10, 'wd=1 -> 1.10');
-  assert.strictEqual(sim.getWaterYieldMultiplier(2), 1.00, 'wd=2 -> 1.00');
-  assert.strictEqual(sim.getWaterYieldMultiplier(3), 0.80, 'wd=3 -> 0.80');
-  assert.strictEqual(sim.getWaterYieldMultiplier(4), 0.65, 'wd=4 -> 0.65');
-  assert.strictEqual(sim.getWaterYieldMultiplier(5), 0.50, 'wd=5 -> 0.50');
-  assert.strictEqual(sim.getWaterYieldMultiplier(7), 0.50, 'wd>=5 -> 0.50');
+  const expectedYields = [[0, 1.10], [1, 1.10], [2, 1.00], [3, 0.80], [4, 0.65], [5, 0.50], [7, 0.50]];
+  for (const [distance, expected] of expectedYields) {
+    const tile = { water_dist: distance };
+    assert.strictEqual(sim.getWaterYieldMultiplier(distance), expected, 'yield at distance ' + distance);
+    assert.strictEqual(sim.getWaterTierInfo(tile).yieldMult, expected, 'tile preview at distance ' + distance);
+  }
 
   const floodYrTile = [...sim.provById.values()].find((p) => (
     p.passable && !p.settlement_id && p.kind !== 'wasteland' && p.kind !== 'border_exit' && p.kind !== 'tribe'
@@ -894,9 +894,11 @@ function test5TieredFloodsJieyiRelocationAndSaveLoad() {
   console.log(`[PASS] T5 River-tiered floods (${f1.tiles.size}/${f2.tiles.size}/${f3.tiles.size} tiles, ${f1.roads.size}/${f2.roads.size}/${f3.roads.size} roads), 5% & 5-summer cooldown, Jieyi #909, legacy & Lv.1/2/3 save/load`);
 }
 
-test1WaterYield110AndNoFloodBonus();
-test2RealStockGrainTributeAndSnapshot();
-test3SubjectAid4ItemsAtomicRetentionAndUsage();
-test4CoalitionAvoidanceRerallyAndRefund();
-test5TieredFloodsJieyiRelocationAndSaveLoad();
-console.log('\nALL V7.5 ACCEPTANCE TESTS PASSED (5/5)!');
+const count = runCases({
+  'water-yield': test1WaterYield110AndNoFloodBonus,
+  'tribute': test2RealStockGrainTributeAndSnapshot,
+  'subject-aid': test3SubjectAid4ItemsAtomicRetentionAndUsage,
+  'coalition': test4CoalitionAvoidanceRerallyAndRefund,
+  'flood': test5TieredFloodsJieyiRelocationAndSaveLoad,
+});
+console.log(count + ' V7.5 regression cases passed.');

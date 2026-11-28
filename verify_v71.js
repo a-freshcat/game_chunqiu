@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const { runCases } = require('./regression/cases');
+const { assertRejectedSave } = require('./regression/save-fixture');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'mvp_web', 'data');
@@ -731,25 +733,17 @@ function test11AuditP0RoadProjectBadSaveRejection() {
   assert.strictEqual(sim.adjustLabor('road', 1), true, 'assigned 1 hh to road');
   assert.strictEqual(ctrl.saveSlot('1', true), true, 'saved slot 1 with active roadProject');
 
-  const raw = JSON.parse(localStorage.getItem('hedong_v5_save_1'));
-  const origDay = sim.totalDays;
-  const origYear = sim.year;
-
-  // Tamper: remove pendingIds and set tileProgress = 99
-  delete raw.sim.roadProject.pendingIds;
-  raw.sim.roadProject.tileProgress = 99;
-  localStorage.setItem('hedong_v5_save_2', JSON.stringify(raw));
-
-  assert.strictEqual(ctrl.loadSlot('2'), false, 'corrupt v7.1 roadProject without pendingIds atomically rejected');
-  assert.strictEqual(sim.totalDays, origDay, 'live totalDays preserved after reject');
-  assert.strictEqual(sim.year, origYear, 'live year preserved after reject');
+  const readLiveState = () => ({ totalDays: sim.totalDays, year: sim.year });
+  const noPendingIds = JSON.parse(localStorage.getItem('hedong_v5_save_1'));
+  delete noPendingIds.sim.roadProject.pendingIds;
+  noPendingIds.sim.roadProject.tileProgress = 99;
+  assertRejectedSave(ctrl.loadSlot, '2', noPendingIds, readLiveState,
+    'corrupt v7.1 road project without pendingIds rejected');
   assert.doesNotThrow(() => ctrl.advanceOneDay({ skipRender: true }), 'advanceOneDay never throws after bad load reject');
 
-  // Also test corrupt builtIds/non-subset/NaN progress rejected
-  const raw3 = JSON.parse(localStorage.getItem('hedong_v5_save_1'));
-  raw3.sim.roadProject.pendingIds.push(999999);
-  localStorage.setItem('hedong_v5_save_3', JSON.stringify(raw3));
-  assert.strictEqual(ctrl.loadSlot('3'), false, 'out-of-route / invalid tileId roadProject rejected');
+  const invalidTile = JSON.parse(localStorage.getItem('hedong_v5_save_1'));
+  invalidTile.sim.roadProject.pendingIds.push(999999);
+  assertRejectedSave(ctrl.loadSlot, '3', invalidTile, readLiveState, 'out-of-route road project tile rejected');
   console.log('[PASS] T11 Audit #1 P0: Missing pendingIds / corrupt roadProject atomically rejected & runtime preserved');
 }
 
@@ -1082,29 +1076,26 @@ function test20AuditP2OneManRetreatZeroKIA() {
   console.log('[PASS] T20 Audit #10 P2: 1-man retreat preserves survivor with 0 KIA & 0 fifths');
 }
 
-try {
-  test1StabilityEquilibriumPostsOverflowAndPolicies();
-  test2TownPatrolGuardAndAI();
-  test3ConscriptionEfficiencyDiscountAndExemption();
-  test4FiveFifthsKIAAndScoutWipeout();
-  test5ThreeSeasonFarmingWinterAutoAndNewPopSlot();
-  test6PeaceVassalNonlinearThresholds();
-  test7DignityPrestigeFloorDecayAnd2PrestigePolicies();
-  test8MoraleMultipliersMilitaryLinkageAndRoutPursuit();
-  test9SaveLoadV71MigrationAndAtomicRollback();
-  test10HeadlessHUDIntegration();
-  test11AuditP0RoadProjectBadSaveRejection();
-  test12AuditP1BanditStartDeployedAndOvercapShrink();
-  test13AuditP1NoCrossOriginArmyMerge();
-  test14AuditP1EnemyReinforcementNoDuplicateOnDefeatOrRetreat();
-  test15AuditP1RebelliousVassalArmyRevokedAndProtected();
-  test16AuditP1MoraleRallyDedupeAndCombatPatrolGuard();
-  test17AuditP1RebuiltQuwoRuralEconomy();
-  test18AuditP2BridgeDuplicateUndirectedEdge();
-  test19AuditP2WinterRestNoDoubleDipping();
-  test20AuditP2OneManRetreatZeroKIA();
-  console.log('\nALL V7.1 ACCEPTANCE & AUDIT REGRESSION TESTS PASSED (20/20)!');
-} catch (err) {
-  console.error('\nTEST FAILED:', err);
-  process.exit(1);
-}
+const count = runCases({
+  'stability': test1StabilityEquilibriumPostsOverflowAndPolicies,
+  'town-patrol': test2TownPatrolGuardAndAI,
+  'conscription': test3ConscriptionEfficiencyDiscountAndExemption,
+  'scout-casualties': test4FiveFifthsKIAAndScoutWipeout,
+  'farming': test5ThreeSeasonFarmingWinterAutoAndNewPopSlot,
+  'peace-vassal': test6PeaceVassalNonlinearThresholds,
+  'prestige': test7DignityPrestigeFloorDecayAnd2PrestigePolicies,
+  'morale': test8MoraleMultipliersMilitaryLinkageAndRoutPursuit,
+  'save-migration': test9SaveLoadV71MigrationAndAtomicRollback,
+  'hud': test10HeadlessHUDIntegration,
+  'bad-road-save': test11AuditP0RoadProjectBadSaveRejection,
+  'bandit-start': test12AuditP1BanditStartDeployedAndOvercapShrink,
+  'army-merge': test13AuditP1NoCrossOriginArmyMerge,
+  'enemy-reinforcement': test14AuditP1EnemyReinforcementNoDuplicateOnDefeatOrRetreat,
+  'vassal-rebellion': test15AuditP1RebelliousVassalArmyRevokedAndProtected,
+  'patrol-in-combat': test16AuditP1MoraleRallyDedupeAndCombatPatrolGuard,
+  'quwo-economy': test17AuditP1RebuiltQuwoRuralEconomy,
+  'bridge-duplicate': test18AuditP2BridgeDuplicateUndirectedEdge,
+  'winter-labor': test19AuditP2WinterRestNoDoubleDipping,
+  'retreat': test20AuditP2OneManRetreatZeroKIA,
+});
+console.log(count + ' V7.1 regression cases passed.');

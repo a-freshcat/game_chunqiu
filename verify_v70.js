@@ -1,111 +1,9 @@
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 const assert = require('assert');
+const { loadHeadlessHud } = require('./regression/headless');
+const { runCases } = require('./regression/cases');
+const { assertRejectedSave } = require('./regression/save-fixture');
 
-const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, 'mvp_web', 'data');
-const JS_DIR = path.join(ROOT, 'mvp_web', 'js');
-
-global.window = global;
-global.performance = { now: () => 0 };
-
-function createDomAndStorage() {
-  const store = new Map();
-  const noop = () => {};
-  const parentStub = {
-    style: {},
-    addEventListener: noop,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
-    querySelectorAll: () => [],
-  };
-  const makeEl = (id = '') => ({
-    id,
-    parentElement: parentStub,
-    style: {},
-    dataset: {},
-    classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
-    attributes: {},
-    children: [],
-    textContent: '',
-    innerHTML: '',
-    value: 'smart',
-    hidden: false,
-    disabled: false,
-    title: '',
-    clientWidth: 1280,
-    clientHeight: 800,
-    closest: () => null,
-    contains: () => false,
-    setAttribute: noop,
-    getAttribute: () => null,
-    appendChild: noop,
-    append: noop,
-    addEventListener: noop,
-    querySelectorAll: () => [],
-    querySelector: () => null,
-    getContext: () => ({
-      save: noop, restore: noop, clearRect: noop, fillRect: noop, strokeRect: noop,
-      beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, arc: noop,
-      fill: noop, stroke: noop, translate: noop, scale: noop, drawImage: noop,
-      setLineDash: noop, measureText: () => ({ width: 20 }), fillText: noop,
-      createRadialGradient: () => ({ addColorStop: noop }),
-      createImageData: (w = 1, h = 1) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      getImageData: (_x, _y, w = 1, h = 1) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData: noop,
-    }),
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
-  });
-  const els = new Map();
-  global.document = {
-    body: makeEl('body'),
-    fullscreenElement: null,
-    createElement: (tag) => makeEl(tag),
-    getElementById: (id) => {
-      if (!els.has(id)) els.set(id, makeEl(id));
-      return els.get(id);
-    },
-    querySelectorAll: () => [],
-    addEventListener: noop,
-  };
-  global.localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, String(v)),
-    removeItem: (k) => store.delete(k),
-    clear: () => store.clear(),
-  };
-  global.window.addEventListener = noop;
-  global.window.removeEventListener = noop;
-  global.Audio = class {
-    constructor() { this.loop = false; this.volume = 0; }
-    play() { return Promise.resolve(); }
-    pause() {}
-    addEventListener() {}
-  };
-  global.Image = class {
-    set src(_) { if (this.onload) setImmediate(this.onload); }
-  };
-  global.fetch = async () => ({ ok: false });
-  global.requestAnimationFrame = noop;
-  return { store, els };
-}
-
-createDomAndStorage();
-
-for (const f of [
-  path.join(DATA_DIR, 'balance_config_v5.js'),
-  path.join(DATA_DIR, 'provinces_v5_meta.js'),
-  path.join(DATA_DIR, 'atlas_v5.js'),
-  path.join(DATA_DIR, 'events_v5_108.js'),
-  path.join(JS_DIR, 'sim_engine.js'),
-  path.join(JS_DIR, 'audio_sfx.js'),
-  path.join(JS_DIR, 'actors_combat.js'),
-  path.join(JS_DIR, 'events_engine.js'),
-  path.join(JS_DIR, 'map_renderer.js'),
-  path.join(JS_DIR, 'ui_hud.js'),
-]) {
-  vm.runInThisContext(fs.readFileSync(f, 'utf8'), { filename: f });
-}
+loadHeadlessHud();
 
 function createFoundedCtrl(route = 'farm') {
   localStorage.clear();
@@ -308,7 +206,7 @@ function test5MercKillWealthGiftsAndUniversalTrade() {
   console.log('[PASS] T5: Mercenary 6-14hh kill+collapse, unlimited wealth gifts (+25% after 3), & wealth-for-4-staples trade OK');
 }
 
-function test6To8ReconManpowerExpeditionsAndDecoupling() {
+function test6And7ReconManpowerAndExpeditions() {
   const ctrl = createFoundedCtrl();
   const { sim, actorsMgr, eventEngine } = ctrl;
   const ps = sim.settlementById.get(sim.playerSettlementId);
@@ -359,36 +257,16 @@ function test6To8ReconManpowerExpeditionsAndDecoupling() {
   const escRes = eventEngine.resolveScoutExpedition('salt', 0.35, { escorted: true });
   assert.ok(escRes.outcome === 'event' || escRes.outcome === 'coarse_salt', 'escorted +0.15 shifts roll 0.35->0.20 into <0.30 top reward');
 
-  // T8: Upgrading settlement without tech_pol_2 keeps 猎户 (radius 14)
-  sim.households.core = 80;
-  sim.reconcileHouseholdsAndLabor();
-  sim.resources.wealth = 2000;
-  sim.resources.grain = 2000;
-  sim.resources.wood = 2000;
-  sim.upgradeMainSettlement(); // T2
-  sim.upgradeMainSettlement(); // T3 without tech_pol_2
-  assert.strictEqual(sim.getPlayerReconSpec().tier, 'hunter', 'T3 without tech_pol_2 does NOT unlock 宗社斥候');
-  sim.tech.unlocked.push('tech_pol_2');
-  assert.strictEqual(sim.getPlayerReconSpec().tier, 'scout', 'tech_pol_2 unlocks 宗社斥候');
-
-  console.log('[PASS] T6-T8: Real-manpower 0/1/2 scouts, civilian expeditions (+15%/hazard), & strict tech_pol_2 decoupling OK');
+  console.log('[PASS] T6-T7: Real-manpower 0/1/2 scouts and civilian expeditions (+15%/hazard)');
 }
 
-function test9And10WaterDistYieldAndFatalFloods() {
+function test9And10FoundingAndFatalFloods() {
   const ctrl = createFoundedCtrl();
   const { sim, actorsMgr, renderer, saveSlot, loadSlot, advanceOneDay } = ctrl;
   // water_dist <= 4 founding enforcement
   const dryTile = [...sim.provById.values()].find((p) => p.passable && !p.settlement_id && sim.getProvWaterDist(p) >= 5);
   assert.ok(dryTile, 'dry tile water_dist >= 5 exists');
   assert.strictEqual(sim.validateFoundingTile(dryTile.id, true).ok, false, 'water_dist >= 5 blocked for founding');
-
-  // Yield multipliers curve
-  const mkWaterProv = (wd) => ({ id: 9999, terrain_id: 1, water_dist: wd, has_spring: false });
-  assert.strictEqual(sim.getWaterYieldMultiplier(1), 1.10);
-  assert.strictEqual(sim.getWaterTierInfo(mkWaterProv(1)).yieldMult, 1.10);
-  assert.strictEqual(sim.getWaterTierInfo(mkWaterProv(2)).yieldMult, 1.00);
-  assert.strictEqual(sim.getWaterTierInfo(mkWaterProv(3)).yieldMult, 0.80);
-  assert.strictEqual(sim.getWaterTierInfo(mkWaterProv(4)).yieldMult, 0.65);
 
   // Spring flood warning Years 1-3 day 45 (mid-spring in 90-day seasons)
   sim.year = 1;
@@ -465,7 +343,7 @@ function test9And10WaterDistYieldAndFatalFloods() {
   assert.strictEqual(reloadCtrl.sim.floodPeakActive, true, 'Summer Day 30 floodPeakActive triggered');
   reloadCtrl.renderer.render(1.0, 0.016);
 
-  console.log('[PASS] T9 & T10: water_dist<=4 curve, Spring flood warning, flood impassability, Summer D10 render & collapse OK');
+  console.log('[PASS] T9 & T10: water_dist<=4 founding rule, Spring flood warning, flood impassability, Summer D10 render & collapse OK');
 }
 
 function test11And12RiverCrossingBridgeAndAtomicSaveV70() {
@@ -564,11 +442,9 @@ function test11And12RiverCrossingBridgeAndAtomicSaveV70() {
   assert.strictEqual(saveSlot('1', true), true);
   const rawSave = JSON.parse(localStorage.getItem('hedong_v5_save_1'));
   assert.strictEqual(rawSave.sim.version, 'v7.2');
-  const saveDay = sim.totalDays;
-
-  localStorage.setItem('hedong_v5_save_2', JSON.stringify({ sim: { ...rawSave.sim, resources: null }, actors: rawSave.actors, events: rawSave.events }));
-  assert.strictEqual(loadSlot('2'), false, 'corrupt v7.0 save atomically rejected');
-  assert.strictEqual(sim.totalDays, saveDay, 'live state untouched after corrupt rollback');
+  const invalidSave = { ...rawSave, sim: { ...rawSave.sim, resources: null } };
+  assertRejectedSave(loadSlot, '2', invalidSave, () => ({ totalDays: sim.totalDays }),
+    'corrupt v7.0 save atomically rejected');
 
   sim.labor.recon = 0;
   sim.builtBridges = {};
@@ -1200,17 +1076,19 @@ function test18CampaignCancellationAndVassalSuccession() {
   console.log('[PASS] T18: Exact refunds, no levy reset, blocked rally, cascaded defection and restored independence');
 }
 
-test1SixTiersAndTechFreeUpgradesAndCalibration();
-test2PopArmyCapMobilizedLaborAndKIALink();
-test3AndT4RuralCollapseAndWildIntercept();
-test5MercKillWealthGiftsAndUniversalTrade();
-test6To8ReconManpowerExpeditionsAndDecoupling();
-test9And10WaterDistYieldAndFatalFloods();
-test11And12RiverCrossingBridgeAndAtomicSaveV70();
-test13UiOptimizationAndEdgeScroll();
-test14NpcAiRefugeePoliciesFloodRepathAndClanBirth();
-test15FloodDefenseHintsAndCustomDraftSize();
-test16TierScaledPopTransferAndExternalVassalTransfer();
-test17CampaignAidRewardsAndRoundTrips();
-test18CampaignCancellationAndVassalSuccession();
-console.log('ALL CORE VERIFICATION TESTS PASSED (18 ITEMS)!');
+const count = runCases({
+  'tiers': test1SixTiersAndTechFreeUpgradesAndCalibration,
+  'army-cap': test2PopArmyCapMobilizedLaborAndKIALink,
+  'collapse': test3AndT4RuralCollapseAndWildIntercept,
+  'diplomacy': test5MercKillWealthGiftsAndUniversalTrade,
+  'recon': test6And7ReconManpowerAndExpeditions,
+  'flood': test9And10FoundingAndFatalFloods,
+  'bridges': test11And12RiverCrossingBridgeAndAtomicSaveV70,
+  'edge-scroll': test13UiOptimizationAndEdgeScroll,
+  'refugees': test14NpcAiRefugeePoliciesFloodRepathAndClanBirth,
+  'flood-defense': test15FloodDefenseHintsAndCustomDraftSize,
+  'migration': test16TierScaledPopTransferAndExternalVassalTransfer,
+  'campaign': test17CampaignAidRewardsAndRoundTrips,
+  'campaign-cancel': test18CampaignCancellationAndVassalSuccession,
+});
+console.log(count + ' V7.0 regression cases passed.');

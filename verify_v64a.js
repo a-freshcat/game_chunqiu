@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const { assertRejectedSave } = require('./regression/save-fixture');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'mvp_web', 'data');
@@ -198,26 +199,11 @@ function testSaveLoadCrossCampaignZeroContaminationAndAtomicRollback() {
   ctrl.sim.resources.grain = 777;
   ctrl.saveSlot('1', true);
 
-  // Write corrupted save (missing heir) to slot 2
-  global.localStorage.setItem('hedong_v5_save_2', JSON.stringify({
-    sim: { ...saveB.sim, heir: null },
-    actors: saveB.actors,
-    events: saveB.events,
-  }));
-  const okBad = ctrl.loadSlot('2');
-  assert.strictEqual(okBad, false, 'loadSlot rejects corrupt save missing heir');
-  assert.strictEqual(ctrl.sim.year, 9, 'live sim year preserved on corrupt load rollback');
-  assert.strictEqual(ctrl.sim.resources.grain, 777, 'live grain preserved on corrupt load rollback');
-
-  // Corrupt actor payload must also abort before mutating live sim
-  global.localStorage.setItem('hedong_v5_save_3', JSON.stringify({
-    sim: saveB.sim,
-    actors: { bad: true },
-    events: saveB.events,
-  }));
-  const okBadActors = ctrl.loadSlot('3');
-  assert.strictEqual(okBadActors, false, 'loadSlot rejects corrupt actors before mutating sim');
-  assert.strictEqual(ctrl.sim.year, 9, 'live sim untouched when actors payload invalid');
+  const readLiveState = () => ({ year: ctrl.sim.year, grain: ctrl.sim.resources.grain });
+  const badHeir = { ...saveB, sim: { ...saveB.sim, heir: null } };
+  assertRejectedSave(ctrl.loadSlot, '2', badHeir, readLiveState, 'loadSlot rejects corrupt save missing heir');
+  const badActors = { ...saveB, actors: { bad: true } };
+  assertRejectedSave(ctrl.loadSlot, '3', badActors, readLiveState, 'loadSlot rejects corrupt actors');
 
   console.log('[PASS] Fix #1/#3/#11: A/B cross-save clean rebuild (no ghost villages, no road overlap, nomad kind) & atomic rollback OK');
 }

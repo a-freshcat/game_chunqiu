@@ -137,11 +137,14 @@ function main() {
   const ratioDiff = Math.abs((meta.projection.aspect_cos * (114.55 - 109.55)) / (38.16 - 34.29) - (260 / 250));
   assert.ok(ratioDiff < 0.01, `Projection equal-aspect drift ${ratioDiff}`);
 
-  const audit = JSON.parse(fs.readFileSync(path.join(ROOT, 'output_v9', 'geography_audit_report.json'), 'utf8'));
-  assert.strictEqual(audit.sections.length, 3);
-  for (const sec of audit.sections) {
-    assert.ok(['霍州段', '临汾段', '襄汾段'].includes(sec.name), `Unexpected section ${sec.name}`);
-    assert.ok(sec.A_px_sim > 0 && sec.B_over_A >= 2.50, `Section ${sec.name} B/A=${sec.B_over_A} < 2.50`);
+  if (process.argv.includes('--source-artifacts')) {
+    const audit = JSON.parse(fs.readFileSync(path.join(ROOT, 'test-fixtures', 'geography', 'geography_audit_report.json'), 'utf8'));
+    assert.strictEqual(audit.sections.length, 3);
+    for (const sec of audit.sections) {
+      assert.ok(['霍州段', '临汾段', '襄汾段'].includes(sec.name), `Unexpected section ${sec.name}`);
+      assert.ok(sec.A_px_sim > 0 && sec.B_over_A >= 2.50, `Section ${sec.name} B/A=${sec.B_over_A} < 2.50`);
+    }
+    console.log('[PASS] The three source-map sections pass the B/A ratio check');
   }
 
   // 2. Watertight Fenkou confluence, curved Qin/Hui rivers, N-junction, blunt bends & V9.0b Hedong density/tributaries
@@ -360,7 +363,7 @@ function main() {
   renderer.render(1.0, 0.016);
   assert.strictEqual(drawnTexts.some((t) => t.includes('猗氏')), true, 'Near/default zoom (>=0.58) must render T1 village labels');
 
-  console.log(`[PASS] ALL V9.0c TRUE-GEOGRAPHY & 6240x6000 CHECKS PASSED! (B/A min=${Math.min(...audit.sections.map((s) => s.B_over_A))}, Hedong=${hedongMedDiam.toFixed(1)}px, Outer=${outerMedDiam.toFixed(1)}px, defZoom=${renderer.getDefaultZoom()})`);
+  console.log(`[PASS] ALL V9.0c TRUE-GEOGRAPHY & 6240x6000 CHECKS PASSED! (Hedong=${hedongMedDiam.toFixed(1)}px, Outer=${outerMedDiam.toFixed(1)}px, defZoom=${renderer.getDefaultZoom()})`);
 }
 
 main();

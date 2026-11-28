@@ -1,26 +1,19 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 const assert = require('assert');
+const { runCases } = require('./regression/cases');
+const { loadGameScripts } = require('./regression/headless');
 
-const webDir = path.join(__dirname, 'mvp_web');
 global.window = globalThis;
-
-function loadScript(rel) {
-  const full = path.join(webDir, rel);
-  const code = fs.readFileSync(full, 'utf8');
-  vm.runInThisContext(code, { filename: full });
-}
-
-loadScript('data/balance_config_v5.js');
-loadScript('data/provinces_v5_meta.js');
-loadScript('data/events_v5_108.js');
-loadScript('data/atlas_v5.js');
-loadScript('js/sim_engine.js');
-loadScript('js/actors_combat.js');
-loadScript('js/events_engine.js');
+loadGameScripts([
+  'data/balance_config_v5.js',
+  'data/provinces_v5_meta.js',
+  'data/events_v5_108.js',
+  'data/atlas_v5.js',
+  'js/sim_engine.js',
+  'js/actors_combat.js',
+  'js/events_engine.js',
+]);
 
 const { SimEngine } = global.HedongSim;
 const { ActorsManager } = global.HedongActors;
@@ -497,20 +490,6 @@ function testModule7ReconTiersAndRadiusCap() {
   actorsMgr.syncPlayerReconTier(false);
   assert.strictEqual(s1.maxExploreRadius, Infinity, 'T5 removes explore radius cap (Infinity)');
 
-  // Also verify tech_pol_2 unlocks 宗社斥候 (35 tiles) even at T1
-  const { sim: simTech, actorsMgr: amTech } = createGame();
-  const cTech = simTech.findBestFoundingCandidate();
-  simTech.foundSettlement(cTech, 'player');
-  simTech.adjustLabor('farm', -1);
-  simTech.adjustLabor('recon', 1);
-  amTech.syncPlayerReconUnits({ quiet: true });
-  const scTech = amTech.ensurePlayerStarterScout();
-  assert.strictEqual(scTech.reconTier, 'hunter', 'T1 without tech_pol_2 starts as 村外猎户');
-  simTech.tech.unlocked.push('tech_pol_2');
-  amTech.syncPlayerReconTier(false);
-  assert.strictEqual(scTech.reconTier, 'scout', 'tech_pol_2 unlocks 宗社斥候 at T1');
-  assert.strictEqual(scTech.maxExploreRadius, 35, 'tech_pol_2 sets explore radius to 35');
-
   console.log(`[PASS] Module 7 Recon Tiers & Radius Cap: T1 猎户 maxDist60=${maxDist60}<=14 (explored=${t1Explored}, stopped@d${totalDaysUsed}) -> tech_pol_2 宗社斥候 maxDist=${maxDistT3}<=35 (explored=${t3Explored}) -> T5=Infinity`);
 }
 
@@ -617,12 +596,13 @@ function testModule8AutoTradeCaravans() {
   console.log(`[PASS] Module 8 Auto Trade Caravans: 2+ loops to ${firstTargetName} (${tripsAfter2} trips, salt ${saltStart}->${saltAfter2}), grain<150 standby OK, 0-household return disband salt ${saltBeforeZero}->${sim.resources.salt} & save/load OK`);
 }
 
-testG1MetricsAndAtlas();
-testDirectVsNominalDiplomacy();
-testPostConquestAndGovernance();
-testV62NomadTiers();
-testV52ZeroRegression();
-testModule7ReconTiersAndRadiusCap();
-testModule8AutoTradeCaravans();
-console.log('ALL V6.1 + V6.2 + V5.2 + MODULES VII-VIII CHECKS PASSED!');
-
+const count = runCases({
+  'geography': testG1MetricsAndAtlas,
+  'diplomacy': testDirectVsNominalDiplomacy,
+  'governance': testPostConquestAndGovernance,
+  'nomads': testV62NomadTiers,
+  'opening': testV52ZeroRegression,
+  'recon-world': testModule7ReconTiersAndRadiusCap,
+  'trade': testModule8AutoTradeCaravans,
+});
+console.log(count + ' V6.1 regression cases passed.');

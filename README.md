@@ -13,4 +13,4 @@
 
 - `mvp_web/` 包含游戏逻辑、界面和运行资源。
 - `HedongDesktop.cs` 是 Windows 启动器和本地存档服务。
-- 安装 Node.js 后可运行 `node verify_v96_capitals_t6_t7_markets.js` 等根目录回归脚本。
+- 安装 Node.js 后运行 `node test-regression.js` 做快速回归。发布前运行 `node test-regression.js full`。参见[功能标签和使用说明](regression/README.md)。
