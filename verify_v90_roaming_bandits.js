@@ -315,14 +315,15 @@ console.log('[PASS] town prioritizes roaming bandits; eligible town dispatches r
     return route.length >= 3 && route.length <= 7;
   })?.[0];
   assert.ok(scoutTile, 'real map has a patrol route to the band');
-  const patrol = {
-    id: 'ai_quwo_patrol', name: '曲沃青铜巡兵', faction: 'quwo', role: 'patrol',
+  const band = actors._spawnRoamingBandit(scoutTile, sim.totalDays);
+  Object.assign(band, { hp: 30, maxHp: 30, morale: 60, banditHouseholds: 15, carryingLoot: { grain: 12, wealth: 8 } });
+  const purge = {
+    id: 'ai_quwo_purge_test', name: '曲沃清剿精锐', faction: 'quwo', role: 'town_purge',
+    banditPurge: true, pursuitTargetId: band.id,
     unitKey: 'unit_inf_bronze', provId: town.anchor_id, sourceSettlementId: town.id,
     hp: 10, maxHp: 10, morale: 70, maxMorale: 70, path: [], stepProgress: 0, chariot: false,
   };
-  actors.actors.push(patrol);
-  const band = actors._spawnRoamingBandit(scoutTile, sim.totalDays);
-  Object.assign(band, { hp: 30, maxHp: 30, morale: 60, banditHouseholds: 15, carryingLoot: { grain: 12, wealth: 8 } });
+  actors.actors.push(purge);
   for (const s of sim.settlements) {
     const polity = actors._banditPolity(s);
     if (polity !== town.owner) band.banditTruces[polity] = sim.totalDays + 30;
@@ -332,13 +333,13 @@ console.log('[PASS] town prioritizes roaming bandits; eligible town dispatches r
     tick(w);
     days++;
   }
-  assert.ok(actors.actors.includes(patrol), 'ten regulars survive a 30-bandit encounter');
-  assert.ok(patrol.hp <= 4, 'the ten-man detachment wins narrowly');
-  assert.ok(!actors.actors.includes(band), 'patrol pursues then disperses the band');
+  assert.ok(actors.actors.includes(purge), 'ten regulars survive a 30-bandit encounter');
+  assert.ok(purge.hp <= 4, 'the ten-man detachment wins narrowly');
+  assert.ok(!actors.actors.includes(band), 'town purge pursues then disperses the band');
   assert.equal(sim.ensureSettlementStock(town).grain, 12);
   assert.equal(sim.ensureSettlementStock(town).wealth, 8);
   assert.ok(sim.events.some((line) => line.includes('官军截剿告捷')));
-  console.log(`[PASS] real-map chase, 10 bronze patrol vs 30 bandits, ${days} days including pursuit, ${patrol.hp} regulars remain`);
+  console.log(`[PASS] real-map chase, 10 bronze purge vs 30 bandits, ${days} days including pursuit, ${purge.hp} regulars remain`);
 }
 
 for (const [unitKey, size, morale, maxSurvivors] of [

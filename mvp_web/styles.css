@@ -253,6 +253,48 @@ button.res-plaque { font-family: inherit; line-height: 1.25; }
   .res-army-divider { display: none; }
 }
 
+.settlement-trait-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.settlement-trait-badge {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(180, 152, 98, 0.45);
+  background: rgba(34, 29, 22, 0.85);
+  line-height: 1.25;
+  cursor: help;
+}
+.settlement-trait-badge b {
+  font-size: 11px;
+  font-weight: 700;
+}
+.settlement-trait-badge small {
+  font-size: 10px;
+  opacity: 0.86;
+}
+.settlement-trait-badge.is-buff {
+  border-color: rgba(114, 186, 126, 0.6);
+  background: rgba(24, 48, 30, 0.72);
+  color: #a9e5b2;
+}
+.settlement-trait-badge.is-debuff {
+  border-color: rgba(217, 107, 88, 0.65);
+  background: rgba(58, 22, 18, 0.75);
+  color: #f3a698;
+}
+.settlement-trait-badge.is-neutral {
+  border-color: rgba(220, 184, 108, 0.6);
+  background: rgba(54, 42, 22, 0.75);
+  color: #f2d497;
+}
+
 @media (max-width: 900px) {
   .hud-resources > .res-plaque .res-k { display: none; }
 }
@@ -1051,7 +1093,9 @@ select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px s
 .combat-pill-btn:hover { border-color: #ffd480; background: linear-gradient(180deg, #752b22, #451814); }
 
 /* ======================== Settings Modal ======================== */
-.settings-card { width: min(520px, 92vw); max-height: 88vh; overflow-y: auto; }
+.settings-card { width: min(520px, 92vw); max-height: 88vh; overflow-x: hidden; overflow-y: auto; }
+.settings-card > .corner-ornament.tl, dialog.hedong-dialog > .corner-ornament.tl { top: 0; left: 0; }
+.settings-card > .corner-ornament.tr, dialog.hedong-dialog > .corner-ornament.tr { top: 0; right: 0; }
 .settings-list { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
 .setting-row {
   display: flex; justify-content: space-between; align-items: center; gap: 12px;
@@ -1744,8 +1788,15 @@ details.sub-block > summary::-webkit-details-marker { display: none; }
   font-size: 10.5px; line-height: 1.4; color: #dcd0b8;
   padding: 4px 6px; background: rgba(24, 23, 18, 0.92); border: 1px solid #484131;
 }
-/* 战争簿 */
-.war-ledger-panel {
+/* 汾中盟约与战争簿 */
+.companion-entry, .companion-tools, .companion-chat-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.companion-entry { margin-top: 8px; }
+.companion-panel {
   position: fixed;
   z-index: 55;
   top: 75px;
@@ -1761,22 +1812,22 @@ details.sub-block > summary::-webkit-details-marker { display: none; }
   font-size: 14px;
   line-height: 1.45;
 }
-.war-ledger-panel[hidden], .war-ledger-panel [hidden] { display: none !important; }
-.war-ledger-heading {
+.companion-panel[hidden], .companion-panel [hidden] { display: none !important; }
+.companion-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px;
   border-bottom: 1px solid #4a3a2c;
 }
-.war-ledger-panel h2, .war-ledger-panel h3 { margin: 0; color: #f0ce8f; }
-.war-ledger-panel h2 { font-size: 19px; }
-.war-ledger-panel h3 { font-size: 15px; }
-.war-ledger-panel p { margin: 5px 0; }
-.war-ledger-panel #war-ledger-status { padding: 2px 14px; margin: 4px 0; min-height: 24px; color: #dfc389; }
-.war-ledger-scroll { overflow: auto; padding: 0 14px 14px; overscroll-behavior: contain; }
-.war-ledger-scroll section, .war-ledger-scroll details { margin-top: 12px; }
-.war-ledger-panel button {
+.companion-panel h2, .companion-panel h3 { margin: 0; color: #f0ce8f; }
+.companion-panel h2 { font-size: 19px; }
+.companion-panel h3 { font-size: 15px; }
+.companion-panel p { margin: 5px 0; }
+.companion-panel #companion-status { padding: 2px 14px; margin: 4px 0; min-height: 24px; color: #dfc389; }
+.companion-scroll { overflow: auto; padding: 0 14px 14px; overscroll-behavior: contain; }
+.companion-scroll section, .companion-scroll details { margin-top: 12px; }
+.companion-panel button, .companion-entry button {
   padding: 5px 9px;
   border: 1px solid #7d6341;
   color: #f3e0b5;
@@ -1785,13 +1836,390 @@ details.sub-block > summary::-webkit-details-marker { display: none; }
   cursor: pointer;
   font: inherit;
 }
-.war-ledger-panel button:hover { background: #503a27; }
-.war-ledger-panel button:disabled { opacity: .55; cursor: default; }
-.war-ledger-panel :focus-visible { outline: 2px solid #f1ca88; outline-offset: 1px; }
-.war-ledger-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 5px 0 9px; }
-.war-ledger-war { padding-block: 8px; border-bottom: 1px solid #51422f; }
-.war-ledger-war table { width: 100%; border-collapse: collapse; }
-.war-ledger-war th, .war-ledger-war td { padding: 3px 4px; text-align: left; border-bottom: 1px solid #3f3529; }
-.war-ledger-war th { color: #e4c38b; font-weight: 600; }
-.war-ledger-war details { margin-bottom: 6px; }
+.companion-panel button:hover, .companion-entry button:hover { background: #503a27; }
+.companion-panel button:disabled { opacity: .55; cursor: default; }
+.companion-panel :focus-visible, .companion-entry :focus-visible { outline: 2px solid #f1ca88; outline-offset: 1px; }
+.companion-panel input, .companion-panel select {
+  font: inherit;
+  color: inherit;
+  background: #211d17;
+  border: 1px solid #7d6341;
+  padding: 4px 6px;
+  min-width: 0;
+}
+.companion-tools { margin: 5px 0 9px; }
+.companion-chat-form input { flex: 1 1 160px; }
+.companion-messages, .companion-log {
+  max-height: 128px;
+  overflow: auto;
+  list-style: none;
+  margin: 4px 0 8px;
+  padding-left: 0;
+}
+.companion-log li, .companion-messages li { padding: 3px 0; overflow-wrap: anywhere; }
+.companion-api-form { display: grid; gap: 6px; margin-top: 8px; }
+.companion-api-form label { display: flex; align-items: center; gap: 8px; }
+.companion-api-form input:not([type="checkbox"]) { flex: 1 1 10ch; }
+.companion-war { padding-block: 8px; border-bottom: 1px solid #51422f; }
+.companion-war table { width: 100%; border-collapse: collapse; }
+.companion-war th, .companion-war td { padding: 3px 4px; text-align: left; border-bottom: 1px solid #3f3529; }
+.companion-war th { color: #e4c38b; font-weight: 600; }
+.companion-war details { margin-bottom: 6px; }
+#companion-debug { max-height: 210px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ======================== Title Shell (初始主界面) ======================== */
+.title-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(340px, 430px) 1fr;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #0b0d0e;
+}
+
+.title-rail {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 26px 26px 22px;
+  background: url('assets/ui/ui_lacquer_tile.png') repeat, linear-gradient(180deg, rgba(20, 18, 13, 0.98), rgba(12, 11, 9, 0.98));
+  border-right: 1px solid #75613e;
+  box-shadow: 12px 0 40px rgba(0, 0, 0, 0.72);
+  overflow-y: auto;
+}
+
+.title-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.title-crest {
+  border-radius: 50%;
+  border: 1px solid #8a7046;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.75);
+  flex-shrink: 0;
+}
+.title-brand h1 {
+  margin: 2px 0 4px;
+  font: 800 clamp(30px, 3vw, 42px)/1.08 var(--serif);
+  letter-spacing: .18em;
+  color: #f3e2be;
+  text-shadow: 2px 3px 0 #171510;
+}
+.title-version {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: .08em;
+}
+.title-epigraph {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 2px solid var(--bronze);
+  background: rgba(24, 21, 15, 0.72);
+  color: #d8c8a8;
+  font: 13px/1.6 var(--serif);
+  letter-spacing: .06em;
+}
+
+.title-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.title-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 11px 14px;
+  text-align: left;
+  background: rgba(26, 23, 17, 0.92);
+  border: 1px solid #594b34;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.title-btn:hover:not(:disabled) {
+  background: rgba(44, 37, 26, 0.96);
+  border-color: var(--bronze);
+}
+.title-btn.primary {
+  background: linear-gradient(180deg, #ecd09c, #cca467);
+  border-color: #f4daa8;
+  color: #1e170f;
+}
+.title-btn.primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #f4dcb0, #d8b275);
+}
+.title-btn.primary .tb-main { color: #1e170f; }
+.title-btn.primary .tb-sub { color: #4b3820; }
+.title-btn.danger {
+  border-color: #6b3831;
+  background: rgba(34, 19, 17, 0.9);
+}
+.title-btn.danger:hover:not(:disabled) {
+  border-color: #c96857;
+  background: rgba(58, 28, 24, 0.95);
+}
+.tb-main {
+  font: 700 15px var(--serif);
+  letter-spacing: .12em;
+  color: #f3e2be;
+}
+.tb-sub {
+  font-size: 11px;
+  color: #aba08a;
+}
+
+.title-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(117, 97, 62, 0.35);
+}
+.quick-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-right: 4px;
+}
+.title-quick-btn {
+  padding: 5px 9px;
+  font-size: 11px;
+  background: rgba(24, 22, 17, 0.92);
+  border: 1px solid #5c4e36;
+  color: #dfd0b0;
+}
+.title-quick-btn:hover:not(:disabled) {
+  border-color: var(--bronze);
+  color: var(--bronze-hi);
+}
+
+.title-stage {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 22px 26px;
+  background: #0d1010;
+}
+.title-bg-map {
+  position: absolute;
+  inset: -6%;
+  background: url('assets/hedong_v5_base_relief.png') center center / cover no-repeat;
+  opacity: 0.56;
+  transform: translate3d(0, 0, 0) scale(1.04);
+  will-change: transform;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .title-bg-map:not(.motion-paused) {
+    animation: titleMapDrift 42s ease-in-out infinite alternate;
+  }
+}
+@keyframes titleMapDrift {
+  0% { transform: translate3d(-1.5%, -1%, 0) scale(1.06); }
+  100% { transform: translate3d(1.5%, 1%, 0) scale(1.08); }
+}
+.title-stage-vignette {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(11, 13, 14, 0.86) 0%, rgba(11, 13, 14, 0.25) 35%, rgba(11, 13, 14, 0.35) 100%),
+    radial-gradient(circle at 60% 45%, transparent 32%, rgba(9, 11, 12, 0.78) 100%);
+  pointer-events: none;
+}
+.title-stage-top {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.title-stage-tag {
+  padding: 4px 10px;
+  font-size: 11px;
+  letter-spacing: .12em;
+  color: #e4cfa2;
+  background: rgba(16, 15, 12, 0.78);
+  border: 1px solid rgba(181, 146, 88, 0.45);
+}
+.title-save-card {
+  position: relative;
+  z-index: 2;
+  align-self: flex-end;
+  width: min(440px, 100%);
+  padding: 16px 18px;
+  background: url('assets/ui/ui_lacquer_tile.png') repeat, rgba(16, 15, 11, 0.92);
+  border: 1px solid #967a4c;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+}
+.title-save-card h2 {
+  margin: 4px 0 6px;
+  font: 700 18px var(--serif);
+  color: #f4e1bb;
+}
+.title-save-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #cfc3ab;
+}
+
+/* ======================== Prologue Setup Topbar & Exit Screen ======================== */
+.masthead-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.setup-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid rgba(117, 97, 62, 0.35);
+}
+
+.exit-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 42%, #191610 0%, #0b0c0d 72%);
+}
+.exit-card {
+  position: relative;
+  width: min(460px, 94vw);
+  padding: 28px 26px 24px;
+  text-align: center;
+  background: url('assets/ui/ui_lacquer_tile.png') repeat, #15140f;
+  border: 1px solid #c69f5c;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+}
+.exit-card h2 {
+  margin: 8px 0 10px;
+  font: 700 22px var(--serif);
+  color: #f4e1bb;
+}
+.exit-card .cover-kicker {
+  justify-content: center;
+  margin-top: 10px;
+}
+.exit-note {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #c9bea6;
+}
+
+/* ======================== Settings Session Actions & Native <dialog> ======================== */
+.settings-session-block {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 8px 0 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(117, 97, 62, 0.38);
+}
+.danger-btn {
+  padding: 9px 14px;
+  font: 700 13px var(--serif);
+  letter-spacing: .06em;
+  background: linear-gradient(180deg, #5d2822, #3d1814);
+  border: 1px solid #b55a4c;
+  color: #f9ddd6;
+}
+.danger-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #74322a, #4f1f19);
+  border-color: #df7766;
+}
+
+dialog.hedong-dialog {
+  position: relative;
+  margin: auto;
+  width: min(540px, 92vw);
+  max-height: 84vh;
+  overflow-x: hidden;
+  padding: 20px 22px;
+  color: var(--paper);
+  background: url('assets/ui/ui_lacquer_tile.png') repeat, #15140f;
+  border: 1px solid #c69f5c;
+  box-shadow: inset 0 0 0 1px rgba(242, 212, 151, 0.2), 0 24px 64px #000d;
+}
+dialog.hedong-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+dialog.hedong-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.hedong-dialog::backdrop {
+  background: rgba(6, 7, 8, 0.74);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+dialog.hedong-dialog h3 {
+  margin: 4px 0 0;
+  font: 700 19px var(--serif);
+  color: #f3e2be;
+}
+.title-load-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  max-height: 52vh;
+  padding-right: 2px;
+}
+.title-load-group-head {
+  font: 700 12px var(--serif);
+  color: var(--bronze);
+  letter-spacing: .08em;
+  margin-top: 4px;
+}
+.confirm-dialog-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #d4c7af;
+}
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+.confirm-dialog-actions button {
+  width: auto;
+  min-width: 96px;
+  margin: 0;
+  padding: 8px 16px;
+}
+
+@media (max-width: 900px) {
+  .title-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .title-rail {
+    border-right: none;
+    border-bottom: 1px solid #75613e;
+  }
+}
 

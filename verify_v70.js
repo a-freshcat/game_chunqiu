@@ -25,11 +25,12 @@ function test1SixTiersAndTechFreeUpgradesAndCalibration() {
   const jieyi = sim.settlementById.get('cap_jieyi');
   const quwo = sim.settlementById.get('town_quwo');
   const yuqiu = sim.settlementById.get('v_yuqiu');
-  assert.strictEqual(jieyi.tier, 5, 'cap_jieyi is T5 普通城');
+  assert.strictEqual(jieyi.tier, 5, 'cap_jieyi is T5 大城');
   assert.ok(jieyi.households >= 1000 && jieyi.households <= 10000, `cap_jieyi hh=${jieyi.households} in T5 band 1000..10000`);
-  assert.strictEqual(quwo.tier, 4, 'town_quwo is T4 重镇大邑');
-  assert.ok(quwo.households >= 200 && quwo.households <= 1200, `town_quwo hh=${quwo.households} in T4 band 200..1200`);
-  assert.strictEqual(yuqiu.tier, 3, 'v_yuqiu is T3 豪强坞堡');
+  assert.strictEqual(quwo.tier, 5, 'town_quwo is T5 大城 曲沃邑');
+  assert.strictEqual(quwo.name, '曲沃邑', 'town_quwo renamed to 曲沃邑');
+  assert.ok(quwo.households >= 1000 && quwo.households <= 10000, `town_quwo hh=${quwo.households} in T5 band 1000..10000`);
+  assert.strictEqual(yuqiu.tier, 3, 'v_yuqiu is T3 垒壁大鄙');
   assert.ok(yuqiu.households >= 75 && yuqiu.households <= 300, `v_yuqiu hh=${yuqiu.households} in T3 band 75..300`);
 
   const normals = sim.settlements.filter((s) => !s.is_reserved_slot && s.owner !== 'player' && s.hierarchy !== 'city' && s.hierarchy !== 'capital' && s.hierarchy !== 'town' && s.id !== 'v_yuqiu' && s.kind !== 'bandit');

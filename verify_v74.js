@@ -162,7 +162,10 @@ for (const f of [
 function test1NativeBakedAssetsAndImmutableTopology() {
   const reliefPath = path.join(ASSETS_DIR, 'hedong_v5_base_relief.png');
   const floodPath = path.join(ASSETS_DIR, 'hedong_v5_flood_overlay.png');
+  const overviewPath = path.join(ROOT, 'output_v9', 'hedong_v9_jin_overview.png');
+  const closeupPath = path.join(ROOT, 'output_v9', 'hedong_v9_taihang_henei_closeup.png');
   const provPath = path.join(ASSETS_DIR, 'provinces_v5.png');
+  const baseHedongProvPath = path.join(ROOT, 'base_hedong_v6', 'provinces_v5_hedong_3200x2400.png');
 
   const reliefInfo = readPngDims(reliefPath);
   assert.strictEqual(reliefInfo.width, 6240, 'base relief width must be V9.0c 6240');
@@ -174,29 +177,23 @@ function test1NativeBakedAssetsAndImmutableTopology() {
   assert.strictEqual(floodInfo.height, 3000, 'flood overlay height must be V9.0c 3000');
   assert.ok(floodInfo.bytes > 100 * 1024, `expected rich flood overlay PNG, got ${floodInfo.bytes}`);
 
+  const ovInfo = readPngDims(overviewPath);
+  assert.strictEqual(ovInfo.width, 1456, 'overview showcase width must be 1456');
+  assert.strictEqual(ovInfo.height, 1400, 'overview showcase height must be 1400');
+
+  const clInfo = readPngDims(closeupPath);
+  assert.strictEqual(clInfo.width, 1360, 'closeup showcase width must be 1360');
+  assert.strictEqual(clInfo.height, 950, 'closeup showcase height must be 950');
+
   const provInfo = readPngDims(provPath);
   assert.strictEqual(provInfo.width, 3120);
   assert.strictEqual(provInfo.height, 3000);
-  if (process.argv.includes('--source-artifacts')) {
-    const overviewPath = path.join(ROOT, 'test-fixtures', 'geography', 'hedong_v9_jin_overview.png');
-    const closeupPath = path.join(ROOT, 'test-fixtures', 'geography', 'hedong_v9_taihang_henei_closeup.png');
-    const baseHedongProvPath = path.join(ROOT, 'test-fixtures', 'geography', 'provinces_v5_hedong_3200x2400.png');
-
-    const ovInfo = readPngDims(overviewPath);
-    assert.strictEqual(ovInfo.width, 1456, 'overview showcase width must be 1456');
-    assert.strictEqual(ovInfo.height, 1400, 'overview showcase height must be 1400');
-
-    const clInfo = readPngDims(closeupPath);
-    assert.strictEqual(clInfo.width, 1360, 'closeup showcase width must be 1360');
-    assert.strictEqual(clInfo.height, 950, 'closeup showcase height must be 950');
-
-    const provSha = crypto.createHash('sha256').update(fs.readFileSync(baseHedongProvPath)).digest('hex').toUpperCase();
-    assert.strictEqual(
-      provSha,
-      'FCEF924F79575E2C6504ECF41C06445D8751DB8E2A696B824F73BE2AC81F69D8',
-      'base_hedong_v6/provinces_v5_hedong_3200x2400.png immutable baseline SHA-256 changed!'
-    );
-  }
+  const provSha = crypto.createHash('sha256').update(fs.readFileSync(baseHedongProvPath)).digest('hex').toUpperCase();
+  assert.strictEqual(
+    provSha,
+    'FCEF924F79575E2C6504ECF41C06445D8751DB8E2A696B824F73BE2AC81F69D8',
+    'base_hedong_v6/provinces_v5_hedong_3200x2400.png immutable baseline SHA-256 changed!'
+  );
 
   const meta = global.PROVINCES_V5_META;
   assert.ok(meta && Array.isArray(meta.provinces) && meta.provinces.length === 11756);
@@ -205,7 +202,7 @@ function test1NativeBakedAssetsAndImmutableTopology() {
   assert.strictEqual(meta.springs.length, 10, 'all 10 V9 springs must remain intact');
   assert.strictEqual(meta.fords.length, 14, '12 original and 2 new named fords expected');
   assert.ok(meta.provinces.every((p) => Array.isArray(p.neighbors)), 'neighbor lists must remain intact');
-  console.log(`[PASS] Test 1: Native 6240x6000 relief / 3120x3000 index & flood PNGs and runtime topology (${meta.provinces.length} V9.0c tiles verified)`);
+  console.log(`[PASS] Test 1: Native 6240x6000 relief / 3120x3000 index & flood PNGs & immutable V6.2 baseline SHA (${meta.provinces.length} V9.0c tiles verified)`);
 }
 
 function test2RendererOuterDenseAlphaAndGridLod() {

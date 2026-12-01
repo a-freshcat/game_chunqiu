@@ -95,13 +95,16 @@ for (const name of [
   'data/provinces_v5_meta.js',
   'data/atlas_v5.js',
   'data/events_v5_108.js',
+  'data/companion_start.js',
   'js/audio_sfx.js',
   'js/sim_engine.js',
   'js/actors_combat.js',
   'js/events_engine.js',
   'js/map_renderer.js',
   'js/war_ledger.js',
-  'js/war_ledger_panel.js',
+  'js/companion_campaign.js',
+  'js/companion_agent.js',
+  'js/companion_panel.js',
   'js/ui_hud.js',
 ]) {
   const file = path.join(__dirname, 'mvp_web', name);
@@ -352,7 +355,7 @@ function restore(saved) {
   console.log('[PASS] 3. Continuous 7d distress counter (day 6 vs 7 branches, priority absorb, relief reset, flood freeze, partial leave, save/load)');
 }
 
-// 4. Map grain relief scope, obstacles, tie-breaking, validation
+// 4. Map grain relief scope, obstacles, tie-breaking, validation, and AI companion mode
 {
   const w = makeWorld();
   const { sim, actors, main } = w;
@@ -469,5 +472,9 @@ function restore(saved) {
   sim.resources.grain = 0;
   assert.equal(actors.previewRefugeeRelief('r_starve', 1).ok, false);
 
-  console.log('[PASS] 4. Map grain relief (depots, obstacles, fog, overlap dedup, stale reject, route replan)');
+  // Companion AI campaign mode also exposes 0.5x and relief
+  const compCtrl = HedongHUD.createGameController('farm', 'easy', 'companion');
+  assert.equal(compCtrl.getMsPerDay(0.5), 380, 'companion mode supports 0.5x');
+  assert.equal(typeof compCtrl.actorsMgr.getRefugeeReliefTargets, 'function', 'companion mode supports relief API');
+  console.log('[PASS] 4. Map grain relief (depots, obstacles, fog, overlap dedup, stale reject, route replan, companion parity)');
 }

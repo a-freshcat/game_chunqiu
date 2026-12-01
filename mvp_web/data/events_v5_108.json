@@ -4313,6 +4313,56 @@
       ]
     },
     {
+      "id": "HIST_724_ZHUANGBO_SLAYS_XIAOHU",
+      "category": "chronicle",
+      "chronicleScheduled": true,
+      "yearBce": 724,
+      "minYear": 7,
+      "maxYear": 9,
+      "preferredSeason": 0,
+      "triggerDay": 18,
+      "targetId": "cap_yi",
+      "badge": "庄伯伐翼",
+      "urgency": "warn",
+      "forecastTitle": "【前 724 年】曲沃庄伯伐翼 · 弑晋孝侯",
+      "forecastTiming": "第 7 年 · 公元前 724 年（庄伯首次大举攻翼）",
+      "historySummary": "《史记·晋世家》：晋孝侯十五年（前724年），曲沃庄伯弑其君晋孝侯于翼；晋人攻庄伯，庄伯复入曲沃，晋人复立孝侯子郄为君，是为鄂侯。",
+      "title": "【纪年 · 前 724 年】曲沃庄伯伐翼 · 弑晋孝侯",
+      "desc": "公元前 724 年，曲沃庄伯趁翼城宗室虚弱挥师北上，大破翼城近郊！翼城旧贵誓死不服、急遣使者求援河东，曲沃亦暗派行人试探我宗意向。",
+      "altPlayerInvolvedTitle": "【纪年 · 前 724 年】曲沃再起兵锋 · 翼城余震",
+      "altPlayerInvolvedDesc": "公元前 724 年，曲沃庄伯欲效先父旧谋北图晋宗，然河东局势已因我宗崛起而生变。翼曲使者并至，皆望我宗表明立场。",
+      "choices": [
+        {
+          "label": "输粮助翼、声援晋室大宗，遏止庄伯擅兵",
+          "desc": "翼城免于本轮失血、好感 +25、威望 +16（曲沃好感 -20）",
+          "effects": {
+            "grain": -80,
+            "prestige": 16,
+            "chronicleAction": "y724_aid_yi"
+          }
+        },
+        {
+          "label": "暗通曲沃庄伯、供其军资，坐视翼城失血",
+          "desc": "获军需酬金 +70 财，曲沃好感 +25（翼城好感 -20 且动荡加剧）",
+          "effects": {
+            "grain": -45,
+            "wealth": 70,
+            "prestige": 6,
+            "chronicleAction": "y724_side_quwo"
+          }
+        },
+        {
+          "label": "严守疆界中立观变，广纳翼城避乱流民",
+          "desc": "翼曲按史实拉锯、晋人复立鄂侯；我宗收容流民 +3 外姓户、稳定 +3",
+          "effects": {
+            "stability": 3,
+            "ext_households": 3,
+            "chronicleAction": "y724_neutral"
+          }
+        }
+      ]
+    },
+    {
       "id": "HIST_718_QUWO_ATTACKS_YI",
       "category": "chronicle",
       "chronicleScheduled": true,
@@ -4361,6 +4411,56 @@
             "tech_pts": 50,
             "metal": 10,
             "chronicleAction": "y718_neutral"
+          }
+        }
+      ]
+    },
+    {
+      "id": "HIST_705_WUGONG_KILLS_XIAOZI",
+      "category": "chronicle",
+      "chronicleScheduled": true,
+      "yearBce": 705,
+      "minYear": 26,
+      "maxYear": 28,
+      "preferredSeason": 1,
+      "triggerDay": 15,
+      "targetId": "cap_yi",
+      "badge": "武公崛起",
+      "urgency": "warn",
+      "forecastTitle": "【前 705 年】曲沃武公诱杀小子侯 · 周室渐衰",
+      "forecastTiming": "第 26 年 · 公元前 705 年（中兴翼城最后窗口）",
+      "historySummary": "《左传·桓公七年》：曲沃武公诱晋小子侯杀之，周桓王虽再命虢仲立晋侯缗于翼，然王室威权日衰，晋大宗元气已难复振。",
+      "title": "【纪年 · 前 705 年】曲沃武公诱杀小子侯 · 周室渐衰",
+      "desc": "公元前 705 年，曲沃武公称雄晋南，诱杀翼城小子侯！周室虽再遣虢仲复立晋侯缗，然天子威权已大不如前。若欲保翼城大宗中兴，此乃最后良机；若欲顺势结交新主，亦在今朝。",
+      "altPlayerInvolvedTitle": "【纪年 · 前 705 年】曲沃武公遣使议盟",
+      "altPlayerInvolvedDesc": "公元前 705 年，曲沃武公威震汾涑，然见我宗雄踞河东，特遣重使前来商议翼曲未来归属。",
+      "choices": [
+        {
+          "label": "会盟诸姬、倾力援翼，力挽晋室大宗狂澜",
+          "desc": "翼城宗室动荡 -1 层、好感 +30、威望 +25（大幅提升翼城中兴可能）",
+          "effects": {
+            "grain": -130,
+            "wealth": -60,
+            "prestige": 25,
+            "chronicleAction": "y705_aid_yi"
+          }
+        },
+        {
+          "label": "与曲沃武公密约瓜分晋南，断绝王室北援",
+          "desc": "周室干涉度大降、曲沃好感 +30、获赠财货 +110（加速曲沃代翼）",
+          "effects": {
+            "wealth": 110,
+            "prestige": 10,
+            "chronicleAction": "y705_side_quwo"
+          }
+        },
+        {
+          "label": "按兵不动、静观晋侯缗勉力支撑",
+          "desc": "翼城再历失血与动荡升级，我宗稳步蓄力（+55 科研、+4 稳定）",
+          "effects": {
+            "stability": 4,
+            "tech_pts": 55,
+            "chronicleAction": "y705_neutral"
           }
         }
       ]

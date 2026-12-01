@@ -175,7 +175,7 @@ function test1DirectDomainBlockedInLogicAndHud() {
   const chkQ = sim.canVassalizePeacefully(directQ);
   assert.strictEqual(chkQ.ok, false);
   assert.strictEqual(chkQ.track, 'direct');
-  assert.strictEqual(chkQ.reason, '系【曲沃镇】直辖腹心，不可直接招安');
+  assert.strictEqual(chkQ.reason, '系【曲沃邑】直辖腹心，不可直接招安');
 
   const execJ = sim.vassalizePeacefully(directJ.id);
   const execQ = sim.vassalizeVillagePeacefully(directQ.id);

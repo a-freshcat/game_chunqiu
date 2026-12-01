@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 V9.2 · 东周王畿与河西</title>
+  <title>河东残鼎 v0.1.1 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -17,24 +17,104 @@
   <script src="js/actors_combat.js" defer></script>
   <script src="js/events_engine.js" defer></script>
   <script src="js/map_renderer.js" defer></script>
+  <script src="data/companion_start.js" defer></script>
   <script src="js/war_ledger.js" defer></script>
-  <script src="js/war_ledger_panel.js" defer></script>
+  <script src="js/companion_campaign.js" defer></script>
+  <script src="js/companion_agent.js" defer></script>
+  <script src="js/companion_panel.js" defer></script>
   <script src="js/ui_hud.js" defer></script>
   <script src="js/prologue.js" defer></script>
 </head>
 <body>
+  <!-- ======================== 阶段 -1：独立初始主界面 ======================== -->
+  <div id="title-shell" class="title-shell">
+    <aside class="title-rail" aria-label="主菜单">
+      <div class="title-brand">
+        <img class="title-crest" src="assets/ui/hedong_crest.png" alt="" width="48" height="48">
+        <div>
+          <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
+          <h1>河东残鼎</h1>
+          <p class="title-version">v0.1.1 立体山河 · 桌面与网页双端同版</p>
+        </div>
+      </div>
+
+      <p class="title-epigraph">一鼎一简，十三户残部沿途收拢旧民，共十五户入河东。</p>
+
+      <nav class="title-nav" aria-label="开始菜单">
+        <button class="title-btn primary" id="btn-title-continue" type="button" disabled>
+          <span class="tb-main">继续游戏</span>
+          <span class="tb-sub" id="title-continue-sub">尚无可用本地存档</span>
+        </button>
+        <button class="title-btn" id="btn-title-load" type="button">
+          <span class="tb-main">读取存档</span>
+          <span class="tb-sub">查看单人与 AI 陪玩全部卷宗</span>
+        </button>
+        <button class="title-btn" id="btn-title-new" type="button">
+          <span class="tb-main">开始新游戏</span>
+          <span class="tb-sub">择立足之策 · 赴河东踏勘立社</span>
+        </button>
+        <button class="title-btn" id="btn-title-settings" type="button">
+          <span class="tb-main">系统设置</span>
+          <span class="tb-sub">古琴音律 · 舆图滚屏 · 全屏切换</span>
+        </button>
+        <button class="title-btn danger" id="btn-title-quit" type="button">
+          <span class="tb-main">结束游戏</span>
+          <span class="tb-sub">封存卷宗并安全退出</span>
+        </button>
+      </nav>
+
+      <div class="title-quick-links" aria-label="快捷入口">
+        <span class="quick-label">快捷开局</span>
+        <button class="title-quick-btn" id="skip-to-sandbox" type="button">直入沙盘</button>
+        <button class="title-quick-btn" id="enter-spectator" type="button">AI 观战 · 全图推演</button>
+        <button class="title-quick-btn" id="enter-companion" type="button">AI 陪玩 · 临晋之盟</button>
+        <button class="title-quick-btn" id="enter-ai-test" type="button">AI 测试 · 固定剧本</button>
+      </div>
+    </aside>
+
+    <main class="title-stage" aria-label="山河预览与最新卷宗">
+      <div class="title-bg-map" id="title-bg-map" aria-hidden="true"></div>
+      <div class="title-stage-vignette" aria-hidden="true"></div>
+      <div class="title-stage-top">
+        <span class="title-stage-tag">晋南河东 · 汾涑之间 · 山河立体沙盘</span>
+        <button class="tool-pill title-motion-btn" id="btn-title-motion-toggle" type="button">暂停背景</button>
+      </div>
+      <section class="title-save-card" id="title-latest-save-card" aria-label="最新卷宗摘要">
+        <p class="kicker">宗社卷宗 · 最近进度</p>
+        <h2 id="title-latest-save-meta">尚未立社启卷</h2>
+        <p id="title-latest-save-detail">点击左侧「开始新游戏」或「直入沙盘」，率十五户宗族残部西渡入河东。</p>
+      </section>
+    </main>
+  </div>
+
+  <!-- ======================== 安全退出落幕屏（网页端拦截关闭兜底） ======================== -->
+  <div id="exit-screen" class="exit-screen" hidden>
+    <div class="exit-card">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <img class="title-crest" src="assets/ui/hedong_crest.png" alt="" width="52" height="52">
+      <p class="cover-kicker">卷宗已封存 · 宗火长明</p>
+      <h2>已安全退出《河东残鼎》</h2>
+      <p class="exit-note">本地设置与存档已妥善保存。桌面端窗口将自动关闭；若当前在普通浏览器标签页运行，可直接关闭此页面。</p>
+      <button class="enter-world-btn" id="btn-exit-back-title" type="button">重新返回初始界面</button>
+    </div>
+  </div>
+
   <!-- ======================== 阶段 0：30 秒序幕与路线抉择 ======================== -->
-  <div id="prologue-shell" class="prologue-shell">
+  <div id="prologue-shell" class="prologue-shell" hidden>
     <header class="masthead">
       <div class="wordmark">
         <img class="crest-mini" src="assets/ui/hedong_crest.png" alt="" width="30" height="30">
         <span>河东残鼎</span>
       </div>
-      <div class="period">春秋 · 公元前 730—前 640 年 · V9.2 立体山河沙盘 · 桌面与网页双端同版</div>
+      <div class="masthead-actions">
+        <div class="period">春秋 · 公元前 730—前 640 年 · 新局筹备</div>
+        <button class="tool-pill" id="btn-setup-back-title" type="button">← 返回初始界面</button>
+      </div>
     </header>
 
     <div class="player" id="player" data-view="cover">
-      <section class="reel" id="reel" aria-label="游戏序幕">
+      <section class="reel" id="reel" aria-label="游戏序幕" hidden>
         <div class="screen">
           <video id="prologue-video" src="assets/hedong-prologue.mp4" preload="auto" playsinline aria-label="河东残鼎四幕序幕"></video>
           <div class="chapter" id="chapter" hidden>
@@ -47,7 +127,7 @@
             <p class="epigraph">一鼎一简，十三户残部沿途收拢旧民，共十五户入河东。</p>
             <div class="cover-actions">
               <button class="start" id="start-prologue" type="button"><span aria-hidden="true">▸</span> <span id="start-label">开启绘卷</span></button>
-              <button class="start secondary" id="skip-to-sandbox" type="button">跳过序幕 · 直入沙盘 ↠</button>
+              <button class="start secondary" id="btn-cover-back-title" type="button">← 返回初始界面</button>
             </div>
           </div>
         </div>
@@ -58,6 +138,10 @@
       </section>
 
       <section class="setup-panel" id="setup-panel" hidden>
+        <div class="setup-topbar">
+          <span class="kicker">启卷定策 · 选择立足路线与离乡余资</span>
+          <button class="tool-pill" id="btn-setup-watch-prologue" type="button">▸ 观看 30 秒序幕绘卷</button>
+        </div>
         <div class="setup-grid">
           <div class="setup-col">
             <p class="kicker">其一 · 定立足之策</p>
@@ -71,8 +155,8 @@
               </button>
               <button class="route-card" type="button" data-route="bandit">
                 <span class="rc-top"><b>占山成王</b><kbd>2</kbd></span>
-                <span class="rc-sub">入中左匪谷设寨 · 目标：据险截商，控四五聚落以号令</span>
-                <span class="rc-meta">中条深山隘口<b>禁绝战车</b>，须防【解邑】官道巡军与诸村猎户报信。</span>
+                <span class="rc-sub">自选山丘林谷立寨（亦可选中左匪谷） · 目标：据险截商，控四五聚落以号令</span>
+                <span class="rc-meta">开局择 <b>丘陵/密林/溪谷/深山险隘</b> 无人处立 T2 山寨（不限水距）；深山隘口<b>禁绝战车</b>。</span>
               </button>
             </div>
           </div>
@@ -90,12 +174,16 @@
               </button>
             </div>
             <button class="enter-world-btn" id="enter-world" type="button">入主河东 · 踏勘立社 ▸</button>
+            <div class="companion-entry">
+              <button id="setup-companion" type="button">AI 陪玩</button>
+              <button id="setup-ai-test" type="button">AI 测试</button>
+            </div>
           </div>
         </div>
       </section>
     </div>
 
-    <nav class="transport" id="transport" aria-label="序幕播放">
+    <nav class="transport" id="transport" aria-label="序幕播放" hidden>
       <div class="transport-start">
         <button class="text-button playback" id="playback" type="button" aria-label="播放"><span id="play-icon" aria-hidden="true">▶</span></button>
         <span class="time" id="clock">00:00 <span>/</span> 00:30</span>
@@ -213,7 +301,8 @@
           <button class="tool-pill active" id="btn-sfx" type="button" aria-pressed="true" title="击磬锣鼓交互音效">音效</button>
           <button class="tool-pill active" id="btn-edge-scroll" type="button" aria-pressed="true" title="类 P 社窗口四边自动滚屏">滚屏</button>
           <button class="tool-pill" id="btn-fullscreen" type="button" title="切换全屏桌面模式 [F11]">全屏</button>
-          <button class="tool-pill" id="btn-war-ledger" type="button" aria-controls="war-ledger-panel" aria-expanded="false">战争簿</button>
+          <button class="tool-pill" id="btn-companion" type="button" aria-controls="companion-panel">战争簿</button>
+          <button class="tool-pill" id="btn-spectator-jump" type="button" hidden title="快进至下一次宣战或议和（随时可暂停）">⏭ 下次宣战/议和</button>
           <button class="tool-pill" id="btn-settings" type="button" title="音量、滚屏与本地存档 [Esc]">⚙ 设置</button>
           <button class="tool-pill" id="btn-help-top" type="button" title="快捷键与操作指南 [F1]">？</button>
         </div>
@@ -363,12 +452,13 @@
           <!-- 页签一：治邑（立社期独立 / 已立社分 人力·营建·民户 三子页） -->
           <section class="insp-tabpanel" id="tabpanel-govern" role="tabpanel" aria-labelledby="tab-btn-govern">
             <div class="tab-panel-body tab-scroll-area" id="panel-founding">
-              <p class="kicker">第一步 · 盲图踏勘（未识全貌）</p>
+              <p class="kicker" id="found-panel-kicker">第一步 · 盲图踏勘（未识全貌）</p>
               <h3 id="found-prov-name">点击素图任意地块勘察人烟</h3>
               <div class="kv-list" id="found-prov-stats"></div>
               <p class="validation-msg" id="found-validation">尚未遣斥探图，图面仅可辨识「此地有人」或「此地无人」。请择一无人且近水处立桩建村，余境须立社后遣斥候逐片探明。</p>
               <button class="primary-btn" id="btn-confirm-found" type="button" disabled>在此立桩建村</button>
               <button class="ghost-btn" id="btn-auto-found" type="button">寻一处无人良地</button>
+              <button class="ghost-btn" id="btn-found-zhongzuo" type="button" hidden>⛰ 选中中左匪谷（经典开局）</button>
               <button class="ghost-btn" id="btn-locator-found" type="button">🌏 晋国、王畿与河西方舆</button>
             </div>
 
@@ -445,7 +535,7 @@
                         <label for="trade-route-select">商路偏好</label>
                         <select id="trade-route-select" aria-label="自动行商商路偏好">
                           <option value="smart">智能择优（已探明最近友好/中立/戎狄散户）</option>
-                          <option value="cities">专赴大城重镇（解邑城/曲沃镇）</option>
+                          <option value="cities">专赴诸侯大城（解邑城/曲沃邑）</option>
                           <option value="local">仅限近邻乡聚与戎狄</option>
                         </select>
                       </div>
@@ -861,7 +951,7 @@
                 <div class="sub-block policy-stack">
                   <div class="npc-card" id="policy-patrol-entry">
                     <div class="act-head"><b>🛡 常驻巡逻卫队入口</b><span class="badge-tag" id="policy-patrol-badge">未解锁</span></div>
-                    <p class="hint-text" id="policy-patrol-status">T4 重镇大邑开启常驻脱产巡卫，于「治邑 · 人力」调编。</p>
+                    <p class="hint-text" id="policy-patrol-status">T4「邑」开启常驻脱产巡卫，于「治邑 · 人力」调编。</p>
                     <button class="npc-btn" id="btn-goto-patrol" type="button">前往「治邑 · 人力」调编巡卫 ▸</button>
                   </div>
                   <button class="act-btn" id="act-ambush" type="button">
@@ -1137,7 +1227,7 @@
                         <input type="range" id="vassal-archer-range" min="0" max="0" value="0" aria-label="属邑弓箭手配比滑块" />
                         <input type="number" id="vassal-archer-input" min="0" max="0" value="0" aria-label="属邑弓箭手配比输入" />
                       </div>
-                      <small class="draft-archer-hint" id="vassal-archer-hint">T3 豪强坞堡解锁弓箭手 · 每名弓箭手另耗主邑 3 木石 / 2 财</small>
+                      <small class="draft-archer-hint" id="vassal-archer-hint">T3 垒壁大鄙解锁弓箭手 · 每名弓箭手另耗主邑 3 木石 / 2 财</small>
                     </div>
                     <button class="npc-btn primary-cta" id="btn-vassal-levy" type="button">⚔ 征召独立属邑协军（本邑出兵 · 每年 1 次）</button>
                     <button class="npc-btn" id="btn-vassal-disband" type="button" hidden>🌾 遣散本邑在外协军</button>
@@ -1540,7 +1630,7 @@
             <button class="tool-pill" id="set-fullscreen-btn" type="button">切换全屏</button>
           </div>
         </div>
-        <div class="setting-row">
+        <div class="setting-row" id="setting-row-tutorial">
           <div class="setting-label">
             <b>宗社初立 · 五步新手引导</b>
             <small id="set-tutorial-state">状态：进行中</small>
@@ -1550,9 +1640,13 @@
           </div>
         </div>
       </div>
-      <div class="sub-block" style="margin: 8px 0 12px;">
+      <div class="sub-block" id="settings-save-block" style="margin: 8px 0 12px;">
         <div class="sub-title"><span>宗社卷宗 · 本地存档与读档（季末自动保存）</span></div>
         <div class="save-slots-list" id="save-slots-wrap"></div>
+      </div>
+      <div class="settings-session-block" id="settings-session-block" hidden>
+        <button class="ghost-btn" id="btn-settings-return-title" type="button">⌂ 退回初始界面</button>
+        <button class="danger-btn" id="btn-settings-quit-game" type="button">⏻ 结束游戏</button>
       </div>
       <div class="settings-actions">
         <button class="ghost-btn" id="settings-reset" type="button">恢复默认设置</button>
@@ -1799,13 +1893,89 @@
     </div>
   </div>
 
-  <section id="war-ledger-panel" class="war-ledger-panel" aria-labelledby="war-ledger-title" hidden>
-    <header class="war-ledger-heading">
-      <h2 id="war-ledger-title">战争簿</h2>
-      <button id="war-ledger-close" type="button" aria-label="关闭面板">✕</button>
+  <section id="companion-panel" class="companion-panel" aria-labelledby="companion-title" hidden>
+    <header class="companion-heading">
+      <h2 id="companion-title">盟约</h2>
+      <button id="companion-close" type="button" aria-label="关闭面板">✕</button>
     </header>
-    <p id="war-ledger-status" role="status"></p>
-    <div id="war-ledger-records" class="war-ledger-scroll"></div>
+    <p id="companion-status" role="status"></p>
+    <div class="companion-scroll">
+      <div id="companion-main">
+        <div id="companion-mode-tools" class="companion-tools" hidden>
+          <label>操作席位 <select id="companion-side"><option value="player">宗社</option><option value="companion">汾中</option></select></label>
+          <button id="companion-fixture" type="button">重载固定档</button>
+          <button id="companion-next" type="button">推进一日</button>
+          <button id="companion-playback" type="button">回放本次操作</button>
+          <button id="companion-replay" type="button">导出验收回执</button>
+        </div>
+        <h3>当前局势</h3>
+        <div id="companion-state"></div>
+        <h3>可用行动</h3>
+        <div id="companion-commands" class="companion-tools"></div>
+        <section id="companion-chat" hidden aria-label="盟约聊天">
+          <h3>盟约聊天</h3>
+          <ol id="companion-messages" class="companion-messages"></ol>
+          <form id="companion-chat-form" class="companion-chat-form">
+            <input id="companion-message" maxlength="500" required aria-label="发送给盟友的消息" placeholder="例如，我攻城，你能截住援军吗？">
+            <button type="submit">发送</button>
+          </form>
+        </section>
+        <details id="companion-api-settings" hidden>
+          <summary>模型接口</summary>
+          <form id="companion-api-form" class="companion-api-form">
+            <label><input id="companion-use-api" type="checkbox"> 使用外部 API</label>
+            <label>完整请求地址 <input id="companion-endpoint" type="url" value="https://api.deepseek.com/chat/completions"></label>
+            <label>模型 <input id="companion-model" value="deepseek-flash"></label>
+            <label>API 密钥 <input id="companion-key" type="password" autocomplete="off"></label>
+            <label>深度思考 <select id="companion-thinking"><option value="deepseek">关闭（DeepSeek）</option><option value="none">关闭（reasoning_effort）</option><option value="default">接口默认</option></select></label>
+            <div class="companion-tools">
+              <button type="submit">保存模型配置</button>
+              <button id="companion-cancel" type="button">取消等待</button>
+              <button id="companion-retry" type="button">重新请求</button>
+            </div>
+          </form>
+        </details>
+      </div>
+      <section aria-label="战争记录">
+        <h3>战争记录</h3>
+        <div id="companion-wars"></div>
+      </section>
+      <details id="companion-log-wrap" hidden><summary>查看操作轨迹</summary><ol id="companion-log" class="companion-log"></ol></details>
+      <details id="companion-debug-wrap" hidden><summary>查看结构化局势</summary><pre id="companion-debug"></pre></details>
+    </div>
   </section>
+
+  <!-- ======================== 初始界面读档原生弹窗 ======================== -->
+  <dialog id="title-load-dialog" class="hedong-dialog title-load-dialog" aria-labelledby="title-load-title" closedby="any">
+    <div class="corner-ornament tl" aria-hidden="true"></div>
+    <div class="corner-ornament tr" aria-hidden="true"></div>
+    <div class="event-head">
+      <div>
+        <p class="kicker">宗社卷宗 · 本地存档读取</p>
+        <h3 id="title-load-title">读取存档</h3>
+      </div>
+      <form method="dialog">
+        <button class="tool-pill" id="btn-title-load-close" type="submit" value="cancel" aria-label="关闭读档">✕</button>
+      </form>
+    </div>
+    <div class="title-load-list" id="title-load-list"></div>
+    <form method="dialog" class="confirm-dialog-actions">
+      <button type="submit" value="cancel" autofocus class="ghost-btn">关闭</button>
+    </form>
+  </dialog>
+
+  <!-- ======================== 退回主界面 / 结束游戏确认原生弹窗 ======================== -->
+  <dialog id="confirm-leave-dialog" class="hedong-dialog confirm-dialog" aria-labelledby="confirm-leave-title">
+    <div class="corner-ornament tl" aria-hidden="true"></div>
+    <div class="corner-ornament tr" aria-hidden="true"></div>
+    <p class="kicker" id="confirm-leave-kicker">离局确认 · 宗社卷宗</p>
+    <h3 id="confirm-leave-title">确认退回初始界面？</h3>
+    <p class="confirm-dialog-desc" id="confirm-leave-desc">当前对局若有未保存进度，可先存入「季末自动存档」再离开。</p>
+    <form method="dialog" class="confirm-dialog-actions">
+      <button type="submit" value="cancel" autofocus class="ghost-btn" id="confirm-leave-cancel-btn">取消</button>
+      <button type="submit" value="save_leave" class="primary-btn" id="confirm-leave-save-btn">自动存档并继续</button>
+      <button type="submit" value="leave" class="danger-btn" id="confirm-leave-direct-btn">直接离开</button>
+    </form>
+  </dialog>
 </body>
 </html>

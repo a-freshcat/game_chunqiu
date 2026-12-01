@@ -99,13 +99,16 @@ for (const name of [
   'data/provinces_v5_meta.js',
   'data/atlas_v5.js',
   'data/events_v5_108.js',
+  'data/companion_start.js',
   'js/audio_sfx.js',
   'js/sim_engine.js',
   'js/actors_combat.js',
   'js/events_engine.js',
   'js/map_renderer.js',
   'js/war_ledger.js',
-  'js/war_ledger_panel.js',
+  'js/companion_campaign.js',
+  'js/companion_agent.js',
+  'js/companion_panel.js',
   'js/ui_hud.js',
 ]) {
   const file = path.join(__dirname, 'mvp_web', name);

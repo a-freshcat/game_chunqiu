@@ -256,7 +256,7 @@ function test3And4PatrolMergeCorpsUnifiedAttackMoraleAndDetach() {
   const { sim, actorsMgr } = createFoundedCtrl('farm');
   const ps = sim.settlementById.get(sim.playerSettlementId);
   ps.tier = 4;
-  sim.households = { core: 80, inlaw: 0, external: 0, serf: 10 };
+  sim.households = { core: 90, inlaw: 0, external: 0, serf: 10 };
   sim.lord.military = 10; // leader_lord gives +20 morale
   sim.resources.grain = 800;
   sim.reconcileHouseholdsAndLabor();
@@ -273,13 +273,13 @@ function test3And4PatrolMergeCorpsUnifiedAttackMoraleAndDetach() {
   assert.strictEqual(guard.maxMorale, 55, 'independent patrol initially at 55 (or without leader_lord)');
   assert.ok(sim.computeStabilityEquilibrium().patrolBonus > 0, 'homeland patrol bonus active');
 
-  // Switch patrol to campaign -> smart-merges into corps_levy_1!
+  // Switch patrol to campaign -> smart-merges into corps_levy_1 & empties main city (-8)
   const rMerge = actorsMgr.setPatrolGuardMode('campaign');
   assert.strictEqual(rMerge.ok, true);
   assert.strictEqual(guard.patrolMode, 'campaign');
   assert.strictEqual(guard.attachedArmyId, 'corps_levy_1', 'patrol smart-attached to corps_levy_1');
   assert.strictEqual(guard.corpsId, 'corps_levy_1');
-  assert.strictEqual(sim.computeStabilityEquilibrium().patrolBonus, 0, 'homeland patrolBonus paused on campaign');
+  assert.strictEqual(sim.computeStabilityEquilibrium().patrolBonus, -8, 'campaign mode empties town (-8 patrolBonus)');
 
   const corpsList = actorsMgr.getActiveCorpsList({ includeDeployed: true });
   assert.strictEqual(corpsList.length, 1, 'bottom dock collapses into 1 unified corps card');
@@ -311,15 +311,18 @@ function test3And4PatrolMergeCorpsUnifiedAttackMoraleAndDetach() {
   assert.strictEqual(rRejoin.corpsId, 'corps_levy_1');
   assert.strictEqual(guard.maxMorale, 75, 're-attached patrol re-inherits leader_lord morale 75');
 
-  // Detach & return home -> clears order, paths home, immediately restores homeland patrolBonus & serf guard offset!
-  guard.provId = target.anchor_id; // simulate marched out
+  // Detach & return home -> clears order, paths home, stays -8 outside patrol zone and restores once back in zone
+  guard.provId = target.anchor_id; // simulate marched out far away
   const rDetach = actorsMgr.setPatrolGuardMode('patrol');
   assert.strictEqual(rDetach.ok, true);
   assert.strictEqual(guard.attachedArmyId, null);
   assert.strictEqual(guard.corpsId, 'corps_patrol');
   assert.strictEqual(guard.targetAttackSettlementId, null);
   assert.ok(guard.path.length > 0, 'detached patrol immediately paths back to ps.anchor_id');
-  assert.ok(sim.computeStabilityEquilibrium().patrolBonus > 0, 'homeland stability patrolBonus immediately restored');
+  guard.provId = ps.anchor_id;
+  guard.path = [];
+  actorsMgr._syncPatrolGuardStateMirror(guard);
+  assert.ok(sim.computeStabilityEquilibrium().patrolBonus > 0, 'homeland stability patrolBonus restored upon returning home');
 
   // Also test disbanding levy corps while patrol attached does NOT destroy patrol
   actorsMgr.setPatrolGuardMode('campaign');

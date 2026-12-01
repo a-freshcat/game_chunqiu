@@ -420,10 +420,14 @@ function testHunterStuckFixAndBanditRouteCaravans() {
     assert.ok((sc.stuckDays || 0) <= 1, `hunter stuckDays=${sc.stuckDays} must not false-trigger while advancing fractionally`);
   }
 
-  // Fix #14/#15: Bandit start (v_zhongzuo in chariot_forbidden mountains) can dispatch both manual & auto caravans!
+  // Fix #14/#15: Bandit start enters founding phase; founding at v_zhongzuo in chariot_forbidden mountains can dispatch both manual & auto caravans!
   const gB = createGame('bandit', 'easy');
-  const zz = gB.sim.settlementById.get(gB.sim.playerSettlementId);
-  assert.ok(zz && zz.id === 'v_zhongzuo', 'bandit route starts at 中左匪谷');
+  assert.strictEqual(gB.sim.phase, 'founding', 'bandit route enters founding phase for stronghold choice');
+  const zzSlot = gB.sim.settlementById.get('v_zhongzuo');
+  assert.ok(zzSlot && zzSlot.is_reserved_slot, 'v_zhongzuo cleared to reserved slot during bandit founding');
+  const zz = gB.sim.foundSettlement(zzSlot.anchor_id, 'player');
+  assert.ok(zz && zz.id === 'v_zhongzuo' && gB.sim.playerSettlementId === 'v_zhongzuo', 'bandit route can found classic 中左匪谷');
+  assert.strictEqual(zz.tier, 2, 'classic 中左匪谷 starts at T2 山寨木砦');
   gB.sim.revealAroundProvs([zz.anchor_id], 15, true);
   const targetVillage = gB.sim.settlements.find((s) => !s.is_reserved_slot && s.id !== zz.id && s.kind !== 'bandit' && !gB.sim.isSettlementHostile(s));
   assert.ok(targetVillage, 'found non-hostile target from bandit start');

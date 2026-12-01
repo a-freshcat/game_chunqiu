@@ -31,13 +31,13 @@ function testReq1MajorCityAndTownSiege() {
   assert.strictEqual(sim.startFabricateCb('town_quwo').ok, true, 'can fabricate CB on town_quwo');
   assert.strictEqual(sim.startFabricateCb('cap_jieyi').ok, true, 'different polities fabricate concurrently');
 
-  // Attack town_quwo directly -> triggers quwo hostility, T3 garrison + fortMult=1.25
+  // Attack town_quwo directly -> triggers quwo hostility, T5 garrison + fortMult=1.5
   const army = actorsMgr.mobilizeMilitia(quwo.anchor_id, 45, false);
   const atkQuwo = actorsMgr.attackVillage('town_quwo');
   assert.strictEqual(atkQuwo.ok, true, 'attackVillage(town_quwo) succeeds');
   assert.strictEqual(sim.diplomacy.quwo, 'hostile', 'quwo turns hostile immediately');
-  assert.ok(actorsMgr.combat && actorsMgr.combat.enemy.hp >= 48, `T3 Quwo garrison hp=${actorsMgr.combat?.enemy?.hp} >= 48`);
-  assert.strictEqual(actorsMgr.combat.enemy.fortMult, 1.25, 'Quwo fortMult = 1.25');
+  assert.ok(actorsMgr.combat && actorsMgr.combat.enemy.hp >= 48, `T5 Quwo garrison hp=${actorsMgr.combat?.enemy?.hp} >= 48`);
+  assert.strictEqual(actorsMgr.combat.enemy.fortMult, 1.5, 'Quwo fortMult = 1.5');
 
   // Win siege against Quwo -> ai_quwo_patrol purged, pendingConquest -> resolve vassal with bonus rewards
   actorsMgr.combat.enemy.hp = 1;
@@ -64,21 +64,25 @@ function testReq1MajorCityAndTownSiege() {
   assert.strictEqual(resEnsQ.ok, true, 'town_quwo enslave mode closes cleanly');
   assert.strictEqual(q2.is_reserved_slot, true, 'destroyed town_quwo releases tiles cleanly');
 
-  // Attack cap_jieyi directly -> triggers jieyi hostility, T4 chariot garrison (hp=72, fortMult=1.45)
+  // Attack cap_jieyi with chariot patrol in defense zone -> 50 watch + chariot patrol >= 72, unit_chariot_town, fortMult=1.45
+  const jieyiChariot = actorsMgr.actors.find((a) => a.id === 'ai_jieyi_chariot');
+  if (jieyiChariot) { jieyiChariot.provId = jieyi.anchor_id; jieyiChariot.path = []; }
   const armyJ = actorsMgr.actors.find((a) => a.role === 'player_army') || actorsMgr.mobilizeMilitia(jieyi.anchor_id, 45, false);
   armyJ.provId = jieyi.anchor_id;
   armyJ.hp = 45;
   const atkJieyi = actorsMgr.attackVillage('cap_jieyi');
   assert.strictEqual(atkJieyi.ok, true, 'attackVillage(cap_jieyi) succeeds');
   assert.strictEqual(sim.diplomacy.jieyi, 'hostile', 'jieyi turns hostile immediately');
-  assert.ok(actorsMgr.combat && actorsMgr.combat.enemy.hp >= 72, `T4 Jieyi garrison hp=${actorsMgr.combat?.enemy?.hp} >= 72`);
+  assert.strictEqual(actorsMgr.combat?.enemyUnits?.[0]?.contributeHp, 50, 'T5+ Jieyi base watch contributeHp = 50');
+  assert.ok(actorsMgr.combat && actorsMgr.combat.enemy.hp >= 72, `T5+ Jieyi combined garrison hp=${actorsMgr.combat?.enemy?.hp} >= 72`);
   assert.strictEqual(actorsMgr.combat.enemy.unitKey, 'unit_chariot_town', 'Jieyi spawns chariot guard unit_chariot_town');
   assert.strictEqual(actorsMgr.combat.enemy.fortMult, 1.45, 'Jieyi fortMult = 1.45');
 
   // Win siege against Jieyi -> lifts salt monopoly, grants +80 salt, sets pendingMajorVictory, saves/restores cleanly
   const saltBefore = sim.resources.salt;
+  for (const u of actorsMgr.combat.enemyUnits || []) u.contributeHp = 1;
   actorsMgr.combat.enemy.hp = 1;
-  actorsMgr.combat.player.hp = 45;
+  actorsMgr.combat.player.hp = 80;
   actorsMgr._tickCombatDay();
   assert.strictEqual(actorsMgr.actors.some((a) => a.faction === 'jieyi'), false, 'Jieyi patrols/chariots purged on capture');
   assert.strictEqual(jieyi.owner, 'player', 'cap_jieyi owned by player');

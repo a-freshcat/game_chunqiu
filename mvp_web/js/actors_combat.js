@@ -46,6 +46,8 @@ window.HedongActors = (() => {
       this.autoTradeStats = { completedTrips: 0, totalGainByKey: {} };
       this.autoTradeStatus = { state: 'stopped', text: '行商未启用（0户）', activeCount: 0, targetCount: 0, restingCount: 0, standbyReason: '' };
       this.perf = { pathfindMs: 0, astarCalls: 0, astarFastFail: 0, astarCapHits: 0 };
+      this._patrolZoneCache = new Map();
+      this._patrolRouteCache = new Map();
       this._floodSafeMemo = null;
       this._evacMapRef = null;
       this._evacMaxId = -1;
@@ -91,6 +93,8 @@ window.HedongActors = (() => {
       };
       this.sim._onSettlementSubjectReleased = (sid) => this._releaseCampaignOrigin(sid);
       this.sim._onSettlementRebelled = (sid) => this.handleSettlementRebellion(sid);
+      this.sim._onGrainShortageForLevies = (info) => this.handleLevyGrainShortage(info);
+      this.sim._actorsMgr = this;
       this._initWorldActors();
     }
 
@@ -180,6 +184,66 @@ window.HedongActors = (() => {
       return levyCid || cids[0];
     }
 
+    _getHomePatrolDefenseState(s) {
+      if (!s || s.is_reserved_slot || (s.tier || 1) < 4 || s.id === 'cap_luoyi') {
+        return { inDefenseZone: false, inSiegeZone: false, liveHp: 0, liveDefenseHp: 0, patrolActors: [] };
+      }
+      const isPlayerMain = Boolean(s.owner === 'player' && (s.id === this.sim.playerSettlementId || s.id === 'player_main'));
+      if (isPlayerMain) {
+        const guard = this.getPatrolGuard();
+        if (!guard || (guard.hp ?? 0) <= 0 || (guard.patrolMode || 'patrol') === 'campaign' || guard.campaignId) {
+          return { inDefenseZone: false, inSiegeZone: false, liveHp: 0, liveDefenseHp: 0, patrolActors: [] };
+        }
+        const curHp = Math.max(0, Math.round(guard.hp || 0));
+        if (!guard.targetAttackSettlementId && guard.provId === s.anchor_id) {
+          const ready = !this.isActorInCombat(guard.id) && !guard.deployedInCombatId;
+          return {
+            inDefenseZone: true,
+            inSiegeZone: ready,
+            liveHp: ready ? curHp : 0,
+            liveDefenseHp: curHp,
+            patrolActors: ready ? [guard] : [],
+          };
+        }
+        const radius = typeof this.sim.getPatrolRadiusForSettlement === 'function' ? this.sim.getPatrolRadiusForSettlement(s) : 14;
+        const patZone = this._getSettlementPatrolZone(s, 'player', radius, { avoidForeign: false });
+        const inPatrolZone = Boolean(!guard.targetAttackSettlementId && patZone.has(guard.provId));
+        let inSiegeZone = false;
+        if (!this.isActorInCombat(guard.id) && !guard.deployedInCombatId) {
+          inSiegeZone = this.sim.bfsGraphDist([s.anchor_id], false, 3).has(guard.provId);
+        }
+        return {
+          inDefenseZone: inPatrolZone,
+          inSiegeZone,
+          liveHp: inSiegeZone ? curHp : 0,
+          liveDefenseHp: inPatrolZone ? curHp : 0,
+          patrolActors: inSiegeZone ? [guard] : [],
+        };
+      }
+      const candidates = this.actors.filter((a) => (
+        (a.role === 'patrol' || (a.role === 'hostile' && a.threatAlerted && !a.targetSettlementId && Array.isArray(a.patrolTargets)))
+        && a.sourceSettlementId === s.id
+        && a.faction === s.owner
+        && (a.hp ?? 0) > 0
+        && !a.campaignId
+        && !a.deployedInCombatId
+        && !this.isActorInCombat(a.id)
+      ));
+      if (candidates.length === 0) {
+        return { inDefenseZone: false, inSiegeZone: false, liveHp: 0, liveDefenseHp: 0, patrolActors: [] };
+      }
+      const siegeZone = this.sim.bfsGraphDist([s.anchor_id], false, 3);
+      const patrolActors = candidates.filter((a) => siegeZone.has(a.provId));
+      const liveHp = patrolActors.reduce((sum, a) => sum + Math.max(0, Math.round(a.hp || 0)), 0);
+      return {
+        inDefenseZone: liveHp > 0,
+        inSiegeZone: liveHp > 0,
+        liveHp,
+        liveDefenseHp: liveHp,
+        patrolActors,
+      };
+    }
+
     _syncPatrolGuardStateMirror(guardOverride = undefined) {
       const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
       const unlocked = Boolean(ps && (ps.tier || 1) >= 4);
@@ -190,11 +254,16 @@ window.HedongActors = (() => {
       const attachedArmyId = guard && mode === 'campaign'
         ? (guard.attachedArmyId || null)
         : (mode === 'campaign' ? (this.sim.patrolGuardState?.attachedArmyId || null) : null);
+      const def = unlocked && ps ? this._getHomePatrolDefenseState(ps) : { inDefenseZone: false, inSiegeZone: false, liveDefenseHp: 0 };
+      const isLiveHomeland = Boolean(unlocked && guard && (guard.hp ?? 0) > 0 && mode !== 'campaign' && !guard.campaignId && def.inDefenseZone);
       this.sim.patrolGuardState = {
         unlocked,
         hp: guard ? Math.max(0, Math.round(guard.hp || 0)) : 0,
         mode,
         attachedArmyId,
+        inDefenseZone: isLiveHomeland,
+        inSiegeZone: Boolean(unlocked && guard && mode !== 'campaign' && def.inSiegeZone),
+        liveDefenseHp: isLiveHomeland ? Math.max(0, Math.round(guard.hp || 0)) : 0,
       };
       return this.sim.patrolGuardState;
     }
@@ -804,19 +873,614 @@ window.HedongActors = (() => {
       else if (dx > 1.5) a.facing = 1;
     }
 
+    _getPolityKeyForPatrol(ownerOrFaction) {
+      if (!ownerOrFaction) return 'neutral';
+      if (ownerOrFaction === 'player_bandit') return 'player';
+      return ownerOrFaction;
+    }
+
+    _getForeignTerritoryTilesForPatrol(polityKey) {
+      const pKey = this._getPolityKeyForPatrol(polityKey);
+      const ownerSig = this._getPatrolOwnerSig();
+      const cKey = `${pKey}|${ownerSig}`;
+      if (!this._patrolForeignCache) this._patrolForeignCache = new Map();
+      if (this._patrolForeignCache.has(cKey)) return this._patrolForeignCache.get(cKey);
+      if (this._patrolForeignCache.size > 32) this._patrolForeignCache.clear();
+      const foreign = new Set();
+      for (const s of this.sim.settlements || []) {
+        if (s.is_reserved_slot || !s.owner || s.owner === 'neutral') continue;
+        const sPolity = this._getPolityKeyForPatrol(s.owner);
+        if (sPolity === pKey) continue;
+        if (pKey === 'player' && (s.isVassal || s.isKinBranch || s.suzerainId === 'player')) continue;
+        if (s.protectorId && this._getPolityKeyForPatrol(this.sim.settlementById.get(s.protectorId)?.owner) === pKey) continue;
+        if (s.suzerainId && this._getPolityKeyForPatrol(s.suzerainId) === pKey) continue;
+        if (s.anchor_id != null) foreign.add(s.anchor_id);
+        for (const tid of s.tiles || []) foreign.add(tid);
+      }
+      this._patrolForeignCache.set(cKey, foreign);
+      return foreign;
+    }
+
+    _getPatrolOwnerSig() {
+      let sig = '';
+      for (const s of this.sim.settlements || []) {
+        if (!s.is_reserved_slot) sig += `${s.id}:${s.owner}:${s.suzerainId || ''};`;
+      }
+      return sig;
+    }
+
+    _getSettlementPatrolZone(settlement, polityKey, radius, opts = {}) {
+      if (!settlement || !settlement.anchor_id) return new Map();
+      const r = Math.max(1, Math.round(Number(radius) || 14));
+      const pKey = this._getPolityKeyForPatrol(polityKey || settlement.owner);
+      const avoidForeign = opts.avoidForeign !== false;
+      const passVer = typeof this.sim.getPassabilityVersion === 'function' ? this.sim.getPassabilityVersion() : 0;
+      const ownerSig = this._getPatrolOwnerSig();
+      const cacheKey = `${settlement.id}|${pKey}|${r}|${avoidForeign ? 1 : 0}|${passVer}|${ownerSig}`;
+      if (!this._patrolZoneCache) this._patrolZoneCache = new Map();
+      if (this._patrolZoneCache.has(cacheKey)) return this._patrolZoneCache.get(cacheKey);
+      if (this._patrolZoneCache.size > 64) this._patrolZoneCache.clear();
+
+      const foreignTiles = avoidForeign ? this._getForeignTerritoryTilesForPatrol(pKey) : null;
+      const zone = new Map([[settlement.anchor_id, 0]]);
+      const qIds = [settlement.anchor_id];
+      const qDists = [0];
+      const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function'
+        && this.sim.builtBridges && Object.keys(this.sim.builtBridges).length > 0;
+      const provById = this.sim.provById;
+      for (let head = 0; head < qIds.length; head++) {
+        const u = qIds[head];
+        const d = qDists[head];
+        if (d >= r) continue;
+        const up = provById.get(u);
+        if (!up) continue;
+        const nbs = up.neighbors;
+        for (let i = 0; i < nbs.length; i++) {
+          const nb = nbs[i];
+          const nid = nb.id;
+          if (zone.has(nid)) continue;
+          if (nb.crossing === 'river' && !(hasBridgeFn && this.sim.hasBridgeBetween(u, nid))) continue;
+          const np = provById.get(nid);
+          if (!np || !np.passable || np.isFloodedNow) continue;
+          if (foreignTiles && foreignTiles.has(nid)) continue;
+          zone.set(nid, d + 1);
+          qIds.push(nid);
+          qDists.push(d + 1);
+        }
+      }
+      this._patrolZoneCache.set(cacheKey, zone);
+      return zone;
+    }
+
+    _buildRoadPatrolTargets(settlement, polityKey, radius, isChariot = false) {
+      if (!settlement || !settlement.anchor_id) return [];
+      const r = Math.max(2, Math.round(Number(radius) || 14));
+      const pKey = this._getPolityKeyForPatrol(polityKey || settlement.owner);
+      const passVer = typeof this.sim.getPassabilityVersion === 'function' ? this.sim.getPassabilityVersion() : 0;
+      const ownerSig = this._getPatrolOwnerSig();
+      const cacheKey = `${settlement.id}|${pKey}|${r}|${isChariot ? 1 : 0}|${passVer}|${ownerSig}`;
+      if (!this._patrolRouteCache) this._patrolRouteCache = new Map();
+      if (this._patrolRouteCache.has(cacheKey)) return [...this._patrolRouteCache.get(cacheKey)];
+      if (this._patrolRouteCache.size > 64) this._patrolRouteCache.clear();
+
+      const anchorId = settlement.anchor_id;
+      const ap = this.sim.provById.get(anchorId);
+      if (!ap) return [anchorId];
+      const zone = this._getSettlementPatrolZone(settlement, pKey, r, { avoidForeign: true });
+      const foreignTiles = this._getForeignTerritoryTilesForPatrol(pKey);
+
+      const ownedAnchors = new Set();
+      for (const s of this.sim.settlements || []) {
+        if (s.is_reserved_slot || s.id === settlement.id) continue;
+        const sp = this._getPolityKeyForPatrol(s.owner);
+        if (sp === pKey || s.protectorId === settlement.id || (pKey === 'player' && (s.isVassal || s.isKinBranch || s.suzerainId === 'player'))) {
+          if (s.anchor_id) ownedAnchors.add(s.anchor_id);
+        }
+      }
+
+      const roadList = [];
+      const fallbackList = [];
+      for (const [pid, dist] of zone.entries()) {
+        if (pid === anchorId || dist < 2) continue;
+        const p = this.sim.provById.get(pid);
+        if (!p || !p.passable || p.isFloodedNow) continue;
+        if (isChariot && p.chariot_forbidden && !p.is_official_road) continue;
+        const angle = Math.atan2(p.centroid_200[1] - ap.centroid_200[1], p.centroid_200[0] - ap.centroid_200[0]);
+        const ownedBonus = ownedAnchors.has(pid) ? 4 : 0;
+        const item = { id: pid, dist, score: dist + ownedBonus, angle };
+        if (p.is_official_road) roadList.push(item);
+        else fallbackList.push(item);
+      }
+
+      const pickSectorStops = (candidates, numSectors, preferRoadRoute = false) => {
+        const buckets = Array.from({ length: numSectors }, () => []);
+        for (const c of candidates) {
+          const idx = Math.min(numSectors - 1, Math.max(0, Math.floor(((c.angle + Math.PI) / (Math.PI * 2)) * numSectors)));
+          buckets[idx].push(c);
+        }
+        const chosen = [];
+        for (const b of buckets) {
+          if (!b.length) continue;
+          b.sort((a, b2) => b2.score - a.score || b2.dist - a.dist);
+          if (!preferRoadRoute) {
+            for (let i = 0; i < Math.min(2, b.length); i++) {
+              const cand = b[i];
+              const path = this.findPathAStar(anchorId, cand.id, isChariot, {
+                preferRoad: true,
+                avoidTiles: foreignTiles,
+                strictAvoid: true,
+              });
+              if (path.length > 0) {
+                chosen.push({ id: cand.id, roadRatio: 0, roadSteps: 0, ownedBonus: cand.score - cand.dist });
+                break;
+              }
+            }
+            continue;
+          }
+          let bestStop = null;
+          const sampleIndices = b.length <= 2 ? b.map((_, idx) => idx) : [0, Math.floor(b.length * 0.5)];
+          const seenIdx = new Set();
+          for (const i of sampleIndices) {
+            if (seenIdx.has(i)) continue;
+            seenIdx.add(i);
+            const cand = b[i];
+            const path = this.findPathAStar(anchorId, cand.id, isChariot, {
+              preferRoad: true,
+              avoidTiles: foreignTiles,
+              strictAvoid: true,
+            });
+            if (path.length === 0) continue;
+            let roadSteps = 0;
+            for (let j = 0; j < path.length; j++) {
+              if (this.sim.provById.get(path[j])?.is_official_road) roadSteps += 1;
+            }
+            const roadRatio = roadSteps / path.length;
+            const lengthBonus = Math.min(18, path.length);
+            const score = roadRatio * 200 + Math.min(18, roadSteps) * 4 + lengthBonus + (cand.score - cand.dist) * 2;
+            if (!bestStop || score > bestStop.score) {
+              bestStop = { id: cand.id, roadRatio, roadSteps, score };
+            }
+            if (roadRatio >= 0.45 && path.length >= 4) break;
+          }
+          if (bestStop) chosen.push(bestStop);
+        }
+        if (preferRoadRoute && chosen.length > 1) {
+          chosen.sort((a, b) => b.roadRatio - a.roadRatio || b.roadSteps - a.roadSteps);
+        }
+        return chosen.map((x) => x.id);
+      };
+
+      let sectorStops = pickSectorStops(roadList, 6, true);
+      if (sectorStops.length === 0) {
+        sectorStops = pickSectorStops(fallbackList, 4, false);
+      }
+
+      const route = [anchorId];
+      for (const stopId of sectorStops) {
+        if (stopId !== anchorId) {
+          route.push(stopId);
+          if (sectorStops.length >= 2) route.push(anchorId);
+        }
+      }
+      if (route.length >= 2 && route[route.length - 1] === anchorId) {
+        route.pop();
+      }
+      const finalRoute = route.length >= 2 ? route : (sectorStops.length > 0 ? [anchorId, sectorStops[0]] : [anchorId]);
+      this._patrolRouteCache.set(cacheKey, finalRoute);
+      return [...finalRoute];
+    }
+
+    _buildSectorPatrolRoutes(settlement, polityKey, radius, sectorCount = 1, isChariot = false) {
+      const count = Math.max(1, Math.min(4, Math.round(Number(sectorCount) || 1)));
+      const fullLoop = this._buildRoadPatrolTargets(settlement, polityKey, radius, isChariot);
+      if (count <= 1 || !settlement || !settlement.anchor_id) return [fullLoop];
+
+      const r = Math.max(2, Math.round(Number(radius) || 14));
+      const pKey = this._getPolityKeyForPatrol(polityKey || settlement.owner);
+      const passVer = typeof this.sim.getPassabilityVersion === 'function' ? this.sim.getPassabilityVersion() : 0;
+      const ownerSig = this._getPatrolOwnerSig();
+      const cacheKey = `sec|${settlement.id}|${pKey}|${r}|${count}|${isChariot ? 1 : 0}|${passVer}|${ownerSig}`;
+      if (!this._patrolRouteCache) this._patrolRouteCache = new Map();
+      if (this._patrolRouteCache.has(cacheKey)) {
+        return this._patrolRouteCache.get(cacheKey).map((arr) => [...arr]);
+      }
+
+      const anchorId = settlement.anchor_id;
+      const ap = this.sim.provById.get(anchorId);
+      if (!ap) return Array.from({ length: count }, () => [anchorId]);
+
+      const uniqueStops = [];
+      const seen = new Set();
+      for (const pid of fullLoop) {
+        if (pid !== anchorId && !seen.has(pid)) {
+          seen.add(pid);
+          uniqueStops.push(pid);
+        }
+      }
+
+      if (uniqueStops.length < 2) {
+        const zone = this._getSettlementPatrolZone(settlement, pKey, r, { avoidForeign: true });
+        const extras = [];
+        for (const [pid, dist] of zone.entries()) {
+          if (pid === anchorId || dist < 3 || seen.has(pid)) continue;
+          const p = this.sim.provById.get(pid);
+          if (!p || !p.passable || p.isFloodedNow) continue;
+          if (isChariot && p.chariot_forbidden && !p.is_official_road) continue;
+          extras.push({ id: pid, score: (p.is_official_road ? 10 : 0) + dist });
+        }
+        extras.sort((a, b) => b.score - a.score);
+        for (const ex of extras) {
+          if (uniqueStops.length >= count * 2) break;
+          seen.add(ex.id);
+          uniqueStops.push(ex.id);
+        }
+      }
+
+      if (uniqueStops.length === 0) {
+        const emptyRoutes = Array.from({ length: count }, () => [anchorId]);
+        this._patrolRouteCache.set(cacheKey, emptyRoutes);
+        return emptyRoutes.map((arr) => [...arr]);
+      }
+
+      const sorted = uniqueStops
+        .map((pid) => {
+          const p = this.sim.provById.get(pid);
+          const ang = p && p.centroid_200
+            ? Math.atan2(p.centroid_200[1] - ap.centroid_200[1], p.centroid_200[0] - ap.centroid_200[0])
+            : 0;
+          return { pid, ang };
+        })
+        .sort((a, b) => a.ang - b.ang);
+
+      const routes = [];
+      for (let i = 0; i < count; i++) {
+        const startIdx = Math.floor((i * sorted.length) / count);
+        const endIdx = Math.max(startIdx + 1, Math.floor(((i + 1) * sorted.length) / count));
+        const slice = sorted.slice(startIdx, endIdx).map((x) => x.pid);
+        if (slice.length === 0) slice.push(sorted[i % sorted.length].pid);
+        const chosen = slice.slice(0, 2);
+        routes.push([anchorId, ...chosen, anchorId]);
+      }
+
+      this._patrolRouteCache.set(cacheKey, routes);
+      return routes.map((arr) => [...arr]);
+    }
+
+    _assessPatrolThreats(unit, homeSettlement, patZone, visionRadius = 4, hostiles = [], opts = {}) {
+      if (!unit || !hostiles || hostiles.length === 0) {
+        return { outnumberedThreat: null, bestInterceptTarget: null };
+      }
+      const unitHp = Math.max(0, Number(unit.hp) || 0);
+      const visZone = this.sim.bfsGraphDist([unit.provId], false, Math.max(1, visionRadius));
+      const nearby = [];
+      for (const e of hostiles) {
+        if (!e || (e.hp ?? 0) <= 0 || e.deployedInCombatId || this.isActorInCombat(e.id)) continue;
+        if (!patZone.has(e.provId) && !visZone.has(e.provId)) continue;
+        nearby.push(e);
+      }
+      if (nearby.length === 0) {
+        return { outnumberedThreat: null, bestInterceptTarget: null };
+      }
+
+      const unitP = this.sim.provById.get(unit.provId);
+      const factionCounts = new Map();
+      for (const h of hostiles) {
+        const fk = h.faction || h.role || 'hostile';
+        factionCounts.set(fk, (factionCounts.get(fk) || 0) + 1);
+      }
+
+      let outnumberedThreat = null;
+      let bestThreatScore = Infinity;
+      let bestInterceptTarget = null;
+      let bestInterceptScore = Infinity;
+
+      let interceptForeign = null;
+      let interceptStrictAvoid = false;
+      const conn = typeof this.sim.getDryConnectivity === 'function' ? this.sim.getDryConnectivity() : null;
+      const compArr = conn ? (unit.chariot ? conn.chariotId : conn.footId) : null;
+      const unitComp = compArr && unit.provId < compArr.length ? compArr[unit.provId] : -1;
+
+      for (const e of nearby) {
+        const fk = e.faction || e.role || 'hostile';
+        let clusterHp = Math.max(0, Number(e.hp) || 0);
+        let clusterCount = 1;
+        if ((factionCounts.get(fk) || 0) > 1) {
+          const clusterKey = `${e.provId}|${fk}`;
+          let cached = opts.clusterCache ? opts.clusterCache.get(clusterKey) : null;
+          if (!cached) {
+            const clusterZone = this.sim.bfsGraphDist([e.provId], false, 3);
+            let chp = 0;
+            let ccnt = 0;
+            for (const other of hostiles) {
+              if (!other || (other.hp ?? 0) <= 0 || other.deployedInCombatId || this.isActorInCombat(other.id)) continue;
+              if ((other.faction || other.role || 'hostile') !== fk) continue;
+              if (!clusterZone.has(other.provId)) continue;
+              chp += Math.max(0, Number(other.hp) || 0);
+              ccnt += 1;
+            }
+            cached = { chp, ccnt };
+            if (opts.clusterCache) opts.clusterCache.set(clusterKey, cached);
+          }
+          clusterHp = cached.chp;
+          clusterCount = cached.ccnt;
+        }
+        const eP = this.sim.provById.get(e.provId);
+        const pxDist = (unitP && eP)
+          ? Math.hypot(eP.centroid_px[0] - unitP.centroid_px[0], eP.centroid_px[1] - unitP.centroid_px[1])
+          : 0;
+        if (clusterHp > unitHp) {
+          const threatScore = pxDist - clusterHp * 2;
+          if (!outnumberedThreat || threatScore < bestThreatScore) {
+            bestThreatScore = threatScore;
+            outnumberedThreat = { actor: e, clusterHp, clusterCount, name: e.name || '敌军' };
+          }
+          continue;
+        }
+        if (patZone.has(e.provId)) {
+          if (unit.provId !== e.provId && compArr && unitComp >= 0 && e.provId < compArr.length && compArr[e.provId] !== unitComp) continue;
+          if (!interceptForeign) {
+            interceptForeign = this._getForeignTerritoryTilesForPatrol(
+              unit.isPatrolGuard ? 'player' : (unit.faction || homeSettlement?.owner)
+            );
+            interceptStrictAvoid = !interceptForeign.has(unit.provId);
+          }
+          const path = unit.provId === e.provId ? [] : this.findPathAStar(unit.provId, e.provId, Boolean(unit.chariot), {
+            preferRoad: true,
+            avoidTiles: interceptForeign,
+            strictAvoid: interceptStrictAvoid,
+            avoidGoalToo: true,
+          });
+          if (unit.provId !== e.provId && path.length === 0) continue;
+          const prioBonus = (opts.preferRoamingBandit && e.role === 'roaming_bandit') ? -1000 : 0;
+          const score = (unit.provId === e.provId ? 0 : path.length) + prioBonus;
+          if (score < bestInterceptScore) {
+            bestInterceptScore = score;
+            bestInterceptTarget = { actor: e, path };
+          }
+        }
+      }
+      return { outnumberedThreat, bestInterceptTarget };
+    }
+
+    _getAllStandingPatrolSpecs() {
+      return [
+        {
+          id: 'ai_jieyi_patrol', townId: 'cap_jieyi', faction: 'jieyi', name: '解邑巡逻队',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.28,
+          morale: 75, chariot: false, facing: -1, startSid: 'v_sangquan',
+        },
+        {
+          id: 'ai_jieyi_chariot', townId: 'cap_jieyi', faction: 'jieyi', name: '解邑亲卫战车',
+          unitKey: 'unit_chariot_town', spriteType: 'unit_chariot', capRatio: 0.22,
+          morale: 90, chariot: true, facing: -1, startProvName: '虞坂古道',
+        },
+        {
+          id: 'ai_quwo_patrol', townId: 'town_quwo', faction: 'quwo', name: '曲沃精锐',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.65,
+          morale: 90, chariot: false, facing: -1, startSid: 'v_ruijin',
+        },
+        {
+          id: 'ai_yi_patrol', townId: 'cap_yi', faction: 'jin_yi', name: '翼城宗军',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.42,
+          morale: 76, chariot: false, facing: -1, startSid: 'cap_yi',
+        },
+        {
+          id: 'ai_huo_patrol', townId: 'town_huo', faction: 'state_huo', name: '霍邑防戍兵',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 80, chariot: false, facing: -1, startSid: 'town_huo',
+        },
+        {
+          id: 'ai_yu_patrol', townId: 'town_yu', faction: 'state_yu', name: '虞邑渡口卫',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 78, chariot: false, facing: 1, startSid: 'town_yu',
+        },
+        {
+          id: 'ai_henei_patrol', townId: 'town_henei', faction: 'state_zhou', name: '河内温邑守卫',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 80, chariot: false, facing: -1, startSid: 'town_henei',
+        },
+        {
+          id: 'ai_qin_border_patrol', townId: 'town_qin_border', faction: 'state_qin', name: '彭衙秦戍',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.62,
+          morale: 84, chariot: false, facing: 1, startSid: 'town_qin_border',
+        },
+        {
+          id: 'ai_guo_patrol', townId: 'town_guo', faction: 'state_guo', name: '上阳虢卫',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.62,
+          morale: 86, chariot: false, facing: -1, startSid: 'town_guo',
+        },
+        {
+          id: 'ai_geng_patrol', townId: 'town_geng', faction: 'state_geng', name: '耿邑巡卒',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 76, chariot: false, facing: -1, startSid: 'town_geng',
+        },
+        {
+          id: 'ai_wei_patrol', townId: 'town_wei', faction: 'state_wei', name: '魏邑巡卒',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 76, chariot: false, facing: 1, startSid: 'town_wei',
+        },
+        {
+          id: 'ai_luoyi_guard', townId: 'cap_luoyi', faction: 'state_zhou', name: '王城禁卫',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 90, chariot: false, facing: 1, startSid: 'cap_luoyi',
+        },
+        {
+          id: 'ai_liang_patrol', townId: 'town_liang', faction: 'state_liang', name: '少梁巡部',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 78, chariot: false, facing: 1, startSid: 'town_liang',
+        },
+        {
+          id: 'ai_rui_patrol', townId: 'town_rui', faction: 'state_rui', name: '大荔巡部',
+          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', capRatio: 0.45,
+          morale: 76, chariot: false, facing: 1, startSid: 'town_rui',
+        },
+      ];
+    }
+
+    _computeStandingPatrolHp(town, spec) {
+      const cap = this.sim.getPatrolGuardCapForHouseholds(town?.households || 0);
+      const mobMult = typeof this.sim.getSettlementMobilizationMult === 'function'
+        ? this.sim.getSettlementMobilizationMult(town)
+        : (typeof this.sim.getYiMobilizationMult === 'function' ? this.sim.getYiMobilizationMult(town) : 1.0);
+      return Math.max(10, Math.round(cap * (spec?.capRatio || 0.45) * mobMult));
+    }
+
+    _getTownPatrolDivisionPlan(town, totalHp, spec) {
+      const tier = Number(town?.tier) || 4;
+      // 解邑已有步巡 + 亲卫战车两支独立编制，各自负责 1 个扇区并计城门留守
+      if (spec?.id === 'ai_jieyi_patrol' || spec?.id === 'ai_jieyi_chariot') {
+        const gateReserve = Math.round(totalHp * 0.30);
+        const fieldHp = Math.max(10, totalHp - gateReserve);
+        return {
+          gateReserve,
+          squadCount: 1,
+          squadHps: [fieldHp],
+          sectorCount: 2,
+          sectorOffset: spec.id === 'ai_jieyi_chariot' ? 1 : 0,
+        };
+      }
+      if (tier < 5 || totalHp < 55) {
+        return { gateReserve: 0, squadCount: 1, squadHps: [totalHp], sectorCount: 1, sectorOffset: 0 };
+      }
+      const reserveRatio = tier >= 6 ? 0.35 : (town.id === 'town_yu' ? 0.30 : 0.35);
+      const gateReserve = Math.round(totalHp * reserveRatio);
+      const fieldPool = Math.max(20, totalHp - gateReserve);
+      let squadCount = 2;
+      if (tier >= 6 && totalHp >= 120) squadCount = 3;
+      else if (tier === 5 && totalHp >= 180) squadCount = 3;
+      const baseHp = Math.max(12, Math.floor(fieldPool / squadCount));
+      let rem = Math.max(0, fieldPool - baseHp * squadCount);
+      const squadHps = [];
+      for (let i = 0; i < squadCount; i++) {
+        const extra = rem > 0 ? 1 : 0;
+        if (rem > 0) rem -= 1;
+        squadHps.push(baseHp + extra);
+      }
+      return { gateReserve, squadCount, squadHps, sectorCount: squadCount, sectorOffset: 0 };
+    }
+
+    _spawnStandingPatrolSquads(town, spec, opts = {}) {
+      const totalHp = this._computeStandingPatrolHp(town, spec);
+      const plan = this._getTownPatrolDivisionPlan(town, totalHp, spec);
+      if (spec.id === 'ai_jieyi_patrol') {
+        town.gateGarrisonHp = (town.gateGarrisonHp || 0) + plan.gateReserve;
+      } else if (spec.id === 'ai_jieyi_chariot') {
+        town.gateGarrisonHp = Math.max(plan.gateReserve, (town.gateGarrisonHp || 0) + plan.gateReserve);
+      } else {
+        town.gateGarrisonHp = plan.gateReserve;
+      }
+      const radius = this.sim.getPatrolRadiusForSettlement(town);
+      const sectorRoutes = this._buildSectorPatrolRoutes(town, spec.faction, radius, plan.sectorCount, spec.chariot);
+      const dirLabels = ['东路', '南路', '西路', '北路'];
+      const created = [];
+      for (let i = 0; i < plan.squadCount; i++) {
+        const actorId = i === 0 ? spec.id : `${spec.id}_s${i + 1}`;
+        if (this.actors.some((a) => a.id === actorId)) continue;
+        const secIdx = (plan.sectorOffset + i) % sectorRoutes.length;
+        const targets = sectorRoutes[secIdx] || [town.anchor_id];
+        const hp = plan.squadHps[i];
+        const startProv = (i === 0 && opts.startProvOverride)
+          ? opts.startProvOverride
+          : (targets.length >= 2 && i > 0 ? targets[1] : town.anchor_id);
+        const squadName = plan.squadCount > 1 ? `${spec.name}·${dirLabels[i % dirLabels.length]}` : spec.name;
+        const unit = {
+          id: actorId,
+          name: squadName,
+          faction: spec.faction,
+          role: 'patrol',
+          sourceSettlementId: spec.townId,
+          homeSettlementId: spec.townId,
+          patrolSpecId: spec.id,
+          patrolSectorIdx: secIdx,
+          patrolSectorCount: plan.sectorCount,
+          unitKey: spec.unitKey,
+          spriteType: spec.spriteType,
+          provId: startProv,
+          hp,
+          maxHp: hp,
+          morale: spec.morale,
+          maxMorale: spec.morale,
+          chariot: spec.chariot,
+          ambush: false,
+          ambushDaysLeft: 0,
+          ambushMoving: false,
+          facing: spec.facing,
+          path: [],
+          stepProgress: 0,
+          patrolTargets: targets.length >= 2 ? targets : [town.anchor_id],
+          patrolIdx: i === 0 && opts.patrolIdxOverride ? opts.patrolIdxOverride : 0,
+          patrolRouteRadius: radius,
+        };
+        this.actors.push(unit);
+        created.push(unit);
+      }
+      return created;
+    }
+
     _assignNextPatrolPath(a) {
       if (!a.patrolTargets || a.patrolTargets.length < 2) return;
-      for (let tries = 0; tries < a.patrolTargets.length; tries++) {
-        const nextTarget = a.patrolTargets[a.patrolIdx % a.patrolTargets.length];
-        a.patrolIdx = (a.patrolIdx + 1) % a.patrolTargets.length;
-        if (nextTarget && nextTarget !== a.provId) {
-          const p = this.findPathAStar(a.provId, nextTarget, a.chariot);
+      const isTownPatrol = Boolean(a.isPatrolGuard || a.role === 'patrol');
+      const passVer = isTownPatrol && typeof this.sim.getPassabilityVersion === 'function' ? this.sim.getPassabilityVersion() : 0;
+      const foreignTiles = isTownPatrol
+        ? this._getForeignTerritoryTilesForPatrol(a.isPatrolGuard ? 'player' : a.faction)
+        : null;
+      const pathOpts = isTownPatrol
+        ? {
+            preferRoad: true,
+            avoidTiles: foreignTiles,
+            strictAvoid: !foreignTiles.has(a.provId),
+            avoidGoalToo: true,
+            maxExpand: this.sim.floodActive ? 600 : 1200,
+          }
+        : null;
+      const tryTargets = () => {
+        const conn = typeof this.sim.getDryConnectivity === 'function' ? this.sim.getDryConnectivity() : null;
+        const compArr = conn ? (a.chariot ? conn.chariotId : conn.footId) : null;
+        const srcComp = compArr && a.provId < compArr.length ? compArr[a.provId] : -1;
+        for (let tries = 0; tries < a.patrolTargets.length; tries++) {
+          const nextTarget = a.patrolTargets[a.patrolIdx % a.patrolTargets.length];
+          a.patrolIdx = (a.patrolIdx + 1) % a.patrolTargets.length;
+          if (!nextTarget || nextTarget === a.provId) continue;
+          if (pathOpts?.strictAvoid && foreignTiles.has(nextTarget)) continue;
+          if (compArr && srcComp >= 0 && nextTarget < compArr.length && compArr[nextTarget] !== srcComp) continue;
+          const p = this.findPathAStar(a.provId, nextTarget, a.chariot, pathOpts);
           if (p.length > 0) {
             a.path = p;
             this._updateActorFacing(a);
-            return;
+            return true;
           }
         }
+        return false;
+      };
+      const rebuildTownTargets = () => {
+        const homeSid = a.isPatrolGuard ? this.sim.playerSettlementId : a.sourceSettlementId;
+        const homeTown = homeSid ? this.sim.settlementById.get(homeSid) : null;
+        if (!homeTown || homeTown.is_reserved_slot) return false;
+        const polityKey = a.isPatrolGuard ? 'player' : a.faction;
+        const radius = this.sim.getPatrolRadiusForSettlement(homeTown);
+        const secCount = Math.max(1, Number(a.patrolSectorCount) || 1);
+        const secIdx = Math.max(0, Number(a.patrolSectorIdx) || 0);
+        const rebuilt = secCount > 1
+          ? (this._buildSectorPatrolRoutes(homeTown, polityKey, radius, secCount, Boolean(a.chariot))[secIdx % secCount] || [])
+          : this._buildRoadPatrolTargets(homeTown, polityKey, radius, Boolean(a.chariot));
+        a.patrolRouteConnVer = passVer;
+        if (rebuilt.length >= 2) {
+          a.patrolTargets = rebuilt;
+          a.patrolIdx = 0;
+          a.patrolRouteRadius = radius;
+          return true;
+        }
+        return false;
+      };
+      if (isTownPatrol && a.patrolRouteConnVer !== undefined && a.patrolRouteConnVer !== passVer) {
+        if (rebuildTownTargets() && tryTargets()) return;
+      } else if (tryTargets()) {
+        return;
+      }
+      if (isTownPatrol) {
+        if (a._patrolRebuildFailVer === passVer) return;
+        if (rebuildTownTargets() && tryTargets()) return;
+        a._patrolRebuildFailVer = passVer;
       }
     }
 
@@ -956,6 +1620,90 @@ window.HedongActors = (() => {
       return normOrigin === targetSid;
     }
 
+    _normalizeOriginSid(rawSid) {
+      const cleaned = String(rawSid || 'player_main').replace(/(_split)+$/, '');
+      if (!cleaned || cleaned === 'player' || cleaned === 'player_main' || cleaned === 'player_split'
+          || (this.sim.playerSettlementId && cleaned === this.sim.playerSettlementId)) {
+        return 'player_main';
+      }
+      return cleaned;
+    }
+
+    _rebalanceOriginBreakdownToHp(u, targetHpOverride = null) {
+      const targetHp = Math.max(0, Math.round(Number(targetHpOverride ?? u?.hp) || 0));
+      if (!u) return {};
+      const fallbackSid = this._normalizeOriginSid(u.originSettlementId || u.sourceSettlementId || 'player_main');
+      if (targetHp <= 0) {
+        u.originBreakdown = {};
+        return {};
+      }
+      const raw = (u.originBreakdown && typeof u.originBreakdown === 'object') ? u.originBreakdown : null;
+      const entries = raw
+        ? Object.entries(raw)
+            .map(([k, v]) => [this._normalizeOriginSid(k), Math.max(0, Number(v) || 0)])
+            .filter(([, v]) => v > 0)
+        : [];
+      if (entries.length === 0) {
+        const single = { [fallbackSid]: targetHp };
+        u.originBreakdown = single;
+        return { ...single };
+      }
+      // 合并重复归一化 key
+      const merged = new Map();
+      for (const [k, v] of entries) merged.set(k, (merged.get(k) || 0) + v);
+      const list = Array.from(merged.entries());
+      const curSum = list.reduce((s, [, v]) => s + v, 0);
+      if (curSum === targetHp) {
+        const out = Object.fromEntries(list);
+        u.originBreakdown = out;
+        return { ...out };
+      }
+      // 按比例同步分摊战损/变更，余数补给占比最大项
+      const scaled = list.map(([k, v]) => {
+        const exact = (v * targetHp) / Math.max(1, curSum);
+        const floored = Math.floor(exact);
+        return { k, v: floored, frac: exact - floored, orig: v };
+      });
+      let rem = targetHp - scaled.reduce((s, it) => s + it.v, 0);
+      scaled.sort((a, b) => b.frac - a.frac || b.orig - a.orig);
+      for (let i = 0; i < scaled.length && rem > 0; i++) {
+        scaled[i].v += 1;
+        rem -= 1;
+      }
+      const out = {};
+      let dominantSid = fallbackSid;
+      let dominantVal = -1;
+      for (const it of scaled) {
+        if (it.v > 0) {
+          out[it.k] = it.v;
+          if (it.v > dominantVal) {
+            dominantVal = it.v;
+            dominantSid = it.k;
+          }
+        }
+      }
+      u.originBreakdown = out;
+      u.originSettlementId = dominantSid;
+      return { ...out };
+    }
+
+    getUnitOriginBreakdown(u) {
+      if (!u) return {};
+      return this._rebalanceOriginBreakdownToHp(u);
+    }
+
+    formatOriginBreakdownText(u) {
+      const bd = this.getUnitOriginBreakdown(u);
+      const entries = Object.entries(bd).filter(([, v]) => v > 0);
+      if (entries.length === 0) return '';
+      entries.sort((a, b) => (a[0] === 'player_main' ? -1 : (b[0] === 'player_main' ? 1 : b[1] - a[1])));
+      return entries.map(([sid, cnt]) => {
+        if (sid === 'player_main') return `主邑${cnt}`;
+        const s = this.sim.settlementById.get(sid);
+        return `${s ? s.name : sid}${cnt}`;
+      }).join(' · ');
+    }
+
     getDeployedMenForSettlement(sourceSid) {
       if (!sourceSid) return 0;
       const isTargetMain = sourceSid === 'player_main'
@@ -975,17 +1723,23 @@ window.HedongActors = (() => {
         for (const eu of cb.enemyUnits || []) inCombatIds.add(eu.id);
       }
 
+      const targetNormSid = this._normalizeOriginSid(sourceSid);
       let sum = 0;
       for (const a of this.actors) {
         if ((a.hp ?? 0) <= 0 || a.deployedInCombatId || inCombatIds.has(a.id)) continue;
         if (isTargetPlayer || a.alliedDeployment) {
           if (a.faction === 'player' && a.role === 'player_army') {
             if (isTargetMain && a.isPatrolGuard) continue;
-            const origin = (a.sourceSettlementId && a.sourceSettlementId !== 'player_main' && !String(a.sourceSettlementId).endsWith('_split'))
-              ? a.sourceSettlementId
-              : (a.originSettlementId || a.sourceSettlementId || 'player_main');
-            if (this._matchSourceSid(origin, sourceSid)) {
-              sum += Math.max(0, a.hp || 0);
+            if (a.originBreakdown && typeof a.originBreakdown === 'object' && Object.keys(a.originBreakdown).length > 0) {
+              const bd = this.getUnitOriginBreakdown(a);
+              sum += Math.max(0, bd[targetNormSid] || 0);
+            } else {
+              const origin = (a.sourceSettlementId && a.sourceSettlementId !== 'player_main' && !String(a.sourceSettlementId).endsWith('_split'))
+                ? a.sourceSettlementId
+                : (a.originSettlementId || a.sourceSettlementId || 'player_main');
+              if (this._matchSourceSid(origin, sourceSid)) {
+                sum += Math.max(0, a.hp || 0);
+              }
             }
           }
         } else if (a.faction !== 'player' && (a.role === 'hostile' || a.role === 'patrol' || a.role === 'bandit_raider' || a.role === 'nomad_raider' || a.role === 'town_purge' || a.role === 'historical_army') && a.sourceSettlementId) {
@@ -1003,9 +1757,16 @@ window.HedongActors = (() => {
           const act = this.actors.find((x) => x.id === pu.id);
           if (act && act.faction !== 'player') continue;
           if (isTargetMain && (pu.isPatrolGuard || act?.isPatrolGuard)) continue;
-          const origin = pu.originSettlementId || act?.originSettlementId || act?.sourceSettlementId || 'player_main';
-          if (this._matchSourceSid(origin, sourceSid)) {
-            sum += pLiveHp * (Math.max(1, pu.contributeHp || 1) / pTotalContrib);
+          const shareHp = pLiveHp * (Math.max(1, pu.contributeHp || 1) / pTotalContrib);
+          if (act?.originBreakdown && Object.keys(act.originBreakdown).length > 0) {
+            const bdTot = Math.max(1, Object.values(act.originBreakdown).reduce((acc, v) => acc + (Number(v) || 0), 0));
+            const bdPart = Number(act.originBreakdown[targetNormSid]) || 0;
+            if (bdPart > 0) sum += shareHp * (bdPart / bdTot);
+          } else {
+            const origin = pu.originSettlementId || act?.originSettlementId || act?.sourceSettlementId || 'player_main';
+            if (this._matchSourceSid(origin, sourceSid)) {
+              sum += shareHp;
+            }
           }
         }
         if (!isTargetPlayer) {
@@ -1728,7 +2489,8 @@ window.HedongActors = (() => {
       const queue = this._evacQueue;
       const depth = this._evacDepth;
       const evacStamp = this._evacStamp;
-      const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function';
+      const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function'
+        && this.sim.builtBridges && Object.keys(this.sim.builtBridges).length > 0;
 
       let head = 0;
       let tail = 0;
@@ -2259,81 +3021,8 @@ window.HedongActors = (() => {
     }
 
     _getExpansionStandingSpecs() {
-      return [
-        {
-          id: 'ai_yi_patrol',
-          townId: 'cap_yi',
-          faction: 'jin_yi',
-          name: '翼城宗军',
-          unitKey: 'unit_inf_bronze',
-          spriteType: 'unit_inf_bronze',
-          hp: 26,
-          morale: 85,
-          chariot: false,
-          facing: -1,
-          routeSids: ['cap_yi', 'v_tianma_qucun', 'v_jiangyi', 'v_fushan'],
-        },
-        {
-          id: 'ai_huo_patrol',
-          townId: 'town_huo',
-          faction: 'state_huo',
-          name: '霍邑防戍兵',
-          unitKey: 'unit_inf_bronze',
-          spriteType: 'unit_inf_bronze',
-          hp: 16,
-          morale: 80,
-          chariot: false,
-          facing: -1,
-          routeSids: ['town_huo', 'v_yangyi', 'v_linfen_gu'],
-        },
-        {
-          id: 'ai_yu_patrol',
-          townId: 'town_yu',
-          faction: 'state_yu',
-          name: '虞邑渡口卫',
-          unitKey: 'unit_inf_bronze',
-          spriteType: 'unit_inf_bronze',
-          hp: 16,
-          morale: 78,
-          chariot: false,
-          facing: 1,
-          routeSids: ['town_yu', 'town_guo', 'v_maojin'],
-        },
-        {
-          id: 'ai_henei_patrol',
-          townId: 'town_henei',
-          faction: 'state_zhou',
-          name: '河内温邑守卫',
-          unitKey: 'unit_inf_bronze',
-          spriteType: 'unit_inf_bronze',
-          hp: 18,
-          morale: 80,
-          chariot: false,
-          facing: -1,
-          routeSids: ['town_henei', 'v_henei_huai', 'v_henei_zhiguan'],
-        },
-        {
-          id: 'ai_qin_border_patrol',
-          townId: 'town_qin_border',
-          faction: 'state_qin',
-          name: '彭衙秦戍',
-          unitKey: 'unit_inf_bronze',
-          spriteType: 'unit_inf_bronze',
-          hp: 16,
-          morale: 78,
-          chariot: false,
-          facing: 1,
-          routeSids: ['town_qin_border', 'v_beizheng', 'v_pujin'],
-        },
-        ...[
-          ['ai_luoyi_guard', 'cap_luoyi', 'state_zhou', '王城禁卫', 42, 90, 'v_luoyi_west'],
-          ['ai_liang_patrol', 'town_liang', 'state_liang', '少梁巡部', 18, 78, 'v_hanyuan'],
-          ['ai_rui_patrol', 'town_rui', 'state_rui', '大荔巡部', 16, 76, 'v_dali_wang'],
-        ].map(([id, townId, faction, name, hp, morale, villageId]) => ({
-          id, townId, faction, name, hp, morale, unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
-          chariot: false, facing: 1, routeSids: [townId, villageId],
-        })),
-      ];
+      const legacyIds = new Set(['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol']);
+      return this._getAllStandingPatrolSpecs().filter((spec) => !legacyIds.has(spec.id));
     }
 
     _ensureExpansionActorsOnce() {
@@ -2343,32 +3032,7 @@ window.HedongActors = (() => {
         if (this.actors.some((a) => a.id === spec.id)) continue;
         const town = this.sim.settlementById.get(spec.townId);
         if (!town || town.is_reserved_slot || town.owner !== spec.faction) continue;
-        const targets = spec.routeSids.map((sid) => this.sim.settlementById.get(sid)?.anchor_id).filter(Boolean);
-        if (targets.length < 2) continue;
-        this.actors.push({
-          id: spec.id,
-          name: spec.name,
-          faction: spec.faction,
-          role: 'patrol',
-          sourceSettlementId: spec.townId,
-          homeSettlementId: spec.townId,
-          unitKey: spec.unitKey,
-          spriteType: spec.spriteType,
-          provId: town.anchor_id,
-          hp: spec.hp,
-          maxHp: spec.hp,
-          morale: spec.morale,
-          maxMorale: spec.morale,
-          chariot: spec.chariot,
-          ambush: false,
-          ambushDaysLeft: 0,
-          ambushMoving: false,
-          facing: spec.facing,
-          path: [],
-          stepProgress: 0,
-          patrolTargets: targets,
-          patrolIdx: 0,
-        });
+        this._spawnStandingPatrolSquads(town, spec);
       }
       if (!this.actors.some((a) => a.id === 'ai_jin_north_caravan')) {
         const stops = ['cap_jieyi', 'town_quwo', 'cap_yi', 'town_huo', 'v_jinzhong']
@@ -2435,7 +3099,7 @@ window.HedongActors = (() => {
         this.sim.settlementById.get(sid)?.anchor_id || this._findProv(fallbackName)?.id || 1
       );
       const jieyi = sidAnchor('cap_jieyi', '解邑');
-      const quwoTown = sidAnchor('town_quwo', '曲沃镇');
+      const quwoTown = sidAnchor('town_quwo', '曲沃邑');
       const xuncheng = sidAnchor('v_xuncheng', '郇城');
       const yishi = sidAnchor('v_yishi', '猗氏');
       const sangquan = sidAnchor('v_sangquan', '桑泉');
@@ -2480,79 +3144,18 @@ window.HedongActors = (() => {
         patrolIdx: 0,
       });
 
-      // 2. 国都【解邑城】直辖巡军与亲卫战车（受城邑 0.5× 现役兵力池联动约束）
-      this.actors.push({
-        id: 'ai_jieyi_patrol',
-        name: '解邑巡逻队',
-        faction: 'jieyi',
-        role: 'patrol',
-        sourceSettlementId: 'cap_jieyi',
-        unitKey: 'unit_inf_bronze',
-        spriteType: 'unit_inf_bronze',
-        provId: sangquan,
-        hp: 24,
-        maxHp: 24,
-        morale: 75,
-        maxMorale: 75,
-        chariot: false,
-        ambush: false,
-        ambushDaysLeft: 0,
-        ambushMoving: false,
-        facing: -1,
-        path: [],
-        stepProgress: 0,
-        patrolTargets: [jieyi, sangquan, pingyang, xuncheng],
-        patrolIdx: 0,
-      });
-
-      this.actors.push({
-        id: 'ai_jieyi_chariot',
-        name: '解邑亲卫战车',
-        faction: 'jieyi',
-        role: 'patrol',
-        sourceSettlementId: 'cap_jieyi',
-        unitKey: 'unit_chariot_town',
-        spriteType: 'unit_chariot',
-        provId: yuban,
-        hp: 30,
-        maxHp: 30,
-        morale: 90,
-        maxMorale: 90,
-        chariot: true,
-        ambush: false,
-        ambushDaysLeft: 0,
-        ambushMoving: false,
-        facing: -1,
-        path: [],
-        stepProgress: 0,
-        patrolTargets: [jieyi, yuban],
-        patrolIdx: 0,
-      });
-
-      // 2B. 重镇【曲沃镇】常备巡防精锐
-      this.actors.push({
-        id: 'ai_quwo_patrol',
-        name: '曲沃精锐',
-        faction: 'quwo',
-        role: 'patrol',
-        sourceSettlementId: 'town_quwo',
-        unitKey: 'unit_inf_bronze',
-        spriteType: 'unit_inf_bronze',
-        provId: ruijin,
-        hp: 18,
-        maxHp: 18,
-        morale: 85,
-        maxMorale: 85,
-        chariot: false,
-        ambush: false,
-        ambushDaysLeft: 0,
-        ambushMoving: false,
-        facing: -1,
-        path: [],
-        stepProgress: 0,
-        patrolTargets: [quwoTown, gujiang, ruijin, hanpo],
-        patrolIdx: 0,
-      });
+      // 2. 大城【解邑城】与【曲沃邑】常备巡军（按城邑户数历史实力、城门留守与扇区官道分路动态初始化）
+      for (const spec of this._getAllStandingPatrolSpecs().filter((s) => ['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol'].includes(s.id))) {
+        const town = this.sim.settlementById.get(spec.townId);
+        if (!town || town.is_reserved_slot) continue;
+        const startProv = spec.startProvName
+          ? (this._findProv(spec.startProvName)?.id || town.anchor_id)
+          : (spec.startSid ? sidAnchor(spec.startSid, town.name) : town.anchor_id);
+        this._spawnStandingPatrolSquads(town, spec, {
+          startProvOverride: startProv,
+          patrolIdxOverride: spec.id === 'ai_jieyi_chariot' ? 1 : 0,
+        });
+      }
 
       // 3. 中立盐商车队
       this.actors.push({
@@ -2725,6 +3328,51 @@ window.HedongActors = (() => {
       return Math.max(1, (a.hp || 1) * atk * morMul);
     }
 
+    getPlayerPatrolGuards() {
+      return this.actors.filter((a) => a.isPatrolGuard && a.faction === 'player' && (a.hp ?? 0) > 0);
+    }
+
+    getPlayerPatrolFormation() {
+      return this.sim.patrolGuardState?.formation === 'concentrated' ? 'concentrated' : 'split';
+    }
+
+    getPlayerPatrolSplitPlan(totalMen, tier = 4, formation = null) {
+      const total = Math.max(0, Math.round(Number(totalMen) || 0));
+      const mode = formation || this.getPlayerPatrolFormation();
+      if (total <= 0) return { gateReserve: 0, squadCount: 0, squadHps: [] };
+      if (mode === 'concentrated' || tier < 5 || total < 80) {
+        return { gateReserve: 0, squadCount: 1, squadHps: [total] };
+      }
+      const gateReserve = Math.round(total * 0.30);
+      const fieldPool = Math.max(20, total - gateReserve);
+      const squadCount = (tier >= 6 && total >= 180) ? 3 : 2;
+      const baseHp = Math.max(12, Math.floor(fieldPool / squadCount));
+      let rem = Math.max(0, fieldPool - baseHp * squadCount);
+      const squadHps = [];
+      for (let i = 0; i < squadCount; i++) {
+        const extra = rem > 0 ? 1 : 0;
+        if (rem > 0) rem -= 1;
+        squadHps.push(baseHp + extra);
+      }
+      return { gateReserve, squadCount, squadHps };
+    }
+
+    setPatrolFormation(formation) {
+      const next = formation === 'concentrated' ? 'concentrated' : 'split';
+      if (!this.sim.patrolGuardState || typeof this.sim.patrolGuardState !== 'object') {
+        this.sim.patrolGuardState = {};
+      }
+      this.sim.patrolGuardState.formation = next;
+      const guards = this.getPlayerPatrolGuards();
+      if (guards.some((g) => this.isActorInCombat(g.id) || g.deployedInCombatId)) {
+        return { ok: false, msg: '巡卫正在交战中，休战后方可切换分路/集结阵型。' };
+      }
+      this.syncPatrolGuardFromLabor();
+      const label = next === 'split' ? '分路巡哨（城门留守 + 多路官道）' : '集结单队（全员集中巡防）';
+      this.sim.pushEvent(`【巡卫变阵】主邑巡逻卫队已切换为「${label}」。`);
+      return { ok: true, formation: next, msg: `已切换为${label}` };
+    }
+
     syncPatrolGuardFromLabor() {
       if (this._syncingPatrol) return this.getPatrolGuard();
       this._syncingPatrol = true;
@@ -2732,75 +3380,117 @@ window.HedongActors = (() => {
         const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
         const unlocked = Boolean(ps && (ps.tier || 1) >= 4);
         const desired = unlocked ? Math.max(0, Math.round(Number(this.sim.labor?.patrol) || 0)) : 0;
-        const existing = this.getPatrolGuard();
+        const existingAll = this.actors.filter((a) => a.isPatrolGuard && a.faction === 'player');
+        const existing = existingAll.find((a) => a.id === 'player_patrol_guard') || existingAll[0] || null;
         if (!unlocked || desired <= 0) {
-          if (existing && !this.isActorInCombat(existing.id) && !existing.deployedInCombatId) {
-            this._removeActor(existing.id);
+          for (const g of existingAll) {
+            if (!this.isActorInCombat(g.id) && !g.deployedInCombatId) {
+              this._removeActor(g.id);
+            }
           }
+          if (ps) ps.gateGarrisonHp = 0;
           this._syncPatrolGuardStateMirror(null);
           return null;
         }
+        if (existingAll.some((g) => this.isActorInCombat(g.id) || g.deployedInCombatId)) {
+          return existing;
+        }
+
         const unitKey = this.sim.hasTech('tech_build_3')
           ? 'unit_guard_iron'
           : (this.sim.hasTech('tech_build_2') ? 'unit_inf_bronze' : 'unit_militia_wood');
-        if (existing) {
-          if (this.isActorInCombat(existing.id) || existing.deployedInCombatId) return existing;
-          const cid = this._getDefaultCorpsIdForActor(existing);
-          const lid = this.corpsLeaders[cid] ?? existing.leaderId ?? null;
-          this.corpsLeaders[cid] = lid;
-          const isPat = (existing.patrolMode || 'patrol') !== 'campaign';
-          const morSpec = this.computeUnitMoraleSpec(unitKey, lid, isPat);
-          existing.unitKey = unitKey;
-          existing.spriteType = unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze';
-          existing.corpsId = cid;
-          existing.leaderId = lid;
-          existing.hp = desired;
-          existing.maxHp = desired;
-          existing.maxMorale = morSpec.maxMorale;
-          existing.morale = Math.max(15, Math.min(morSpec.maxMorale, existing.morale ?? morSpec.maxMorale));
-          this._syncPatrolGuardStateMirror(existing);
-          return existing;
-        }
-        const mode = this.sim.patrolGuardState?.mode === 'campaign' ? 'campaign' : 'patrol';
-        const attachedArmyId = (mode === 'campaign' && this.sim.patrolGuardState?.attachedArmyId && this.sim.patrolGuardState.attachedArmyId !== 'corps_patrol')
-          ? this.sim.patrolGuardState.attachedArmyId
+        const mode = (existing?.patrolMode || this.sim.patrolGuardState?.mode) === 'campaign' ? 'campaign' : 'patrol';
+        const attachedArmyId = (mode === 'campaign' && (existing?.attachedArmyId || this.sim.patrolGuardState?.attachedArmyId) && (existing?.attachedArmyId || this.sim.patrolGuardState?.attachedArmyId) !== 'corps_patrol')
+          ? (existing?.attachedArmyId || this.sim.patrolGuardState?.attachedArmyId)
           : null;
-        const cid = attachedArmyId || 'corps_patrol';
-        const lid = this.corpsLeaders[cid] ?? null;
+        const cid = existing ? this._getDefaultCorpsIdForActor(existing) : (attachedArmyId || 'corps_patrol');
+        const lid = this.corpsLeaders[cid] ?? existing?.leaderId ?? null;
         this.corpsLeaders[cid] = lid;
         const morSpec = this.computeUnitMoraleSpec(unitKey, lid, mode === 'patrol');
-        const guard = {
-          id: 'player_patrol_guard',
-          name: '城镇巡逻卫队',
-          faction: 'player',
-          role: 'player_army',
-          levyKind: 'main',
-          corpsId: cid,
-          attachedArmyId,
-          leaderId: lid,
-          isPatrolGuard: true,
-          patrolMode: mode,
-          sourceSettlementId: 'player_main',
-          originSettlementId: 'player_main',
-          commanderId: null,
-          unitKey,
-          spriteType: unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze',
-          provId: ps.anchor_id,
-          hp: desired,
-          maxHp: desired,
-          morale: morSpec.maxMorale,
-          maxMorale: morSpec.maxMorale,
-          chariot: false,
-          ambush: false,
-          ambushDaysLeft: 0,
-          ambushMoving: false,
-          facing: 1,
-          path: [],
-          stepProgress: 0,
-        };
-        this.actors.push(guard);
-        this._syncPatrolGuardStateMirror(guard);
-        return guard;
+        const radius = this.sim.getPatrolRadiusForSettlement(ps);
+
+        // 征战模式合拢为 1 支满编出征；巡防模式按城级/人数与 formation 决定分路
+        const plan = mode === 'campaign'
+          ? { gateReserve: 0, squadCount: 1, squadHps: [desired] }
+          : this.getPlayerPatrolSplitPlan(desired, ps.tier || 4);
+        ps.gateGarrisonHp = plan.gateReserve;
+
+        const sectorRoutes = this._buildSectorPatrolRoutes(ps, 'player', radius, plan.squadCount, false);
+        const dirLabels = ['东路', '南路', '西路'];
+        const keepIds = new Set();
+        let primaryGuard = null;
+
+        for (let i = 0; i < plan.squadCount; i++) {
+          const actorId = i === 0 ? 'player_patrol_guard' : `player_patrol_guard_s${i + 1}`;
+          keepIds.add(actorId);
+          const sqHp = plan.squadHps[i];
+          const route = sectorRoutes[i % sectorRoutes.length] || [ps.anchor_id];
+          const sqName = plan.squadCount > 1 ? `城镇巡逻卫队·${dirLabels[i % dirLabels.length]}` : '城镇巡逻卫队';
+          let g = existingAll.find((a) => a.id === actorId) || null;
+          if (g) {
+            g.name = sqName;
+            g.unitKey = unitKey;
+            g.spriteType = unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze';
+            g.corpsId = cid;
+            g.attachedArmyId = attachedArmyId;
+            g.leaderId = lid;
+            g.patrolMode = mode;
+            g.hp = sqHp;
+            g.maxHp = sqHp;
+            g.maxMorale = morSpec.maxMorale;
+            g.morale = Math.max(15, Math.min(morSpec.maxMorale, g.morale ?? morSpec.maxMorale));
+            if (g.patrolSectorCount !== plan.squadCount || g.patrolRouteRadius !== radius) {
+              g.patrolSectorIdx = i;
+              g.patrolSectorCount = plan.squadCount;
+              g.patrolTargets = route.length >= 2 ? route : [ps.anchor_id];
+              g.patrolIdx = 0;
+              g.patrolRouteRadius = radius;
+            }
+          } else {
+            g = {
+              id: actorId,
+              name: sqName,
+              faction: 'player',
+              role: 'player_army',
+              levyKind: 'main',
+              corpsId: cid,
+              attachedArmyId,
+              leaderId: lid,
+              isPatrolGuard: true,
+              patrolMode: mode,
+              patrolSectorIdx: i,
+              patrolSectorCount: plan.squadCount,
+              sourceSettlementId: 'player_main',
+              originSettlementId: 'player_main',
+              commanderId: null,
+              unitKey,
+              spriteType: unitKey === 'unit_militia_wood' ? 'unit_militia_wood' : 'unit_inf_bronze',
+              provId: (i > 0 && route.length >= 2) ? route[1] : ps.anchor_id,
+              hp: sqHp,
+              maxHp: sqHp,
+              morale: morSpec.maxMorale,
+              maxMorale: morSpec.maxMorale,
+              chariot: false,
+              ambush: false,
+              ambushDaysLeft: 0,
+              ambushMoving: false,
+              facing: 1,
+              path: [],
+              stepProgress: 0,
+              patrolTargets: route.length >= 2 ? route : [ps.anchor_id],
+              patrolIdx: 0,
+              patrolRouteRadius: radius,
+            };
+            this.actors.push(g);
+          }
+          if (i === 0) primaryGuard = g;
+        }
+
+        for (const g of existingAll) {
+          if (!keepIds.has(g.id)) this._removeActor(g.id);
+        }
+        this._syncPatrolGuardStateMirror(primaryGuard);
+        return primaryGuard;
       } finally {
         this._syncingPatrol = false;
       }
@@ -2809,33 +3499,39 @@ window.HedongActors = (() => {
     recruitOrUpdatePatrolGuard(requestedMen = null) {
       const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
       if (!ps || (ps.tier || 1) < 4) {
-        return { ok: false, msg: '主邑晋升 T4「重镇大邑」后方可组建常驻「城镇巡逻卫队」。' };
+        return { ok: false, msg: '主邑晋升 T4「邑」后方可组建常驻「城镇巡逻卫队」。' };
       }
       const existing = this.getPatrolGuard();
       if (existing && (this.isActorInCombat(existing.id) || existing.deployedInCombatId)) {
         return { ok: false, msg: '巡卫正在阵前交战，休战后方可调整常驻人数。' };
+      }
+      const patCap = this.sim.getPatrolGuardCap(ps);
+      const curPatrol = Math.max(0, Math.round(Number(this.sim.labor?.patrol) || 0));
+      const remainingCap = Math.max(0, patCap - curPatrol);
+      if (remainingCap <= 0) {
+        return { ok: false, msg: `城镇巡逻卫队已达当前人口比例上限（${curPatrol}/${patCap} 人）。` };
       }
       const totalHh = this.sim.totalHouseholds();
       const usedLabor = Object.values(this.sim.labor || {}).reduce((acc, val) => acc + Math.max(0, Number(val) || 0), 0);
       const freeIdle = Math.max(0, totalHh - (this.sim.expeditionLaborLocked || 0) - usedLabor);
       const addTarget = requestedMen != null
         ? Math.max(0, Math.round(Number(requestedMen) || 0))
-        : Math.min(freeIdle, Math.max(10, Math.round(this.sim.totalHouseholds() * 0.20)));
+        : Math.min(freeIdle, remainingCap);
       if (addTarget <= 0) {
         return { ok: false, msg: freeIdle <= 0 ? '暂无空闲民户，请先于「治邑」腾出人手再调入【🛡 巡逻卫队】槽位。' : '请指定有效增编人数。' };
       }
-      const actualAdd = Math.min(freeIdle, addTarget);
+      const actualAdd = Math.min(freeIdle, addTarget, remainingCap);
       if (actualAdd <= 0) {
         return { ok: false, msg: '暂无空闲民户，请先于「治邑」调整人力槽再编入巡卫。' };
       }
       const ok = this.sim.adjustLabor('patrol', actualAdd);
       if (!ok) {
-        return { ok: false, msg: '调入【巡逻卫队】常驻槽失败（可能无闲置人口或巡卫交战中）。' };
+        return { ok: false, msg: '调入【巡逻卫队】常驻槽失败（可能无闲置人口、已达上限或巡卫交战中）。' };
       }
       const guard = this.getPatrolGuard();
-      this.sim.pushEvent(`【编制城镇巡逻卫队】由「治邑」拨入 +${actualAdd} 户常驻脱产巡卫（现 ${guard?.hp || actualAdd} 人，不占征兵名额亦不折减全邑劳作）。`);
+      this.sim.pushEvent(`【编制城镇巡逻卫队】由「治邑」拨入 +${actualAdd} 户常驻脱产巡卫（现 ${guard?.hp || actualAdd}/${patCap} 人，不占征兵名额亦不折减全邑劳作）。`);
       this.audio?.play('march');
-      return { ok: true, army: guard, added: actualAdd };
+      return { ok: true, army: guard, added: actualAdd, cap: patCap };
     }
 
     setPatrolGuardMode(mode, optArg = undefined) {
@@ -2937,6 +3633,7 @@ window.HedongActors = (() => {
           this.sim.pushEvent('【脱离归城巡防】「城镇巡逻卫队」恢复本土巡防：按编制比例提供稳定度均衡加成并自动清剿境内游匪。');
         }
       }
+      this.syncPatrolGuardFromLabor();
       this.audio?.play('policy');
       return {
         ok: true,
@@ -2977,69 +3674,106 @@ window.HedongActors = (() => {
     }
 
     _stepPatrolGuardAI() {
-      const guard = this.getPatrolGuard();
+      const guards = this.getPlayerPatrolGuards().filter((g) => (g.patrolMode || 'patrol') === 'patrol');
       const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
-      if (!guard || !ps || (ps.tier || 1) < 4 || (guard.patrolMode || 'patrol') !== 'patrol') return;
-      if (this.isActorInCombat(guard.id) || guard.deployedInCombatId) return;
+      if (guards.length === 0 || !ps || (ps.tier || 1) < 4) return;
 
-      const ownedAnchors = [ps.anchor_id];
-      for (const s of this.sim.settlements) {
-        if (!s.is_reserved_slot && s.owner === 'player' && s.id !== ps.id) ownedAnchors.push(s.anchor_id);
-      }
-      const patZone = this.sim.bfsGraphDist(ownedAnchors, false, 3);
-      const guardPower = this.estimateActorCombatPower(guard);
+      const radius = this.sim.getPatrolRadiusForSettlement(ps);
+      const patZone = this._getSettlementPatrolZone(ps, 'player', radius, { avoidForeign: true });
+      const visionRadius = 4 + (this.sim.flags?.scoutVisionBonus || 0);
+      const fieldHostiles = this.actors.filter((e) => (
+        !this.isActorInCombat(e.id)
+        && !e.deployedInCombatId
+        && this._isFieldHostileActor(e)
+        && !((e.role === 'roaming_bandit' || e.role === 'bandit_raider') && this._banditKeepsPeaceWithPlayer(e))
+      ));
+      const passVer = typeof this.sim.getPassabilityVersion === 'function' ? this.sim.getPassabilityVersion() : 0;
 
-      let nearestEnemy = null;
-      let bestDist = Infinity;
-      for (const e of this.actors) {
-        if (this.isActorInCombat(e.id) || !this._isFieldHostileActor(e)) continue;
-        if (!patZone.has(e.provId)) continue;
-        const pE = this.sim.provById.get(e.provId);
-        const pG = this.sim.provById.get(guard.provId);
-        if (!pE || !pG) continue;
-        const d = Math.hypot(pE.centroid_px[0] - pG.centroid_px[0], pE.centroid_px[1] - pG.centroid_px[1]);
-        if (d < bestDist) {
-          bestDist = d;
-          nearestEnemy = e;
+      for (const guard of guards) {
+        if (this.isActorInCombat(guard.id) || guard.deployedInCombatId) continue;
+
+        const { outnumberedThreat, bestInterceptTarget } = this._assessPatrolThreats(
+          guard, ps, patZone, visionRadius, fieldHostiles
+        );
+
+        if (outnumberedThreat) {
+          guard.targetActorId = null;
+          guard.interceptTargetId = null;
+          const alertInfo = this._raiseTownBeaconAlert(ps, outnumberedThreat, patZone);
+          if (guard.retreatingToAnchor !== ps.anchor_id) {
+            guard.retreatingToAnchor = ps.anchor_id;
+            const alertTxt = alertInfo.nearCity && guards.length > 1 ? '并举烽召回各路分队合守城门' : '并急报回防';
+            this.sim.pushEvent(
+              `【巡卫告警回防】${guard.name}侦见强敌【${outnumberedThreat.name}】${outnumberedThreat.clusterCount > 1 ? '等集群' : ''}（约 ${outnumberedThreat.clusterHp} 人，多于本队 ${guard.hp} 人），已${alertTxt}【${ps.name}】！`
+            );
+          }
+          if (guard.provId !== ps.anchor_id) {
+            const retForeign = this._getForeignTerritoryTilesForPatrol('player');
+            const retPath = this.findPathAStar(guard.provId, ps.anchor_id, Boolean(guard.chariot), {
+              preferRoad: true,
+              avoidTiles: retForeign,
+              strictAvoid: !retForeign.has(guard.provId),
+            });
+            if (retPath.length > 0) guard.path = retPath;
+          } else {
+            guard.path = [];
+          }
+          continue;
         }
-      }
 
-      if (nearestEnemy) {
-        const enemyPower = this.estimateActorCombatPower(nearestEnemy);
-        if (enemyPower <= guardPower * 1.15) {
+        // 近城烽燧戒备：强敌距主邑 <= 8 格时，其他扇区分队立刻收拢回防城门合兵
+        const beacon = this._getTownBeaconAlert(ps.id);
+        if (beacon && beacon.nearCity) {
+          guard.targetActorId = null;
+          guard.retreatingToAnchor = ps.anchor_id;
+          if (guard.provId !== ps.anchor_id) {
+            const retForeign = this._getForeignTerritoryTilesForPatrol('player');
+            const retPath = this.findPathAStar(guard.provId, ps.anchor_id, Boolean(guard.chariot), {
+              preferRoad: true,
+              avoidTiles: retForeign,
+              strictAvoid: !retForeign.has(guard.provId),
+              maxExpand: 1200,
+            });
+            if (retPath.length > 0) guard.path = retPath;
+          } else {
+            guard.path = [];
+          }
+          continue;
+        }
+
+        if (bestInterceptTarget) {
+          const nearestEnemy = bestInterceptTarget.actor;
           guard.retreatingToAnchor = null;
           guard.targetActorId = nearestEnemy.id;
           if (guard.provId === nearestEnemy.provId) {
             const existingCb = this.getCombatAtProv(guard.provId);
             if (existingCb) this._joinExistingCombat(existingCb, guard, true);
             else this._startCombat(guard, nearestEnemy, { _fromStep: true });
-            return;
+            continue;
           }
-          const path = this.findPathAStar(guard.provId, nearestEnemy.provId, guard.chariot);
-          if (path.length > 0) guard.path = path;
-        } else {
-          guard.targetActorId = null;
-          const allyHero = this.actors.find(
-            (a) => a.faction === 'player' && a.role === 'player_army' && !a.isPatrolGuard && (a.hp ?? 0) >= nearestEnemy.hp * 0.7 && patZone.has(a.provId)
-          );
-          const retreatDest = allyHero ? allyHero.provId : ps.anchor_id;
-          if (guard.provId !== retreatDest) {
-            const retPath = this.findPathAStar(guard.provId, retreatDest, guard.chariot);
-            if (retPath.length > 0) guard.path = retPath;
-            if (!guard.retreatingToAnchor) {
-              guard.retreatingToAnchor = retreatDest;
-              this.sim.pushEvent(`【巡卫避锋回撤】侦见强敌【${nearestEnemy.name}】(${nearestEnemy.hp}人)，「城镇巡逻卫队」暂避其锋撤往${allyHero ? '主力军团汇合' : '主城固守'}！`);
-            }
+          if (bestInterceptTarget.path.length > 0) {
+            guard.path = bestInterceptTarget.path;
           }
+          continue;
         }
-        return;
-      }
 
-      guard.retreatingToAnchor = null;
-      if ((!guard.path || guard.path.length === 0) && ownedAnchors.length > 1) {
-        const nextStop = ownedAnchors.find((aid) => aid !== guard.provId) || ps.anchor_id;
-        if (nextStop && nextStop !== guard.provId) {
-          guard.path = this.findPathAStar(guard.provId, nextStop, guard.chariot);
+        // 无敌情或原目标已逃出巡防圈：清空追击锁，沿各自扇区官道恢复巡逻
+        guard.targetActorId = null;
+        guard.retreatingToAnchor = null;
+        if (!Array.isArray(guard.patrolTargets) || guard.patrolTargets.length < 2
+            || guard.patrolRouteRadius !== radius || guard.patrolRouteConnVer !== passVer) {
+          const secCount = Math.max(1, Number(guard.patrolSectorCount) || 1);
+          const secIdx = Math.max(0, Number(guard.patrolSectorIdx) || 0);
+          const rebuilt = secCount > 1
+            ? (this._buildSectorPatrolRoutes(ps, 'player', radius, secCount, Boolean(guard.chariot))[secIdx % secCount] || [])
+            : this._buildRoadPatrolTargets(ps, 'player', radius, Boolean(guard.chariot));
+          guard.patrolTargets = rebuilt.length >= 2 ? rebuilt : [ps.anchor_id];
+          guard.patrolIdx = 0;
+          guard.patrolRouteRadius = radius;
+          guard.patrolRouteConnVer = passVer;
+        }
+        if ((!guard.path || guard.path.length === 0) && guard.patrolTargets.length >= 2) {
+          this._assignNextPatrolPath(guard);
         }
       }
     }
@@ -3193,7 +3927,7 @@ window.HedongActors = (() => {
       const treasury = this.sim.resources;
       if (this.sim.phase !== 'playing' || !s || s.is_reserved_slot || (s.owner !== 'player' && s.owner !== 'player_bandit'))
         return { ok: false, msg: '请选择我方已建聚落。' };
-      if ((s.tier || 1) < 3) return { ok: false, msg: 'T3 豪强坞堡解锁' };
+      if ((s.tier || 1) < 3) return { ok: false, msg: 'T3 垒壁大鄙解锁' };
       const room = Math.max(0, this.sim.getSettlementMaxArmyCap(s) - this.getDeployedMenForSettlement(s.id));
       const count = Math.min(room, Math.max(1, Math.round(Number(requested) || 1)));
       const wood = count * 3, wealth = count * 2;
@@ -3236,7 +3970,7 @@ window.HedongActors = (() => {
         };
       }
       if (rawArcher > 0 && (ps.tier || 1) < 3) {
-        return { ok: false, mode: 'locked', msg: 'T3 豪强坞堡解锁弓箭手。' };
+        return { ok: false, mode: 'locked', msg: 'T3 垒壁大鄙解锁弓箭手。' };
       }
       const parsedReq = rawCount == null ? NaN : Math.round(Number(rawCount));
       const reqCount = Number.isFinite(parsedReq) && parsedReq > 0
@@ -3340,9 +4074,10 @@ window.HedongActors = (() => {
         a.faction === 'player'
         && a.role === 'player_army'
         && !a.isPatrolGuard
+        && !a.alliedDeployment
         && !a.deployedInCombatId
         && !this.isActorInCombat(a.id)
-        && this._matchSourceSid(a.originSettlementId || a.sourceSettlementId || 'player_main', 'player_main')
+        && ((this.getUnitOriginBreakdown(a).player_main || 0) > 0)
       ));
       if (units.length === 0) {
         return { ok: false, mode: 'none', count: 0, msg: '主邑当前暂无可解甲的未交战征召乡勇。' };
@@ -3351,13 +4086,24 @@ window.HedongActors = (() => {
       let releasedMen = 0;
       for (const u of units) {
         touchedCorps.add(this._getDefaultCorpsIdForActor(u));
-        releasedMen += Math.max(0, u.hp || 0);
-        this._removeActor(u.id);
+        const bd = this.getUnitOriginBreakdown(u);
+        const take = Math.max(0, bd.player_main || 0);
+        releasedMen += take;
+        delete bd.player_main;
+        const remainHp = Object.values(bd).reduce((s, v) => s + (Number(v) || 0), 0);
+        if (remainHp <= 0) {
+          this._removeActor(u.id);
+        } else {
+          u.originBreakdown = bd;
+          u.hp = remainHp;
+          u.maxHp = Math.max(remainHp, Math.min(u.maxHp || remainHp, remainHp));
+          this._rebalanceOriginBreakdownToHp(u, remainHp);
+        }
       }
       for (const cid of touchedCorps) this._detachPatrolFromLevyCorpsIfEmpty(cid);
       this.syncMobilizedLabor();
       this.sim.stability = Math.min(100, Number(((this.sim.stability || 0) + 2).toFixed(2)));
-      this.sim.pushEvent(`【全部解甲归农】解散主邑在野 ${units.length} 支征召兵队（${releasedMen} 人），全邑恢复 100% 劳作效率，稳定度 +2。`);
+      this.sim.pushEvent(`【全部解甲归农】解散主邑在野征召兵（${releasedMen} 人），全邑恢复 100% 劳作效率，稳定度 +2。`);
       this.audio?.play('policy');
       return { ok: true, mode: 'disband', count: units.length, men: releasedMen, msg: `主邑 ${releasedMen} 名征召兵已解甲归农（稳 +2）。` };
     }
@@ -3366,16 +4112,18 @@ window.HedongActors = (() => {
       if (!settlementId || this._matchSourceSid(settlementId, 'player_main')) {
         return this.disbandMainLevies();
       }
+      const normSid = this._normalizeOriginSid(settlementId);
       const s = this.sim.settlementById.get(settlementId);
       const units = this.actors.filter((a) => (
         a.faction === 'player'
         && a.role === 'player_army'
         && !a.isPatrolGuard
+        && !a.alliedDeployment
         && !a.campaignId
         && !this._isAllianceUnitLocked(a)
         && !a.deployedInCombatId
         && !this.isActorInCombat(a.id)
-        && this._matchSourceSid(a.originSettlementId || a.sourceSettlementId, settlementId)
+        && ((this.getUnitOriginBreakdown(a)[normSid] || 0) > 0)
       ));
       if (units.length === 0) {
         return { ok: false, mode: 'none', count: 0, msg: '该属邑当前暂无可遣散的未交战协军。' };
@@ -3384,13 +4132,24 @@ window.HedongActors = (() => {
       let releasedMen = 0;
       for (const u of units) {
         touchedCorps.add(this._getDefaultCorpsIdForActor(u));
-        releasedMen += Math.max(0, u.hp || 0);
-        this._removeActor(u.id);
+        const bd = this.getUnitOriginBreakdown(u);
+        const take = Math.max(0, bd[normSid] || 0);
+        releasedMen += take;
+        delete bd[normSid];
+        const remainHp = Object.values(bd).reduce((acc, v) => acc + (Number(v) || 0), 0);
+        if (remainHp <= 0) {
+          this._removeActor(u.id);
+        } else {
+          u.originBreakdown = bd;
+          u.hp = remainHp;
+          u.maxHp = Math.max(remainHp, Math.min(u.maxHp || remainHp, remainHp));
+          this._rebalanceOriginBreakdownToHp(u, remainHp);
+        }
       }
       for (const cid of touchedCorps) this._detachPatrolFromLevyCorpsIfEmpty(cid);
       this.syncMobilizedLabor();
       this.audio?.play('policy');
-      this.sim.pushEvent(`【属邑解甲】遣散【${s?.name || settlementId}】在外协军 ${units.length} 支（${releasedMen} 人），释还该邑兵额。`);
+      this.sim.pushEvent(`【属邑解甲】遣散【${s?.name || settlementId}】在外协军（${releasedMen} 人），释还该邑兵额。`);
       return { ok: true, mode: 'disband_vassal', count: units.length, men: releasedMen, msg: `已遣散【${s?.name || settlementId}】协军 ${releasedMen} 人。` };
     }
 
@@ -3461,80 +4220,93 @@ window.HedongActors = (() => {
       return { ok: true, rallyId, moved, total: units.length };
     }
 
-    mergeSameTileArmies(corpsOrCmdId = null) {
+    mergeSameTileArmies(corpsOrCmdId = null, opts = {}) {
       const filterCorpsId = corpsOrCmdId ? this._resolveCorpsIdFromCmdOrId(corpsOrCmdId) : null;
-      const targetUnits = this.actors.filter((a) => (
+      const crossCorps = Boolean(opts && opts.crossCorps);
+      const allEligible = this.actors.filter((a) => (
         a.faction === 'player'
         && a.role === 'player_army'
         && !a.isPatrolGuard
+        && !a.alliedDeployment
+        && !a.campaignId
         && (a.hp ?? 0) > 0
         && !a.deployedInCombatId
         && !this.isActorInCombat(a.id)
-        && (!filterCorpsId || this._getDefaultCorpsIdForActor(a) === filterCorpsId)
       ));
-      const normOriginOf = (u) => {
-        const raw = String(u.originSettlementId || u.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
-        if (raw === 'player' || raw === 'player_main' || (this.sim.playerSettlementId && raw === this.sim.playerSettlementId)) {
-          return 'player_main';
-        }
-        return raw;
-      };
-      const byTileOnly = new Map();
-      const byTileAndOrigin = new Map();
-      for (const u of targetUnits) {
-        if (!byTileOnly.has(u.provId)) byTileOnly.set(u.provId, []);
-        byTileOnly.get(u.provId).push(u);
-        const key = `${u.provId}::${normOriginOf(u)}::${u.unitKey || 'unit_militia_wood'}`;
-        if (!byTileAndOrigin.has(key)) byTileAndOrigin.set(key, []);
-        byTileAndOrigin.get(key).push(u);
+      let targetUnits = allEligible;
+      if (filterCorpsId && !crossCorps) {
+        targetUnits = allEligible.filter((a) => this._getDefaultCorpsIdForActor(a) === filterCorpsId);
+      } else if (filterCorpsId && crossCorps) {
+        const corpsTiles = new Set(
+          allEligible
+            .filter((a) => this._getDefaultCorpsIdForActor(a) === filterCorpsId)
+            .map((a) => a.provId)
+        );
+        targetUnits = allEligible.filter((a) => corpsTiles.has(a.provId));
       }
+
+      const byTileAndUnitType = new Map();
+      for (const u of targetUnits) {
+        const key = `${u.provId}::${u.unitKey || 'unit_militia_wood'}`;
+        if (!byTileAndUnitType.has(key)) byTileAndUnitType.set(key, []);
+        byTileAndUnitType.get(key).push(u);
+      }
+
       let mergedGroups = 0;
-      for (const [key, list] of byTileAndOrigin.entries()) {
+      let absorbedCount = 0;
+      for (const list of byTileAndUnitType.values()) {
         if (list.length < 2) continue;
-        const originSid = key.split('::')[1] || 'player_main';
-        list.sort((a, b) => ((a.id === 'player_militia') ? -1 : (b.id === 'player_militia' ? 1 : b.hp - a.hp)));
+        // 优先保留属于当前军团、或主邑主力、或兵力最多的分队作为宿主
+        list.sort((a, b) => {
+          const aIn = filterCorpsId && this._getDefaultCorpsIdForActor(a) === filterCorpsId ? 1 : 0;
+          const bIn = filterCorpsId && this._getDefaultCorpsIdForActor(b) === filterCorpsId ? 1 : 0;
+          if (aIn !== bIn) return bIn - aIn;
+          if (a.id === 'player_militia') return -1;
+          if (b.id === 'player_militia') return 1;
+          return (b.hp || 0) - (a.hp || 0);
+        });
         const anchor = list[0];
-        const totalHp = list.reduce((s, u) => s + (u.hp || 0), 0);
-        const totalMorWeighted = list.reduce((s, u) => s + (u.hp || 0) * (u.morale || 55), 0);
+        const totalHp = list.reduce((s, u) => s + Math.max(0, u.hp || 0), 0);
+        const totalMorWeighted = list.reduce((s, u) => s + Math.max(0, u.hp || 0) * (u.morale || 55), 0);
         const avgMor = Math.round(totalMorWeighted / Math.max(1, totalHp));
-        const srcS = originSid === 'player_main'
-          ? (this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null)
-          : this.sim.settlementById.get(originSid);
-        const singleCap = Math.max(1, (srcS ? this.sim.getSettlementMaxArmyCap(srcS) : totalHp) || totalHp);
-        const takeMain = Math.min(singleCap, totalHp);
-        anchor.originSettlementId = originSid;
-        anchor.sourceSettlementId = originSid;
-        anchor.hp = takeMain;
-        anchor.maxHp = Math.max(anchor.maxHp || takeMain, takeMain);
-        anchor.morale = Math.min(anchor.maxMorale || 100, avgMor);
-        let leftover = totalHp - takeMain;
-        for (let i = 1; i < list.length; i++) {
-          const other = list[i];
-          if (leftover > 0) {
-            const sub = Math.min(singleCap, leftover);
-            other.originSettlementId = originSid;
-            other.hp = sub;
-            other.maxHp = Math.max(other.maxHp || sub, sub);
-            other.morale = anchor.morale;
-            leftover -= sub;
-          } else {
-            this._removeActor(other.id);
+        const mergedBreakdown = {};
+        let totalArchers = 0;
+        for (const u of list) {
+          const bd = this.getUnitOriginBreakdown(u);
+          for (const [sid, cnt] of Object.entries(bd)) {
+            if (cnt > 0) mergedBreakdown[sid] = (mergedBreakdown[sid] || 0) + cnt;
           }
+          totalArchers += Math.max(0, Number(u.archerCount) || 0);
+        }
+        anchor.originBreakdown = mergedBreakdown;
+        anchor.hp = totalHp;
+        anchor.maxHp = Math.max(anchor.maxHp || totalHp, totalHp);
+        anchor.morale = Math.min(anchor.maxMorale || 100, avgMor);
+        if (totalArchers > 0) anchor.archerCount = Math.min(totalHp, totalArchers);
+        if (filterCorpsId) anchor.corpsId = filterCorpsId;
+        this._rebalanceOriginBreakdownToHp(anchor, totalHp);
+        const sourceCount = Object.keys(anchor.originBreakdown || {}).length;
+        if (sourceCount > 1 && !/合编/.test(anchor.name)) {
+          const baseNm = anchor.name.replace(/·[甲乙两分偏]+队$/, '');
+          anchor.name = `${baseNm}（合编）`;
+        }
+        for (let i = 1; i < list.length; i++) {
+          this._removeActor(list[i].id);
+          absorbedCount += 1;
         }
         mergedGroups += 1;
       }
+
       if (mergedGroups > 0) {
         this.syncMobilizedLabor();
-        this.sim.pushEvent(`【⚔ 同格合编】已将同地同兵源的 ${mergedGroups} 处分队合编整合，整肃战列！`);
+        const tag = crossCorps ? '跨军团同格收编' : '同格按兵种合编';
+        this.sim.pushEvent(`【⚔ ${tag}】已将同地同兵种的 ${mergedGroups} 处兵伍合编整合（归并 ${absorbedCount} 支分队，内部保留各邑来源账本）！`);
         this.audio?.play('march');
-        return { ok: true, mergedGroups };
+        return { ok: true, mergedGroups, absorbedCount };
       }
-      const hasMixedSameTile = Array.from(byTileOnly.values()).some((arr) => arr.length >= 2);
       return {
         ok: false,
-        msg: hasMixedSameTile
-          ? '禁止跨母邑合编：主邑兵与不同属邑协军须各自独立编队以保兵额与战损归属。'
-          : '当前无处于同一细地、同兵源且未交战的己方多支分队可合编。',
+        msg: '当前无处于同一细地、同兵种且未交战的己方多支征召分队可合编。',
       };
     }
 
@@ -3546,12 +4318,19 @@ window.HedongActors = (() => {
       if (a.isPatrolGuard) return { ok: false, msg: '常驻巡逻卫队须整体行动，不可拆队。' };
       if (this.isActorInCombat(a.id)) return { ok: false, msg: '交战中的分队不可直接拆队。' };
       if ((a.hp || 0) < 12) return { ok: false, msg: `兵力不足 12 人（当前 ${a.hp} 人），难以对半分兵。` };
+      const origBd = this.getUnitOriginBreakdown(a);
       const secondHp = Math.floor(a.hp / 2);
       const firstHp = a.hp - secondHp;
       a.hp = firstHp;
       a.maxHp = Math.max(firstHp, a.maxHp || firstHp);
+      const firstBd = this._rebalanceOriginBreakdownToHp(a, firstHp);
+      const secondBd = {};
+      for (const [k, v] of Object.entries(origBd)) {
+        const diff = Math.max(0, (Number(v) || 0) - (Number(firstBd[k]) || 0));
+        if (diff > 0) secondBd[k] = diff;
+      }
       const splitId = `army_split_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 5)}`;
-      const baseName = a.name.replace(/·[甲乙两分偏]+队$/, '');
+      const baseName = a.name.replace(/·[甲乙两分偏]+队$/, '').replace(/（合编）$/, '');
       const targetCorpsId = makeNewCorps ? this._nextFreeLevyCorpsId() : this._getDefaultCorpsIdForActor(a);
       const targetLid = makeNewCorps ? null : (this.corpsLeaders[targetCorpsId] ?? a.leaderId ?? null);
       if (makeNewCorps) this.corpsLeaders[targetCorpsId] = null;
@@ -3563,6 +4342,7 @@ window.HedongActors = (() => {
         maxHp: secondHp,
         corpsId: targetCorpsId,
         leaderId: targetLid,
+        originBreakdown: secondBd,
         originSettlementId: a.originSettlementId || a.sourceSettlementId || 'player_main',
         sourceSettlementId: a.sourceSettlementId ? `${a.sourceSettlementId}_split` : 'player_split',
         levyKind: 'split',
@@ -3571,6 +4351,7 @@ window.HedongActors = (() => {
         targetAttackSettlementId: null,
         interceptTargetId: null,
       };
+      this._rebalanceOriginBreakdownToHp(splitUnit, secondHp);
       if (makeNewCorps) {
         const oldLid = this.corpsLeaders[this._getDefaultCorpsIdForActor(a)] ?? a.leaderId ?? null;
         this._recalcUnitMoraleForLeaderChange(splitUnit, oldLid, null);
@@ -4005,10 +4786,10 @@ window.HedongActors = (() => {
     _isRefugeeFloodCutOff(a, blocked) {
       if (!this.sim.floodActive && !this.sim.floodPeakActive) return false;
       if (this._canFinanceRefugeeVillage(a, 0)) return true;
-      const nearby = this.sim.bfsGraphDist([a.provId], true, 18);
+      const candidateAnchors = new Set();
       for (const s of this.sim.settlements) {
         if (!s || s.id === a.sourceSettlementId || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') continue;
-        if (blocked?.has(s.anchor_id) || !nearby.has(s.anchor_id)) continue;
+        if (blocked?.has(s.anchor_id)) continue;
         const anchor = this.sim.provById.get(s.anchor_id);
         if (!anchor?.passable) continue;
         const isPlayer = s.id === this.sim.playerSettlementId;
@@ -4019,7 +4800,32 @@ window.HedongActors = (() => {
           continue;
         }
         const stock = isPlayer ? this.sim.resources : this.sim.ensureSettlementStock(s);
-        if (stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40) return true;
+        if (stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40) {
+          candidateAnchors.add(s.anchor_id);
+        }
+      }
+      if (candidateAnchors.size === 0) return false;
+      if (candidateAnchors.has(a.provId)) return true;
+      const seen = new Set([a.provId]);
+      const queue = [a.provId];
+      const depths = [0];
+      for (let head = 0; head < queue.length; head++) {
+        const u = queue[head];
+        const d = depths[head];
+        if (d >= 18) continue;
+        const pu = this.sim.provById.get(u);
+        if (!pu) continue;
+        const nbs = pu.neighbors;
+        for (let i = 0; i < nbs.length; i++) {
+          const nid = nbs[i].id;
+          if (seen.has(nid)) continue;
+          const pv = this.sim.provById.get(nid);
+          if (!pv || !pv.passable) continue;
+          if (candidateAnchors.has(nid)) return true;
+          seen.add(nid);
+          queue.push(nid);
+          depths.push(d + 1);
+        }
       }
       return false;
     }
@@ -4535,6 +5341,96 @@ window.HedongActors = (() => {
       return band;
     }
 
+    _spawnDeserterBand(provId, men, sourceUnit = null) {
+      const count = Math.max(1, Math.round(Number(men) || 1));
+      const curProv = this.sim.provById.get(provId);
+      const adj = (curProv?.neighbors || [])
+        .map((e) => this.sim.provById.get(e.id))
+        .find((p) => p && p.passable && !p.isFloodedNow);
+      const spawnProvId = adj ? adj.id : provId;
+      const deserterUnitKey = sourceUnit?.unitKey === 'unit_guard_iron' ? 'unit_guard_iron' : 'unit_inf_bronze';
+      const id = `deserter_band_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 8)}`;
+      const band = {
+        id,
+        role: 'roaming_bandit',
+        faction: 'bandits',
+        isDeserterBand: true,
+        isSpecialRefugee: true,
+        deserterFromName: sourceUnit?.name || '征召军',
+        name: `欠粮溃卒(${count}人)`,
+        provId: spawnProvId,
+        hp: count,
+        maxHp: count,
+        morale: 46,
+        maxMorale: 55,
+        banditHouseholds: Math.max(1, Math.round(count / 2)),
+        banditBornDay: this.sim.totalDays || 0,
+        unitKey: deserterUnitKey,
+        spriteType: deserterUnitKey,
+        facing: 1,
+        chariot: false,
+        carryingLoot: { grain: 0, wealth: 0 },
+        successfulRaids: 0,
+        banditTruces: {},
+        banditRaidCooldowns: {},
+        path: [],
+        stepProgress: 0,
+      };
+      this.actors.push(band);
+      return band;
+    }
+
+    handleLevyGrainShortage({ shortfall = 0, required = 1, source = 'season' } = {}) {
+      const leviedUnits = this.actors.filter((a) => (
+        a.faction === 'player' && a.role === 'player_army' && !a.isPatrolGuard && !a.isAllyForce && (a.hp || 0) > 0
+      ));
+      if (leviedUnits.length === 0) return { moraleDrop: 0, desertedMen: 0, spawnedBands: [] };
+
+      const ratio = Math.max(0.15, Math.min(1, Number(shortfall) / Math.max(1, Number(required) || 1)));
+      const moraleDrop = source === 'daily' ? 2 : Math.round(18 + ratio * 20);
+      let desertedMen = 0;
+      const spawnedBands = [];
+      const toRemove = new Set();
+
+      for (const u of leviedUnits) {
+        const curMorale = Number.isFinite(u.morale) ? u.morale : (u.maxMorale || 55);
+        u.morale = Math.max(0, Math.round(curMorale - moraleDrop));
+        const canDesertNow = u.morale <= 10 && !this.isActorInCombat(u.id) && !u.deployedInCombatId;
+        if (canDesertNow && (source === 'season' || ((this.sim.totalDays || 0) % 5 === 0))) {
+          const desertFrac = source === 'season' ? (0.20 + ratio * 0.15) : 0.20;
+          const loss = Math.max(1, Math.min(u.hp, Math.round(u.hp * desertFrac)));
+          u.hp = Math.max(0, u.hp - loss);
+          this._rebalanceOriginBreakdownToHp(u, u.hp);
+          desertedMen += loss;
+          const band = this._spawnDeserterBand(u.provId, loss, u);
+          if (band) spawnedBands.push(band);
+          if (u.hp <= 0) toRemove.add(u.id);
+        }
+      }
+
+      if (toRemove.size > 0) {
+        this.actors = this.actors.filter((a) => !toRemove.has(a.id));
+      }
+      if (source === 'season') {
+        const stabLoss = Math.max(1, Math.round(ratio * 4));
+        this.sim.stability = Math.max(0, (this.sim.stability || 0) - stabLoss);
+      }
+      this.sim.mobilizedHouseholds = this.getDeployedMenForSettlement('player_main');
+
+      if (desertedMen > 0) {
+        this.sim.pushEvent(`【欠粮溃散 · 逃兵成患】公仓断粮且士气崩盘，共有 ${desertedMen} 名征召兵携械逃散，化作「欠粮溃卒」（正规军战力特殊流民）四散流窜！`);
+      } else if (source === 'season') {
+        this.sim.pushEvent(`【军粮告急 · 士气骤降】公仓断粮（欠军粮 ${Math.round(shortfall)}），现役征召军士气骤降 -${moraleDrop}！请速补存粮或解甲归农，否则士气跌近 0 后将有兵卒哗变逃散。`);
+      }
+      return { moraleDrop, desertedMen, spawnedBands };
+    }
+
+    _stepLevyGrainShortageDaily() {
+      if ((this.sim.resources?.grain || 0) > 0) return;
+      if ((this.sim.mobilizedHouseholds || 0) <= 0) return;
+      this.handleLevyGrainShortage({ shortfall: 1, required: 1, source: 'daily' });
+    }
+
     _banditPolity(s) {
       if (s.owner === 'player' || s.owner === 'player_bandit') return 'player';
       if (s.owner && s.owner !== 'neutral' && s.owner !== 'unclaimed') return s.owner;
@@ -4762,6 +5658,39 @@ window.HedongActors = (() => {
           budget * frontDefense / 6, 0);
         const losses = hit.lossF + hit.lossB;
         sim.applyCombatKIAFifths(s, losses, '拒匪伤亡');
+        if ((s.tier || 1) >= 4 && garrison.patrolHp > 0 && losses > 0) {
+          const patLoss = Math.min(garrison.patrolHp, Math.max(0, Math.round(losses * (garrison.patrolHp / Math.max(1, garrison.expectedHp)))));
+          if (patLoss > 0) {
+            if (this._banditPolity(s) === 'player' && s.id === sim.playerSettlementId) {
+              const g = this.getPatrolGuard();
+              if (g) {
+                g.hp = Math.max(0, Math.round((g.hp || 0) - patLoss));
+                if (g.hp <= 0) {
+                  this._removeActor(g.id);
+                  if (sim.labor) sim.labor.patrol = 0;
+                  this._syncPatrolGuardStateMirror(null);
+                } else {
+                  if (sim.labor) sim.labor.patrol = Math.min(sim.labor.patrol || g.hp, g.hp);
+                  this._syncPatrolGuardStateMirror(g);
+                }
+              }
+            } else if (Array.isArray(garrison.patrolActorIds) && garrison.patrolActorIds.length > 0) {
+              let remLoss = patLoss;
+              for (const pid of garrison.patrolActorIds) {
+                if (remLoss <= 0) break;
+                const pa = this.actors.find((x) => x.id === pid);
+                if (!pa) continue;
+                const cut = Math.min(remLoss, Math.max(0, Math.round(pa.hp || 0)));
+                pa.hp = Math.max(0, Math.round((pa.hp || 0) - cut));
+                remLoss -= cut;
+                if (pa.hp <= 0) {
+                  this._recordStandingPatrolLoss(pa);
+                  this._removeActor(pa.id);
+                }
+              }
+            }
+          }
+        }
         band.hp = Math.max(0, band.hp - Math.max(1, Math.ceil(defense / 3)));
         const casualties = losses ? `，守军阵亡 ${losses} 人` : '';
         if (band.hp <= 0 && this._banditPolity(s) === 'player') {
@@ -5041,42 +5970,32 @@ window.HedongActors = (() => {
           continue;
         }
         const town = this.sim.settlementById.get(actor.sourceSettlementId);
+        if (!town) {
+          this._removeActor(actor.id);
+          continue;
+        }
+        const radius = this.sim.getPatrolRadiusForSettlement(town);
         actor.faction = owner;
         actor.name = `${town.name}戍卫`;
+        actor.pursuitTargetId = null;
+        actor.retreatingToAnchor = null;
         actor.path = [];
         actor.patrolIdx = 0;
-        actor.patrolTargets = [town, ...this.sim.settlements.filter((s) => s.owner === owner && s.protectorId === town.id)]
-          .map((s) => s.anchor_id);
+        actor.patrolRouteRadius = radius;
+        const targets = this._buildRoadPatrolTargets(town, owner, radius, Boolean(actor.chariot));
+        actor.patrolTargets = targets.length >= 2 ? targets : [town.anchor_id];
+        this._assignNextPatrolPath(actor);
       }
     }
 
     _recordStandingPatrolLoss(u) {
-      if (!u || !['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol', 'ai_yi_patrol', 'ai_huo_patrol', 'ai_yu_patrol'].includes(u.id)) return;
+      if (!u || !this._getAllStandingPatrolSpecs().some((s) => s.id === u.id)) return;
       this.townPatrolRecovery = this.townPatrolRecovery || {};
       this.townPatrolRecovery[u.id] = (this.sim.totalDays || 1) + 45;
     }
 
     _respawnTownPatrolsIfDue() {
-      const specs = {
-        ai_jieyi_patrol: {
-          townId: 'cap_jieyi', faction: 'jieyi', name: '解邑巡逻队',
-          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', hp: 24, morale: 75, chariot: false,
-          routeSids: ['cap_jieyi', 'v_sangquan', 'v_pingyang', 'v_xuncheng'],
-        },
-        ai_jieyi_chariot: {
-          townId: 'cap_jieyi', faction: 'jieyi', name: '解邑亲卫战车',
-          unitKey: 'unit_chariot_town', spriteType: 'unit_chariot', hp: 30, morale: 90, chariot: true,
-          routeNames: ['解邑', '虞坂古道'],
-        },
-        ai_quwo_patrol: {
-          townId: 'town_quwo', faction: 'quwo', name: '曲沃精锐',
-          unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', hp: 18, morale: 85, chariot: false,
-          routeSids: ['town_quwo', 'v_gujiang', 'v_ruijin', 'v_hanpo'],
-        },
-      };
-      for (const exSpec of this._getExpansionStandingSpecs()) {
-        specs[exSpec.id] = exSpec;
-      }
+      const specs = Object.fromEntries(this._getAllStandingPatrolSpecs().map((s) => [s.id, s]));
       const nowDay = this.sim.totalDays || 1;
       for (const [id, spec] of Object.entries(specs)) {
         const dueDay = this.townPatrolRecovery?.[id];
@@ -5085,91 +6004,451 @@ window.HedongActors = (() => {
         const town = this.sim.settlementById.get(spec.townId);
         if (!town || town.is_reserved_slot || town.owner === 'player' || this.sim.isFactionHostile(spec.faction)) continue;
         if (this.actors.some((a) => a.id === id)) continue;
-        const targets = spec.routeSids
-          ? spec.routeSids.map((sid) => this.sim.settlementById.get(sid)?.anchor_id).filter(Boolean)
-          : [town.anchor_id, this._findProv('虞坂古道')?.id].filter(Boolean);
+        const radius = this.sim.getPatrolRadiusForSettlement(town);
+        const targets = this._buildRoadPatrolTargets(town, spec.faction, radius, spec.chariot);
+        const hp = this._computeStandingPatrolHp(town, spec);
         this.actors.push({
           id,
           name: spec.name,
           faction: spec.faction,
           role: 'patrol',
           sourceSettlementId: spec.townId,
+          homeSettlementId: spec.townId,
           unitKey: spec.unitKey,
           spriteType: spec.spriteType,
           provId: town.anchor_id,
-          hp: spec.hp,
-          maxHp: spec.hp,
+          hp,
+          maxHp: hp,
           morale: spec.morale,
           maxMorale: spec.morale,
           chariot: spec.chariot,
           ambush: false,
           ambushDaysLeft: 0,
           ambushMoving: false,
-          facing: -1,
+          facing: spec.facing ?? -1,
           path: [],
           stepProgress: 0,
-          patrolTargets: targets.length >= 2 ? targets : [town.anchor_id, town.anchor_id],
+          patrolTargets: targets.length >= 2 ? targets : [town.anchor_id],
           patrolIdx: 0,
+          patrolRouteRadius: radius,
         });
       }
     }
 
+    _raiseTownBeaconAlert(town, threat, townZone = null) {
+      if (!town || !threat) return { nearCity: false, dist: 999 };
+      if (!this.townAlertState) this.townAlertState = new Map();
+      const nowDay = this.sim.totalDays || 1;
+      let dist = townZone && Number.isFinite(townZone.get(threat.provId)) ? townZone.get(threat.provId) : 999;
+      if (dist >= 999) {
+        const tp = this.sim.provById.get(town.anchor_id);
+        const ep = this.sim.provById.get(threat.provId);
+        if (tp && ep && tp.centroid_px && ep.centroid_px) {
+          dist = Math.round(Math.hypot(ep.centroid_px[0] - tp.centroid_px[0], ep.centroid_px[1] - tp.centroid_px[1]) / 68);
+        }
+      }
+      const nearCity = dist <= 8;
+      const prev = this.townAlertState.get(town.id);
+      this.townAlertState.set(town.id, {
+        alertUntilDay: nowDay + 10,
+        threatProvId: threat.provId,
+        threatName: threat.name || '强敌',
+        threatHp: threat.clusterHp || threat.hp || 0,
+        dist,
+        nearCity: Boolean(nearCity || (prev && prev.alertUntilDay >= nowDay && prev.nearCity)),
+      });
+      return { nearCity, dist };
+    }
+
+    _getTownBeaconAlert(townId) {
+      if (!this.townAlertState || !townId) return null;
+      const st = this.townAlertState.get(townId);
+      if (!st) return null;
+      if ((this.sim.totalDays || 1) > st.alertUntilDay) {
+        this.townAlertState.delete(townId);
+        return null;
+      }
+      return st;
+    }
+
     _stepTownPatrolInterceptAI() {
-      const raiders = this.actors.filter((e) => (
+      const nowDay = this.sim.totalDays || 1;
+      const baseRaiders = this.actors.filter((e) => (
         (e.hp ?? 0) > 0
         && !e.deployedInCombatId
         && !this.isActorInCombat(e.id)
         && (e.role === 'roaming_bandit' || e.role === 'nomad_raider' ||
           (e.role === 'bandit_raider' && this.sim.banditBountyActive))
       ));
-      const standingIds = new Set(['ai_jieyi_patrol', 'ai_jieyi_chariot', 'ai_quwo_patrol', 'ai_yi_patrol', 'ai_huo_patrol', 'ai_yu_patrol']);
+      const playerArmies = this.actors.filter((e) => (
+        (e.hp ?? 0) > 0
+        && !e.deployedInCombatId
+        && !this.isActorInCombat(e.id)
+        && e.faction === 'player'
+        && e.role === 'player_army'
+      ));
+
+      const clusterCache = new Map();
       for (const u of this.actors) {
-        if (!standingIds.has(u.id) || (u.hp ?? 0) <= 0 || u.deployedInCombatId || this.isActorInCombat(u.id)) continue;
-        if (u.targetSettlementId) continue;
+        if (u.role !== 'patrol') continue;
+        if ((u.hp ?? 0) <= 0 || u.deployedInCombatId || this.isActorInCombat(u.id)) continue;
+        if (u.targetSettlementId || u.priorityOrder) continue;
         const townId = u.sourceSettlementId || (u.faction === 'quwo' ? 'town_quwo' : 'cap_jieyi');
         const town = this.sim.settlementById.get(townId);
         if (!town || town.is_reserved_slot || town.owner === 'player') continue;
 
-        if (raiders.length === 0) {
-          if (u.pursuitTargetId) {
+        const isHostile = this.sim.isFactionHostile(u.faction);
+        const candidates = [];
+        for (const r of baseRaiders) {
+          if (r.role === 'roaming_bandit') {
+            if ((r.banditTruces[this._banditPolity(town)] || 0) > nowDay) continue;
+          } else if (isHostile) {
+            continue;
+          }
+          candidates.push(r);
+        }
+        if (isHostile && playerArmies.length > 0) {
+          for (const pa of playerArmies) candidates.push(pa);
+        }
+
+        if (candidates.length === 0) {
+          if (u.pursuitTargetId || u.retreatingToAnchor) {
             u.pursuitTargetId = null;
+            u.retreatingToAnchor = null;
             this._assignNextPatrolPath(u);
           }
           continue;
         }
 
-        const townAnchors = [town.anchor_id];
-        for (const s of this.sim.settlements || []) {
-          if (!s.is_reserved_slot && s.protectorId === townId) townAnchors.push(s.anchor_id);
-        }
-        const townZone = this.sim.bfsGraphDist(townAnchors, false, 8);
-        const patZone = this.sim.bfsGraphDist([u.provId], false, 8);
-
-        let best = null;
-        let bestPath = null;
-        let bestSteps = 999;
-        for (const r of raiders) {
-          if (r.role === 'roaming_bandit') {
-            if ((r.banditTruces[this._banditPolity(town)] || 0) > this.sim.totalDays) continue;
-          } else if (this.sim.isFactionHostile(u.faction)) continue;
-          if (!townZone.has(r.provId) && !patZone.has(r.provId)) continue;
-          const path = u.provId === r.provId ? [] : this.findPathAStar(u.provId, r.provId, Boolean(u.chariot));
-          if (u.provId !== r.provId && (!path || path.length === 0)) continue;
-          const steps = path.length - (r.role === 'roaming_bandit' ? 100 : 0);
-          if (steps < bestSteps) {
-            bestSteps = steps;
-            best = r;
-            bestPath = path;
+        const radius = this.sim.getPatrolRadiusForSettlement(town);
+        const townP = this.sim.provById.get(town.anchor_id);
+        const uP = this.sim.provById.get(u.provId);
+        const conn = typeof this.sim.getDryConnectivity === 'function' ? this.sim.getDryConnectivity() : null;
+        const compArr = conn ? (u.chariot ? conn.chariotId : conn.footId) : null;
+        const townComp = compArr && town.anchor_id < compArr.length ? compArr[town.anchor_id] : -1;
+        const uComp = compArr && u.provId < compArr.length ? compArr[u.provId] : -1;
+        const maxZonePx = radius * 68 + 90;
+        const maxVisPx = 4 * 68 + 90;
+        let hasNearbyCandidate = false;
+        if (townP || uP) {
+          for (const c of candidates) {
+            if (compArr && c.provId < compArr.length) {
+              const cComp = compArr[c.provId];
+              if (cComp >= 0 && ((townComp >= 0 && cComp !== townComp) && (uComp >= 0 && cComp !== uComp))) continue;
+            }
+            const cP = this.sim.provById.get(c.provId);
+            if (!cP) continue;
+            if (townP && Math.hypot(cP.centroid_px[0] - townP.centroid_px[0], cP.centroid_px[1] - townP.centroid_px[1]) <= maxZonePx) {
+              hasNearbyCandidate = true;
+              break;
+            }
+            if (uP && Math.hypot(cP.centroid_px[0] - uP.centroid_px[0], cP.centroid_px[1] - uP.centroid_px[1]) <= maxVisPx) {
+              hasNearbyCandidate = true;
+              break;
+            }
           }
         }
-        if (best) {
-          u.pursuitTargetId = best.id;
-          u.path = bestPath || [];
-          this._updateActorFacing(u);
-        } else if (u.pursuitTargetId) {
+        if (!hasNearbyCandidate) {
+          if (u.pursuitTargetId || u.retreatingToAnchor) {
+            u.pursuitTargetId = null;
+            u.retreatingToAnchor = null;
+            this._assignNextPatrolPath(u);
+          }
+          continue;
+        }
+
+        const townZone = this._getSettlementPatrolZone(town, u.faction, radius, { avoidForeign: true });
+        const { outnumberedThreat, bestInterceptTarget } = this._assessPatrolThreats(
+          u, town, townZone, 4, candidates, { preferRoamingBandit: true, clusterCache }
+        );
+
+        if (outnumberedThreat) {
           u.pursuitTargetId = null;
+          u.retreatingToAnchor = town.anchor_id;
+          this._raiseTownBeaconAlert(town, outnumberedThreat, townZone);
+          if (u.provId !== town.anchor_id) {
+            const foreign = this._getForeignTerritoryTilesForPatrol(u.faction);
+            const retPath = this.findPathAStar(u.provId, town.anchor_id, Boolean(u.chariot), {
+              preferRoad: true,
+              avoidTiles: foreign,
+              strictAvoid: !foreign.has(u.provId),
+            });
+            if (retPath.length > 0) {
+              u.path = retPath;
+              this._updateActorFacing(u);
+            }
+          } else {
+            u.path = [];
+          }
+          continue;
+        }
+
+        // 若本城已举烽且强敌逼近城郊(<=8格)，同城其他分队立即收拢回防城门合兵
+        const beacon = this._getTownBeaconAlert(town.id);
+        if (beacon && beacon.nearCity) {
+          u.pursuitTargetId = null;
+          u.retreatingToAnchor = town.anchor_id;
+          if (u.provId !== town.anchor_id) {
+            const foreign = this._getForeignTerritoryTilesForPatrol(u.faction);
+            const retPath = this.findPathAStar(u.provId, town.anchor_id, Boolean(u.chariot), {
+              preferRoad: true,
+              avoidTiles: foreign,
+              strictAvoid: !foreign.has(u.provId),
+              maxExpand: 1200,
+            });
+            if (retPath.length > 0) {
+              u.path = retPath;
+              this._updateActorFacing(u);
+            }
+          } else {
+            u.path = [];
+          }
+          continue;
+        }
+
+        if (bestInterceptTarget && bestInterceptTarget.actor.role !== 'player_army') {
+          u.retreatingToAnchor = null;
+          u.pursuitTargetId = bestInterceptTarget.actor.id;
+          u.path = bestInterceptTarget.path || [];
+          this._updateActorFacing(u);
+        } else if (u.pursuitTargetId || u.retreatingToAnchor) {
+          u.pursuitTargetId = null;
+          u.retreatingToAnchor = null;
           this._assignNextPatrolPath(u);
         }
+      }
+    }
+
+    launchQuwoRaidOnYi(opts = {}) {
+      const js = this.sim.ensureJinStrifeState?.();
+      const quwo = this.sim.settlementById.get('town_quwo');
+      const yi = this.sim.settlementById.get('cap_yi');
+      if (!js || js.outcome !== 'ongoing') return null;
+      if (!quwo || quwo.is_reserved_slot || quwo.owner !== 'quwo') return null;
+      if (!yi || yi.is_reserved_slot || yi.owner !== 'jin_yi') return null;
+      if (this.actors.some((a) => a.role === 'jin_strife_quwo' && (a.hp ?? 0) > 0)) return null;
+
+      const route = this.findPathAStar(quwo.anchor_id, yi.anchor_id, false, { preferRoad: true, maxExpand: 1600 });
+      if (!route || route.length === 0) return null;
+      const levy = this.sim.getSettlementLevyPool ? this.sim.getSettlementLevyPool(quwo) : 600;
+      const hp = Math.max(90, Math.min(260, Math.round(levy * 0.24)));
+      const seq = (this._jinStrifeSeq = (this._jinStrifeSeq || 0) + 1);
+      const unit = {
+        id: `jin_strife_quwo_${seq}`,
+        name: opts.name || '曲沃伐翼精锐',
+        faction: 'quwo',
+        role: 'jin_strife_quwo',
+        sourceSettlementId: 'town_quwo',
+        homeSettlementId: 'town_quwo',
+        targetSettlementId: 'cap_yi',
+        strifeState: 'advancing',
+        siegeDays: 0,
+        reliefSummoned: false,
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        provId: quwo.anchor_id,
+        hp,
+        maxHp: hp,
+        morale: 90,
+        chariot: false,
+        facing: 1,
+        path: route,
+        pathIdx: 0,
+        moveProg: 0,
+        speed: 1.05,
+      };
+      this.actors.push(unit);
+      js.lastQuwoRaidYear = this.sim.year || 1;
+      if (!opts.quiet) {
+        this.sim.pushEvent(`【曲沃伐翼】${unit.name}（约 ${hp} 人）自曲沃邑沿官道北上进逼翼城！`);
+      }
+      return unit;
+    }
+
+    launchZhouGuoReliefForYi(opts = {}) {
+      const js = this.sim.ensureJinStrifeState?.();
+      const yi = this.sim.settlementById.get('cap_yi');
+      if (!js || !yi || yi.is_reserved_slot || yi.owner !== 'jin_yi') return null;
+      if (this.actors.some((a) => a.role === 'jin_strife_relief' && (a.hp ?? 0) > 0)) return null;
+
+      const guo = this.sim.settlementById.get('town_guo');
+      const luoyi = this.sim.settlementById.get('cap_luoyi');
+      const origin = (guo && !guo.is_reserved_slot && guo.owner === 'state_guo')
+        ? guo
+        : ((luoyi && !luoyi.is_reserved_slot && luoyi.owner === 'state_zhou') ? luoyi : null);
+      if (!origin) return null;
+
+      const route = this.findPathAStar(origin.anchor_id, yi.anchor_id, false, { preferRoad: true, maxExpand: 2200 });
+      if (!route || route.length === 0) return null;
+      const authFactor = Math.max(0.55, Math.min(1.15, ((js.zhouAuthority ?? 80) / 80)));
+      const hp = Math.max(85, Math.min(190, Math.round(145 * authFactor)));
+      const seq = (this._jinStrifeSeq = (this._jinStrifeSeq || 0) + 1);
+      const isGuo = origin.id === 'town_guo';
+      const unit = {
+        id: `jin_strife_relief_${seq}`,
+        name: opts.name || (isGuo ? '王命虢公勤王军' : '周王室北援军'),
+        faction: isGuo ? 'state_guo' : 'state_zhou',
+        role: 'jin_strife_relief',
+        sourceSettlementId: origin.id,
+        homeSettlementId: origin.id,
+        targetSettlementId: 'cap_yi',
+        strifeState: 'advancing',
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        provId: origin.anchor_id,
+        hp,
+        maxHp: hp,
+        morale: 88,
+        chariot: true,
+        facing: -1,
+        path: route,
+        pathIdx: 0,
+        moveProg: 0,
+        speed: 1.15,
+      };
+      this.actors.push(unit);
+      js.lastReliefYear = this.sim.year || 1;
+      if (!opts.quiet) {
+        this.sim.pushEvent(`【王命勤王】翼城告急，${unit.name}（约 ${hp} 人）自${origin.name}星夜北上驰援大宗！`);
+      }
+      return unit;
+    }
+
+    _stepJinStrifeCampaignAI() {
+      if (this.sim.phase !== 'playing' || this.sim.floodActive) return;
+      const js = this.sim.ensureJinStrifeState?.();
+      if (!js || js.outcome !== 'ongoing') return;
+
+      const yi = this.sim.settlementById.get('cap_yi');
+      const quwo = this.sim.settlementById.get('town_quwo');
+      const yearBce = this.sim.getHistoricalYearBce ? this.sim.getHistoricalYearBce(this.sim.year) : (730 - ((this.sim.year || 1) - 1));
+
+      // 1. 推进活跃的曲沃伐翼军与王师/虢援勤王军
+      const strifeUnits = this.actors.filter((a) => (a.role === 'jin_strife_quwo' || a.role === 'jin_strife_relief') && (a.hp ?? 0) > 0);
+      for (const u of strifeUnits) {
+        if (this.isActorInCombat(u.id)) continue;
+        if (u.strifeState === 'returning') {
+          if (Array.isArray(u.path) && u.pathIdx < u.path.length) {
+            u.moveProg = (u.moveProg || 0) + (u.speed || 1.0);
+            while (u.moveProg >= 1 && u.pathIdx < u.path.length) {
+              u.moveProg -= 1;
+              u.provId = u.path[u.pathIdx++];
+            }
+          }
+          if (!u.path || u.pathIdx >= u.path.length || u.provId === this.sim.settlementById.get(u.homeSettlementId)?.anchor_id) {
+            u.hp = 0;
+          }
+          continue;
+        }
+
+        // advancing
+        if (Array.isArray(u.path) && u.pathIdx < u.path.length) {
+          u.moveProg = (u.moveProg || 0) + (u.speed || 1.0);
+          while (u.moveProg >= 1 && u.pathIdx < u.path.length) {
+            u.moveProg -= 1;
+            u.provId = u.path[u.pathIdx++];
+          }
+          continue;
+        }
+
+        // 已抵达翼城
+        if (!yi || yi.owner !== 'jin_yi') {
+          u.hp = 0;
+          continue;
+        }
+
+        if (u.role === 'jin_strife_relief') {
+          const quwoSieger = this.actors.find((a) => a.role === 'jin_strife_quwo' && (a.hp ?? 0) > 0 && a.strifeState !== 'returning');
+          if (quwoSieger) {
+            quwoSieger.hp = Math.max(15, Math.round(quwoSieger.hp * 0.65));
+            quwoSieger.strifeState = 'returning';
+            quwoSieger.path = this.findPathAStar(quwoSieger.provId, quwo?.anchor_id || quwoSieger.provId, false, { preferRoad: true, maxExpand: 1600 }) || [];
+            quwoSieger.pathIdx = 0;
+            this.sim.pushEvent(`【王师解围】${u.name}抵达翼城，逼退曲沃攻城之师！`);
+            if (quwoSieger.siegeDays >= 5) {
+              const res = this.sim.recordJinStrifeRestoration({ reason: '翼曲拉锯战乱流散' });
+              if (res?.ok && res.lostHh > 0) {
+                this.sim.pushEvent(`【旧贵复立】翼城经此一役再损 ${res.lostHh} 户（现存 ${res.afterHh} 户），宗室动荡升至 ${res.turmoilLevel} 层。`);
+              }
+            }
+          }
+          u.strifeState = 'returning';
+          const home = this.sim.settlementById.get(u.homeSettlementId);
+          u.path = home ? (this.findPathAStar(u.provId, home.anchor_id, false, { preferRoad: true, maxExpand: 2000 }) || []) : [];
+          u.pathIdx = 0;
+          continue;
+        }
+
+        // u.role === 'jin_strife_quwo' 在翼城城下攻城
+        u.siegeDays = (u.siegeDays || 0) + 1;
+
+        // 检查玩家是否派军在翼城附近协防援翼
+        const yiProv = this.sim.provById.get(yi.anchor_id);
+        const playerAllyNear = yiProv && this.sim.getSettlementRelScore('cap_yi') >= 0 && this.actors.some((pa) => {
+          if (pa.faction !== 'player' || (pa.hp ?? 0) < 35) return false;
+          const pp = this.sim.provById.get(pa.provId);
+          if (!pp) return false;
+          return Math.hypot((pp.cx || 0) - (yiProv.cx || 0), (pp.cy || 0) - (yiProv.cy || 0)) <= 75;
+        });
+        if (playerAllyNear) {
+          js.playerAidedYi = (js.playerAidedYi || 0) + 25;
+          this.sim.adjustSettlementRelScore('cap_yi', 20);
+          this.sim.adjustSettlementRelScore('town_quwo', -15);
+          u.strifeState = 'returning';
+          u.path = quwo ? (this.findPathAStar(u.provId, quwo.anchor_id, false, { preferRoad: true, maxExpand: 1600 }) || []) : [];
+          u.pathIdx = 0;
+          this.sim.pushEvent('【我军援翼】我宗劲旅驰援翼城逼退曲沃攻势，翼城免于失血（翼城好感 +20）！');
+          continue;
+        }
+
+        // 第一层阻尼：第 5 天触发王师/虢援勤王
+        if (u.siegeDays >= 5 && !u.reliefSummoned && yearBce > 679 && (js.zhouAuthority ?? 0) >= 25) {
+          u.reliefSummoned = true;
+          this.launchZhouGuoReliefForYi();
+        }
+
+        // 第 14 天尚未被解围 -> 结算破城或旧贵复立
+        if (u.siegeDays >= 14) {
+          const canFinalizeUnify = yearBce <= 681 || (js.zhouAuthority ?? 0) < 25 || (yi.households || 0) <= 1800;
+          if (canFinalizeUnify && quwo && quwo.owner === 'quwo') {
+            yi.owner = 'quwo';
+            yi.subType = 'city';
+            js.outcome = 'quwo_unified';
+            if (!js.quwoLegitimized) {
+              for (const id of ['cap_luoyi', 'town_guo', 'town_yu', 'town_huo']) {
+                if (this.sim.settlementById.has(id)) this.sim.adjustSettlementRelScore(id, -10);
+              }
+              this.sim.pushEvent('【曲沃破翼 · 小宗犯上】周室无力北顾，曲沃精锐攻克翼城！未受王命而并大宗，震动姬姓诸侯！');
+            } else {
+              this.sim.pushEvent('【曲沃代翼】曲沃武公克翼并承晋国正朔，翼曲归于一统！');
+            }
+            this.sim.dirtyTerritory = true;
+            u.hp = 0;
+          } else {
+            const res = this.sim.recordJinStrifeRestoration({ reason: '曲沃攻翼 · 晋人复立流散' });
+            this.sim.pushEvent(`【晋人复立】曲沃重创翼城，然晋国旧贵不服复立新君！翼城失血 ${res?.lostHh || 0} 户（现存 ${res?.afterHh || yi.households} 户），曲沃军力竭退归休整。`);
+            u.strifeState = 'returning';
+            u.path = quwo ? (this.findPathAStar(u.provId, quwo.anchor_id, false, { preferRoad: true, maxExpand: 1600 }) || []) : [];
+            u.pathIdx = 0;
+          }
+        }
+      }
+
+      // 清理阵亡/返程完毕的算子
+      if (strifeUnits.some((u) => (u.hp ?? 0) <= 0)) {
+        this.actors = this.actors.filter((a) => !((a.role === 'jin_strife_quwo' || a.role === 'jin_strife_relief') && (a.hp ?? 0) <= 0));
+      }
+
+      // 2. 周期触发曲沃伐翼（每 5 年春季一次，若翼曲皆在且无活跃战事）
+      if (
+        yi && yi.owner === 'jin_yi'
+        && quwo && quwo.owner === 'quwo'
+        && (this.sim.year || 1) >= 4
+        && this.sim.seasonIndex === 0
+        && this.sim.day === 12
+        && ((this.sim.year || 1) - (js.lastQuwoRaidYear || 0)) >= 5
+      ) {
+        this.launchQuwoRaidOnYi();
       }
     }
 
@@ -5786,6 +7065,10 @@ window.HedongActors = (() => {
       let fortLabel = '简陋柴篱（守防×1.00）';
       let riskLabel = '';
       let isMajorCity = false;
+      let patrolHp = 0;
+      let baseEmptyHp = 0;
+      let isEmptyTown = false;
+      let patrolActorIds = [];
 
       if (s.id === 'cap_luoyi') {
         baseHp = Math.min(availPool, s.cityDefense);
@@ -5794,64 +7077,67 @@ window.HedongActors = (() => {
         unitKey = 'unit_inf_bronze';
         spriteType = unitKey;
         name = '洛邑王城禁卫';
-        fortLabel = '天子王城双郭（守防×1.75）';
+        fortLabel = '王畿双郭（守防×1.75）';
         isMajorCity = true;
-      } else if (this.sim.isOriginalMajorCapital(s)) {
-        baseHp = Math.min(availPool, 85);
-        morale = 90;
-        fortMult = 1.45;
-        unitKey = this.sim.keyIndex?.unit_chariot_town ? 'unit_chariot_town' : 'unit_militia_wood';
-        spriteType = 'unit_chariot';
-        chariot = true;
-        name = '解邑国都亲卫战车与重步';
-        fortLabel = '双重郭城（守防×1.45）';
-        riskLabel = '⚠ 极高风险：T5 普通城亲卫战车与重步 + 双重郭城高防！';
-        isMajorCity = true;
-      } else if (this.sim.isOriginalMajorTown(s)) {
-        baseHp = Math.min(availPool, 48);
-        morale = 78;
-        fortMult = 1.25;
-        unitKey = this.sim.keyIndex?.unit_guard_iron
-          ? 'unit_guard_iron'
-          : (this.sim.keyIndex?.unit_inf_bronze ? 'unit_inf_bronze' : 'unit_militia_wood');
-        spriteType = 'unit_inf_bronze';
-        name = '曲沃重镇精锐守军';
-        fortLabel = '夯土城垣（守防×1.25）';
-        riskLabel = '⚠ 极高风险：T4 重镇精锐守军 + 夯土城防！';
-        isMajorCity = true;
-      } else if ((s.tier || 1) >= 6 || s.hierarchy === 'capital') {
-        baseHp = Math.max(80, Math.min(availPool, 145));
-        morale = 92;
-        fortMult = 1.65;
-        unitKey = this.sim.keyIndex?.unit_chariot_town ? 'unit_chariot_town' : 'unit_inf_bronze';
-        spriteType = 'unit_chariot';
-        chariot = true;
-        name = `${s.name}国都虎贲战车`;
-        fortLabel = '诸侯王城重郭（守防×1.65）';
-        riskLabel = '⚠ 极高风险：T6 诸侯国都虎贲战车重兵 + 重郭高防！';
-        isMajorCity = true;
-      } else if ((s.tier || 1) >= 4) {
-        const tier = this.sim.getSettlementTierSpec(s.tier);
-        const tierCap = (s.tier || 1) >= 5 ? 95 : 60;
-        baseHp = Math.max(4, Math.min(availPool, tierCap, Math.round(popCap * 0.85)));
-        morale = s.tier >= 5 ? 80 : 72;
-        fortMult = tier.fortMult;
-        unitKey = 'unit_inf_bronze';
-        spriteType = 'unit_inf_bronze';
-        name = s.name + '城防守军';
-        fortLabel = '夯土城垣（守防×' + fortMult.toFixed(2) + '）';
+      } else if ((s.tier || 1) >= 4 || s.hierarchy === 'capital' || s.hierarchy === 'city' || s.hierarchy === 'town') {
+        const EMPTY_TOWN_GARRISON = 50;
+        const patDef = this._getHomePatrolDefenseState(s);
+        baseEmptyHp = EMPTY_TOWN_GARRISON;
+        patrolHp = patDef.liveHp;
+        isEmptyTown = patrolHp <= 0;
+        patrolActorIds = patDef.patrolActors.map((pa) => pa.id);
+        baseHp = EMPTY_TOWN_GARRISON + patrolHp;
+        const tierSpec = this.sim.getSettlementTierSpec(s.tier);
+        const hasChariotPatrol = patDef.patrolActors.some((pa) => Boolean(pa.chariot));
+        isMajorCity = Boolean((s.tier || 1) >= 5 || s.hierarchy === 'capital' || s.hierarchy === 'city' || this.sim.isOriginalMajorCapital(s) || this.sim.isOriginalMajorTown(s));
+        if ((s.tier || 1) >= 6 || s.hierarchy === 'capital') {
+          morale = isEmptyTown ? 78 : 92;
+          fortMult = 1.65;
+          unitKey = (hasChariotPatrol && this.sim.keyIndex?.unit_chariot_town) ? 'unit_chariot_town' : 'unit_inf_bronze';
+          spriteType = hasChariotPatrol ? 'unit_chariot' : 'unit_inf_bronze';
+          chariot = hasChariotPatrol;
+          name = isEmptyTown ? `${s.name}空城守卒` : `${s.name}城卒与巡卫宗军`;
+          fortLabel = '诸侯国都重郭（守防×1.65）';
+          riskLabel = isEmptyTown
+            ? `⚠ 诸侯国都空城：巡防未在防区，仅余 50 城卒凭重郭固守！`
+            : `⚠ 极高风险：50 城卒 + 在防巡卫 ${patrolHp} 人 + 诸侯重郭高防！`;
+        } else if ((s.tier || 1) >= 5 || s.hierarchy === 'city' || this.sim.isOriginalMajorCapital(s) || this.sim.isOriginalMajorTown(s)) {
+          morale = isEmptyTown ? 72 : 85;
+          fortMult = this.sim.isOriginalMajorCapital(s) ? 1.45 : tierSpec.fortMult;
+          unitKey = (hasChariotPatrol && this.sim.keyIndex?.unit_chariot_town) ? 'unit_chariot_town' : 'unit_inf_bronze';
+          spriteType = hasChariotPatrol ? 'unit_chariot' : 'unit_inf_bronze';
+          chariot = hasChariotPatrol;
+          name = isEmptyTown ? `${s.name}空城守卒` : `${s.name}城卒与巡防军`;
+          fortLabel = this.sim.isOriginalMajorCapital(s) ? '双重郭城（守防×1.45）' : `大城重垣（守防×${fortMult.toFixed(2)}）`;
+          riskLabel = isEmptyTown
+            ? `⚠ T5 大城空城：巡卫不在城内，仅余 50 城卒凭垣固守！`
+            : `⚠ 极高风险：T5 大城 50 城卒 + 在防巡卫 ${patrolHp} 人！`;
+        } else {
+          morale = isEmptyTown ? 64 : 74;
+          fortMult = tierSpec.fortMult;
+          unitKey = 'unit_inf_bronze';
+          spriteType = 'unit_inf_bronze';
+          name = isEmptyTown ? `${s.name}空城守卒` : `${s.name}城卒与巡卫`;
+          fortLabel = `夯土城垣（守防×${fortMult.toFixed(2)}）`;
+          riskLabel = isEmptyTown
+            ? `空城守备：巡防未在城内（仅 50 城卒）`
+            : `邦邑守备：50 城卒 + 在防巡卫 ${patrolHp} 人`;
+        }
+        const softWatchHp = Math.max(2, Math.round(EMPTY_TOWN_GARRISON * (1 - debuff)));
+        const expectedHp = softWatchHp + patrolHp;
+        return { baseHp, expectedHp, morale, fortMult, unitKey, spriteType, chariot, name, fortLabel, riskLabel, isMajorCity, patrolHp, baseEmptyHp, isEmptyTown, patrolActorIds };
       } else if ((s.tier || 1) >= 3) {
         baseHp = Math.max(4, Math.min(availPool, Math.round(popCap * 0.85)));
         morale = 64;
         fortMult = 1.15;
-        name = `${s.name}坞堡健卒`;
-        fortLabel = '豪强坞壁（守防×1.15）';
+        name = `${s.name}大鄙健卒`;
+        fortLabel = '垒壁高壕（守防×1.15）';
       } else if (s.tier >= 2 || s.kind === 'bandit') {
         baseHp = Math.max(3, Math.min(availPool, Math.round(popCap * 0.85)));
         morale = 55;
         fortMult = 1.08;
         name = `${s.name}守寨乡勇`;
-        fortLabel = '坞寨木栅（守防×1.08）';
+        fortLabel = '鄙寨木栅（守防×1.08）';
       }
 
       let expectedHp = Math.max(2, Math.min(availPool, Math.round(baseHp * (1 - debuff))));
@@ -5860,7 +7146,7 @@ window.HedongActors = (() => {
       } else if (rallyVillageMilitia && (s.tier || 1) === 1 && s.hierarchy === 'village') {
         expectedHp = Math.round(Math.max(0, popCap - deployedOut) * (1 - debuff));
       }
-      return { baseHp, expectedHp, morale, fortMult, unitKey, spriteType, chariot, name, fortLabel, riskLabel, isMajorCity };
+      return { baseHp, expectedHp, morale, fortMult, unitKey, spriteType, chariot, name, fortLabel, riskLabel, isMajorCity, patrolHp, baseEmptyHp, isEmptyTown, patrolActorIds };
     }
 
     /**
@@ -5986,7 +7272,7 @@ window.HedongActors = (() => {
       if (
         !s || s.is_reserved_slot || s.owner === 'player' || isPlayerBanditHome
       ) {
-        return { ok: false, targetAllowed: false, hasArmy: false, isMajorCity: false, msg: '仅可向非己方在籍城邑、重镇、坞堡或山寨发起进攻。' };
+        return { ok: false, targetAllowed: false, hasArmy: false, isMajorCity: false, msg: '仅可向非己方在籍城邑、大鄙或山寨发起进攻。' };
       }
       if (this.sim.getAllianceTruceDays(s) > 0) {
         return { ok: false, targetAllowed: false, hasArmy: false, msg: '互不侵犯条约有效，无法进攻盟友。' };
@@ -6217,7 +7503,7 @@ window.HedongActors = (() => {
     isCampaignTarget(s, continuing = false, sponsor = null) {
       return Boolean(this.sim.phase === 'playing' && this.sim.isDiplomaticNpc(s)
         && (continuing || (s.households || 0) > 0)
-        && !this.sim.isPlayerNominal(s)
+        && s.owner !== 'companion' && !this.sim.isPlayerNominal(s)
         && !this.sim.getRoyalCapitalAttackBlock(s) && this.sim.getAllianceTruceDays(s) <= 0
         && (continuing || sponsor || s.discoveredByPlayer || this.sim.isExplored(s.anchor_id)));
     }
@@ -7105,7 +8391,7 @@ window.HedongActors = (() => {
         return { ok: false, fullCap: true, loyalty: curLoy, levyCount, room: 0, actualGain: 0, maxCap, deployed, archerUnlocked, archerCount: 0, frontCount: 0, woodCost: 0, wealthCost: 0, msg: `【${s.name}】在外协军已达本邑人口兵力上限（${deployed}/${maxCap} 人，按户数与聚落等阶），无法继续增编。` };
       }
       if (reqArchers > 0 && !archerUnlocked) {
-        return { ok: false, archerLocked: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `【${s.name}】须升至 T3 豪强坞堡方可编练弓箭手。` };
+        return { ok: false, archerLocked: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `【${s.name}】须升至 T3 垒壁大鄙方可编练弓箭手。` };
       }
       if (reqArchers > 0 && ((this.sim.resources.wood || 0) < woodCost || (this.sim.resources.wealth || 0) < wealthCost)) {
         return { ok: false, archerResShort: true, fullCap: false, loyalty: curLoy, levyCount, room, actualGain, maxCap, deployed, archerUnlocked, archerCount: reqArchers, frontCount, woodCost, wealthCost, msg: `主邑资财不足，编练 ${reqArchers} 名弓箭手需 ${woodCost} 木石、${wealthCost} 财。` };
@@ -7684,7 +8970,100 @@ window.HedongActors = (() => {
         faction: war.attacker, sourceSettlementId: origin.id, provId: origin.anchor_id, hp, maxHp: hp,
         unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', morale: 88, maxMorale: 100,
         archerCount: Math.floor(hp * 0.18), facing: 1, path: [], stepProgress: 0 });
+      war.armyIds = [war.armyId];
       return true;
+    }
+
+    dispatchHistoricalTwoArmies(war, origin) {
+      const avail = Math.max(0, this.sim.getSettlementMaxArmyCap(origin) - this.getDeployedMenForSettlement(origin.id));
+      const stock = this.sim.ensureSettlementStock(origin);
+      if (avail < 120 || (stock.grain || 0) < 160) {
+        return this.dispatchHistoricalArmy(war, origin);
+      }
+      const totalHp = Math.min(avail, 260);
+      const upperHp = Math.round(totalHp * 0.55);
+      const lowerHp = Math.max(40, totalHp - upperHp);
+      const ration = Math.ceil((upperHp + lowerHp) * 0.6);
+      if ((stock.grain || 0) < ration) {
+        return this.dispatchHistoricalArmy(war, origin);
+      }
+      stock.grain -= ration;
+      const upperId = war.armyId;
+      const lowerId = `${war.armyId}_lower`;
+      const targets = war.targets || [];
+      this.actors.push(
+        {
+          id: upperId, historicalWarId: war.id, name: '晋上军（公亲将）', role: 'historical_army',
+          faction: war.attacker, sourceSettlementId: origin.id, provId: origin.anchor_id,
+          hp: upperHp, maxHp: upperHp, unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+          morale: 90, maxMorale: 100, archerCount: Math.floor(upperHp * 0.18),
+          assignedTargetId: targets[0]?.id || null, facing: 1, path: [], stepProgress: 0,
+        },
+        {
+          id: lowerId, historicalWarId: war.id, name: '晋下军（太子申生将）', role: 'historical_army',
+          faction: war.attacker, sourceSettlementId: origin.id, provId: origin.anchor_id,
+          hp: lowerHp, maxHp: lowerHp, unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+          morale: 88, maxMorale: 100, archerCount: Math.floor(lowerHp * 0.18),
+          assignedTargetId: targets[1]?.id || targets[0]?.id || null, facing: 1, path: [], stepProgress: 0,
+        }
+      );
+      war.armyIds = [upperId, lowerId];
+      return true;
+    }
+
+    dispatchHistoricalAllyArmy(war, allySeat, targetSeat) {
+      if (!war || !allySeat || !targetSeat) return null;
+      const avail = Math.max(0, this.sim.getSettlementMaxArmyCap(allySeat) - this.getDeployedMenForSettlement(allySeat.id));
+      const stock = this.sim.ensureSettlementStock(allySeat);
+      const hp = Math.min(avail, 95);
+      const ration = Math.ceil(hp * 0.6);
+      if (hp < 20 || (stock.grain || 0) < ration) return null;
+      stock.grain -= ration;
+      const id = `hist_ally_${war.id}_${allySeat.id}`;
+      const route = this.findPathAStar(allySeat.anchor_id, targetSeat.anchor_id, false, { maxExpand: 1200 }) || [];
+      const unit = {
+        id,
+        historicalWarId: war.id,
+        historicalAllyTargetId: targetSeat.id,
+        name: `${allySeat.name}援军`,
+        role: 'historical_ally',
+        faction: allySeat.owner,
+        sourceSettlementId: allySeat.id,
+        provId: allySeat.anchor_id,
+        hp,
+        maxHp: hp,
+        unitKey: 'unit_inf_bronze',
+        spriteType: 'unit_inf_bronze',
+        morale: 84,
+        maxMorale: 95,
+        archerCount: Math.floor(hp * 0.15),
+        facing: 1,
+        path: route,
+        stepProgress: 0,
+      };
+      this.actors.push(unit);
+      return unit;
+    }
+
+    _stepHistoricalAllyArmies() {
+      for (const a of this.actors) {
+        if (a.role !== 'historical_ally' || (a.hp || 0) <= 0 || this.isActorInCombat(a.id) || a.deployedInCombatId) continue;
+        const war = this.sim.warLedger?.find(a.historicalWarId);
+        if (!war || war.status !== 'active') {
+          this.finishHistoricalArmy(a, a.sourceSettlementId);
+          continue;
+        }
+        const targetSeat = this.sim.settlementById.get(a.historicalAllyTargetId);
+        if (!targetSeat || targetSeat.is_reserved_slot) continue;
+        if (a.provId === targetSeat.anchor_id) {
+          const combat = this.getCombatAtProv(targetSeat.anchor_id);
+          if (combat && combat.historicalWarId === war.id) {
+            this._joinExistingCombat(combat, a, false);
+          }
+        } else if (!a.path || a.path.length === 0) {
+          a.path = this.findPathAStar(a.provId, targetSeat.anchor_id, false, { maxExpand: 900 }) || [];
+        }
+      }
     }
 
     finishHistoricalArmy(army, originId) {
@@ -7755,6 +9134,13 @@ window.HedongActors = (() => {
       const spec = this._getSiegeGarrisonSpec(targetSettlement);
       const defHp = spec ? spec.expectedHp : 10;
       const defMor = spec ? spec.morale : 45;
+      const attachedPatrols = Array.isArray(spec?.patrolActorIds) && spec.patrolActorIds.length > 0
+        ? spec.patrolActorIds
+          .map((id) => this.actors.find((a) => a.id === id))
+          .filter((a) => a && (a.hp ?? 0) > 0 && !a.deployedInCombatId && !this.isActorInCombat(a.id))
+        : [];
+      const attachedHp = attachedPatrols.reduce((sum, a) => sum + Math.max(0, Math.round(a.hp || 0)), 0);
+      const watchHp = attachedHp > 0 ? Math.max(1, defHp - attachedHp) : defHp;
       const garrison = {
         id: `garrison_${targetSettlement.id}_${Date.now().toString(36)}`,
         name: spec ? spec.name : `${targetSettlement.name}守村乡勇`,
@@ -7764,13 +9150,13 @@ window.HedongActors = (() => {
         ownerVillageId: targetSettlement.id,
         unitKey: spec ? spec.unitKey : 'unit_militia_wood',
         spriteType: spec ? spec.spriteType : 'unit_militia_wood',
-        hp: defHp,
-        maxHp: defHp,
-        archerCount: (targetSettlement.tier || 1) >= 3 ? Math.floor(defHp * 0.25) : 0,
+        hp: watchHp,
+        maxHp: watchHp,
+        archerCount: (targetSettlement.tier || 1) >= 3 ? Math.floor(watchHp * 0.25) : 0,
         morale: defMor,
         maxMorale: defMor,
         fortMult: spec ? spec.fortMult : 1.0,
-        chariot: Boolean(spec && spec.chariot),
+        chariot: attachedHp > 0 ? false : Boolean(spec && spec.chariot),
         provId: targetSettlement.anchor_id,
         ambush: false,
         ambushDaysLeft: 0,
@@ -7779,13 +9165,22 @@ window.HedongActors = (() => {
         stepProgress: 0,
       };
       this.actors.push(garrison);
-      return this._startCombat(attacker, garrison, {
+      const started = this._startCombat(attacker, garrison, {
         isVillageAttack: true,
         targetSettlement,
         campaignId,
         surpriseAttack,
         historicalWarId: historical?.warId,
       });
+      if (started && attachedPatrols.length > 0) {
+        const cb = this.getCombatAtProv(targetSettlement.anchor_id);
+        if (cb) {
+          for (const pa of attachedPatrols) {
+            this._joinExistingCombat(cb, pa, false, historical?.warId || null);
+          }
+        }
+      }
+      return started;
     }
 
     resolveProtectorEvent(choice) {
@@ -7989,7 +9384,7 @@ window.HedongActors = (() => {
 
           const combatRow = this.sim.keyIndex[np.combat_terrain_key] || {};
           const spd = Number(combatRow['移速倍率']) || 1.0;
-          const roadMod = np.is_official_road ? 0.72 : 1.0; // 官道优先寻路与加速
+          const roadMod = np.is_official_road ? (options?.preferRoad ? 0.32 : 0.72) : 1.0; // 官道优先寻路与加速
           const avoidPenalty = (avoidTiles && avoidTiles.has(nb.id) && nb.id !== goalId ? 25 : 0)
             + (softAvoidTiles && softAvoidTiles.has(nb.id) && nb.id !== goalId ? 12 : 0);
           const crossCost = (nb.crossing === 'ford' && !isBridged) ? 1.25 : 1.0;
@@ -8031,7 +9426,9 @@ window.HedongActors = (() => {
         const softAvoidTiles = options?.softAvoidTiles || null;
         const strictAvoid = Boolean(options?.strictAvoid);
         const avoidGoalToo = Boolean(options?.avoidGoalToo);
-        const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function';
+        const preferRoad = Boolean(options?.preferRoad);
+        const hasBridgeFn = typeof this.sim.hasBridgeBetween === 'function'
+        && this.sim.builtBridges && Object.keys(this.sim.builtBridges).length > 0;
 
         const conn = this.sim.getDryConnectivity?.();
         if (conn) {
@@ -8176,7 +9573,7 @@ window.HedongActors = (() => {
 
             const combatRow = keyIndex[np.combat_terrain_key] || {};
             const spd = Number(combatRow['移速倍率']) || 1.0;
-            const roadMod = np.is_official_road ? 0.72 : 1.0;
+            const roadMod = np.is_official_road ? (preferRoad ? 0.32 : 0.72) : 1.0;
             const avoidPenalty = (avoidTiles && avoidTiles.has(nid) && nid !== goalId ? 25 : 0)
               + (softAvoidTiles && softAvoidTiles.has(nid) && nid !== goalId ? 12 : 0);
             const crossCost = (nb.crossing === 'ford' && !isBridged) ? 1.25 : 1.0;
@@ -8577,7 +9974,7 @@ window.HedongActors = (() => {
           standbyReason = pick?.hadOutOfStock
             ? '已探明目标对应货物本季存货告罄，待下季补货或请扩展探图路线'
             : (pref === 'cities'
-              ? '存货充足但未探明大城重镇（解邑/曲沃）或无大车通途'
+              ? '存货充足但未探明诸侯大城（解邑/曲沃）或无大车通途'
               : '暂无已探明且车马可达的非敌对商贸目标（请先遣猎户探查周边）');
           break;
         }
@@ -9012,6 +10409,8 @@ window.HedongActors = (() => {
       this.stepBridgeProjectsDay();
       this._stepPatrolGuardAI();
       this._respawnTownPatrolsIfDue();
+      this._stepLevyGrainShortageDaily();
+      this._stepHistoricalAllyArmies();
 
       if (typeof this.sim.stepNomadRaidChecks === 'function') {
         const activeNomads = this.actors.filter((a) => a.role === 'nomad_raider' && (a.hp ?? 0) > 0);
@@ -9044,6 +10443,7 @@ window.HedongActors = (() => {
       this._stepTownPatrolInterceptAI();
       this._stepBanditTownPurge();
       this._stepTownPurgeAI();
+      this._stepJinStrifeCampaignAI();
       this._syncCachedTroopCounts();
 
       this._considerAutonomousCampaign();
@@ -9104,10 +10504,13 @@ window.HedongActors = (() => {
         if ((a.role === 'patrol' || a.role === 'town_purge') && a.pursuitTargetId) {
           const te = this.actors.find((s) => s.id === a.pursuitTargetId && (s.hp ?? 0) > 0 && !this.isActorInCombat(s.id));
           const home = this.sim.settlementById.get(a.sourceSettlementId);
-          if (!te || (te.role === 'roaming_bandit' && home &&
+          const outOfLeash = a.role === 'patrol' && home && !home.is_reserved_slot && te
+            && !this._getSettlementPatrolZone(home, a.faction, this.sim.getPatrolRadiusForSettlement(home)).has(te.provId);
+          if (!te || outOfLeash || (te.role === 'roaming_bandit' && home &&
               (te.banditTruces[this._banditPolity(home)] || 0) > this.sim.totalDays)) {
             a.pursuitTargetId = null;
             if (a.banditPurge) a.path = [];
+            else if (a.role === 'patrol') this._assignNextPatrolPath(a);
           } else if (a.provId !== te.provId && (a.path.length === 0 || a.path[a.path.length - 1] !== te.provId)) {
             const chasePath = this.findPathAStar(a.provId, te.provId, Boolean(a.chariot));
             if (chasePath.length > 0) a.path = chasePath;
@@ -9117,8 +10520,12 @@ window.HedongActors = (() => {
         // 动态追击野外敌军目标（V7.0）
         if (a.role === 'player_army' && a.targetActorId) {
           const te = this.actors.find((s) => s.id === a.targetActorId && (s.hp ?? 0) > 0);
-          if (!te) {
+          const psMain = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
+          const outOfPatrolLeash = a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign' && psMain && te
+            && !this._getSettlementPatrolZone(psMain, 'player', this.sim.getPatrolRadiusForSettlement(psMain)).has(te.provId);
+          if (!te || outOfPatrolLeash) {
             a.targetActorId = null;
+            if (a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') this._assignNextPatrolPath(a);
           } else if (a.provId === te.provId && !this.isActorInCombat(a.id)) {
             const existingHere = this.getCombatAtProv(te.provId);
             if (existingHere) this._joinExistingCombat(existingHere, a, true);
@@ -9162,7 +10569,7 @@ window.HedongActors = (() => {
           const roadMult = curP.is_official_road ? (a.role === 'town_scout' ? 1.50 : 1.35) : 1.0;
           const scoutMult = a.role === 'player_scout'
             ? (a.moveSpeedMult || (a.reconTier === 'hunter' ? 1.15 : 1.35))
-            : ((a.role === 'hunter_scout' || a.role === 'town_scout') ? 1.35 : 1.0);
+            : ((a.role === 'hunter_scout' || a.role === 'town_scout' || a.role === 'companion_scout') ? 1.35 : 1.0);
           const chaseMult = (a.interceptTargetId || a.pursuitTargetId) ? 1.45 : 1.0;
           const moveSpeedMult = Number(this.sim.keyIndex[a.unitKey]?.moveSpeedMult) || 1;
           const rawStep = a.role === 'refugee' ? this._getRefugeeDailyStep(curP) : a.role === 'player_scout'
@@ -9717,8 +11124,46 @@ window.HedongActors = (() => {
           const ps = this.sim.settlementById.get(a.targetSettlementId);
           if (this.sim.isPlayerNominal(ps)) continue;
           if (ps && !ps.is_reserved_slot && ps.owner === 'player' && a.provId === ps.anchor_id) {
-            const playerArmy = this.actors.find((p) => p.faction === 'player' && p.role === 'player_army' && (p.hp ?? 0) > 0 && p.provId === a.provId);
+            const playerArmy = this.actors.find((p) => p.faction === 'player' && p.role === 'player_army' && (p.hp ?? 0) > 0 && p.provId === a.provId && !this.isActorInCombat(p.id) && !p.deployedInCombatId);
             if (!playerArmy) {
+              if ((ps.tier || 1) >= 4 && !this.getCombatAtProv(ps.anchor_id)) {
+                const pSpec = this._getSiegeGarrisonSpec(ps);
+                const patDef = this._getHomePatrolDefenseState(ps);
+                const attachedP = patDef.patrolActors.filter((pa) => !this.isActorInCombat(pa.id) && !pa.deployedInCombatId);
+                const watchHp = Math.max(1, (pSpec?.expectedHp || 50) - attachedP.reduce((sum, x) => sum + Math.max(0, Math.round(x.hp || 0)), 0));
+                const watchDefender = {
+                  id: `town_watch_${ps.id}_${Date.now().toString(36)}`,
+                  name: pSpec?.name || `${ps.name}城卒`,
+                  faction: 'player',
+                  role: 'player_town_defender',
+                  isCityWatch: true,
+                  homeSettlementId: ps.id,
+                  unitKey: pSpec?.unitKey || 'unit_inf_bronze',
+                  spriteType: pSpec?.spriteType || 'unit_inf_bronze',
+                  provId: ps.anchor_id,
+                  hp: watchHp,
+                  maxHp: watchHp,
+                  archerCount: Math.floor(watchHp * 0.25),
+                  morale: pSpec?.morale || 72,
+                  maxMorale: pSpec?.morale || 72,
+                  fortMult: pSpec?.fortMult || 1.38,
+                  chariot: false,
+                  ambush: false,
+                  ambushDaysLeft: 0,
+                  facing: 1,
+                  path: [],
+                  stepProgress: 0,
+                };
+                this.actors.push(watchDefender);
+                const startedWatchCb = this._startCombat(watchDefender, a, { _fromStep: true });
+                if (startedWatchCb && attachedP.length > 0) {
+                  const cbW = this.getCombatAtProv(ps.anchor_id);
+                  if (cbW) {
+                    for (const pa of attachedP) this._joinExistingCombat(cbW, pa, true);
+                  }
+                }
+                continue;
+              }
               const loot = this.sim.fortifySeasonsLeft > 0 ? 25 : 55;
               this.sim.resources.grain = Math.max(0, this.sim.resources.grain - loot);
               this.sim.stability = Math.max(0, this.sim.stability - (this.sim.fortifySeasonsLeft > 0 ? 3 : 8));
@@ -9745,9 +11190,17 @@ window.HedongActors = (() => {
             }
           }
         } else if (a.patrolTargets && a.patrolTargets.length >= 2) {
+          if (a.retreatingToAnchor) continue;
+          if (a.isPatrolGuard && (a.patrolMode || 'patrol') === 'campaign') continue;
+          if (a.role === 'patrol' && a.pursuitTargetId) continue;
           this._assignNextPatrolPath(a);
         }
         }
+      }
+
+      if (this.sim.playerSettlementId) {
+        const curGuard = this.getPatrolGuard();
+        this._syncPatrolGuardStateMirror(curGuard || null);
       }
 
       this._stepCampaign();
@@ -10191,6 +11644,7 @@ window.HedongActors = (() => {
       const cb = this.getCombatById(combatId);
       if (!cb) return { ok: false, msg: '无活跃战局。' };
       if (cb.historicalWarId) return { ok: false, msg: '此战由交战诸侯指挥。' };
+      if (cb.player.faction === 'companion') return { ok: false, msg: '这支盟军由汾中小邑指挥。' };
       if (this._campaignFor(cb.campaignId)?.sponsorId) return { ok: false, msg: '该战局由发兵属邑自行指挥。' };
       const valid = { hold: '扼守险隘', steady: '稳阵交锋', assault: '全军突击' };
       if (!valid[stanceKey]) return { ok: false, msg: '无效阵前姿态。' };
@@ -10205,6 +11659,7 @@ window.HedongActors = (() => {
       const cb = this.getCombatById(combatId);
       if (!cb || !cb.player || !cb.enemy) return { ok: false, msg: '未找到指定战局。' };
       if (cb.historicalWarId) return { ok: false, msg: '此战由交战诸侯指挥。' };
+      if (cb.player.faction === 'companion') return { ok: false, msg: '这支盟军由汾中小邑指挥。' };
       if (this._campaignFor(cb.campaignId)?.sponsorId && !opts.campaignOrder) {
         return { ok: false, msg: '该战局由发兵属邑自行指挥。' };
       }
@@ -10265,7 +11720,10 @@ window.HedongActors = (() => {
 
       const remainingTotal = Math.max(0, Math.round(cb.enemy.hp || 0));
       if (remainingTotal <= 0) {
-        for (const it of fieldEntries) this._removeActor(it.actor.id);
+        for (const it of fieldEntries) {
+          this._recordStandingPatrolLoss(it.actor);
+          this._removeActor(it.actor.id);
+        }
         return;
       }
 
@@ -10273,6 +11731,7 @@ window.HedongActors = (() => {
         this._formationStats(cb, 'enemy');
         for (const { actor, unit } of fieldEntries) {
           if (!unit.liveHp) {
+            this._recordStandingPatrolLoss(actor);
             this._removeActor(actor.id);
             continue;
           }
@@ -10303,6 +11762,7 @@ window.HedongActors = (() => {
       fieldEntries.forEach((it, idx) => {
         const sh = shares[idx];
         if (sh <= 0) {
+          this._recordStandingPatrolLoss(it.actor);
           this._removeActor(it.actor.id);
         } else {
           it.actor.hp = sh;
@@ -10366,6 +11826,10 @@ window.HedongActors = (() => {
         for (const unit of units) {
           const actor = this.actors.find((a) => a.id === unit.id);
           if (!actor) continue;
+          if (actor.isCityWatch) {
+            this._removeActor(actor.id);
+            continue;
+          }
           if (!unit.liveHp) {
             if (actor.isPatrolGuard) this.sim.labor.patrol = 0;
             this._removeActor(actor.id);
@@ -10387,6 +11851,10 @@ window.HedongActors = (() => {
       if (units.length === 1) {
         const primary = this.actors.find((a) => a.id === units[0].id);
         if (primary) {
+          if (primary.isCityWatch) {
+            this._removeActor(primary.id);
+            return;
+          }
           primary.hp = Math.max(1, cb.player.hp);
           primary.maxHp = Math.max(primary.hp, units[0].origMaxHp || primary.hp);
           primary.morale = Math.max(15, cb.player.morale);
@@ -10413,6 +11881,10 @@ window.HedongActors = (() => {
       units.forEach((u, idx) => {
         const actor = this.actors.find((a) => a.id === u.id);
         if (!actor) return;
+        if (actor.isCityWatch) {
+          this._removeActor(actor.id);
+          return;
+        }
         const sh = shares[idx];
         if (sh <= 0) {
           if (actor.isPatrolGuard && this.sim.labor) this.sim.labor.patrol = 0;

@@ -195,10 +195,10 @@ function test1PatrolLaborDecoupling() {
   const fc = sim.forecastSeason();
   assert.strictEqual(fc.patrolGrainCost, Math.round(12 * 1.2), 'standing patrol consumes 1.2 grain/soldier/season');
 
-  // Stability equilibrium bonus (+6 per 10% -> 12% -> +7)
+  // Stability equilibrium bonus (100 hh cap=15, 12/15 -> round(12/15 * 12) = +10)
   const eq = sim.computeStabilityEquilibrium();
-  assert.strictEqual(eq.patrolBonus, 7, '12/100 patrol yields +7 homeland stability bonus');
-  console.log('[PASS] T1 V7.2 Patrol labor decoupling (12 patrol, cap=43, eff=100%, grainCost=14)');
+  assert.strictEqual(eq.patrolBonus, 10, '12/15 patrol yields +10 homeland stability bonus');
+  console.log('[PASS] T1 V7.2 Patrol labor decoupling (12/15 patrol, cap=43, eff=100%, grainCost=14)');
 }
 
 function test2IncrementalBatchLevyAndSeparateDisband() {
@@ -245,7 +245,7 @@ function test2IncrementalBatchLevyAndSeparateDisband() {
   // Top bar and UI button checks
   ctrl.refreshAll();
   assert.strictEqual(els.get('res-army-patrol').hidden, false, 'Top plaque shows patrol span at T4');
-  assert.strictEqual(String(els.get('res-army-patrol-count').textContent), '12', 'Top plaque patrol count is 12');
+  assert.strictEqual(String(els.get('res-army-patrol-count').textContent), '12/15', 'Top plaque patrol count is 12/15');
   assert.strictEqual(els.get('res-army-levy').textContent, '征兵 43/43', 'Top plaque levy text is 征兵 43/43');
   assert.strictEqual(els.get('act-disband-levy').hidden, false, 'Secondary disband button visible when levy > 0');
 
@@ -433,7 +433,7 @@ function test7CombatPatrolLossAndDisbandReleasesLeader() {
   const { sim, actorsMgr } = ctrl;
   const ps = sim.settlementById.get(sim.playerSettlementId);
   ps.tier = 4;
-  sim.households.core = 60;
+  sim.households.core = 80;
   sim.reconcileHouseholdsAndLabor();
 
   sim.adjustLabor('patrol', 12);

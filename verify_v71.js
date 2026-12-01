@@ -165,9 +165,9 @@ function test1StabilityEquilibriumPostsOverflowAndPolicies() {
   // base 65 + admin 12 + tier1(0) + live 6 + tax 6 + kin(24/30>=0.6 -> 5) + ext(0.20<=0.35 -> 0) + posts(14) + patrol(0) = 108 -> clamp 100
   assert.strictEqual(eq.equilibrium, 100, `equilibrium matches expected sum (${eq.equilibrium})`);
 
-  // Test tier friction + regression when stability > eq
+  // Test tier friction + empty town (-8) regression when stability > eq
   const ps = sim.settlementById.get(sim.playerSettlementId);
-  ps.tier = 4; // -14
+  ps.tier = 4; // -18
   sim.lord.admin = 0; // +0
   sim.taxRate = 0.25; // +0
   sim.households.core = 30; // +5 kin
@@ -177,8 +177,8 @@ function test1StabilityEquilibriumPostsOverflowAndPolicies() {
   sim.setVillagePost('tianjun', false);
   sim.reconcileHouseholdsAndLabor();
   const eq2 = sim.computeStabilityEquilibrium();
-  // 65 + 0 - 14 + 6 + 0 + 5 = 62
-  assert.strictEqual(eq2.equilibrium, 62, `T4 equilibrium = 62 (got ${eq2.equilibrium})`);
+  // 65 + 0 - 18 + 6 + 0 + 5 - 8(empty town) = 50
+  assert.strictEqual(eq2.equilibrium, 50, `T4 empty-town equilibrium = 50 (got ${eq2.equilibrium})`);
 
   sim.stability = 82; // 20 excess -> -1.4 regression before other modifiers
   const fBonus = sim.forecastSeason();
@@ -243,23 +243,24 @@ function test2TownPatrolGuardAndAI() {
   sim.households.serf = 0;
   sim.reconcileHouseholdsAndLabor();
 
-  // Recruit 24 men = 40% of 60 hh -> +24 stability equilibrium (capped at +24)
+  // Recruit up to cap (60 hh -> cap 9) -> +12 stability equilibrium (capped at +12)
   const rRec = actorsMgr.recruitOrUpdatePatrolGuard(24);
   assert.strictEqual(rRec.ok, true, 'Patrol guard recruited at T4');
+  assert.strictEqual(rRec.army.hp, 9, '60 hh patrol guard clamped at 15% cap (9 men)');
   const eqPatrol = sim.computeStabilityEquilibrium();
-  assert.strictEqual(eqPatrol.patrolBonus, 24, `40% patrol provides max +24 stability eq (got ${eqPatrol.patrolBonus})`);
+  assert.strictEqual(eqPatrol.patrolBonus, 12, `Full cap patrol provides max +12 stability eq (got ${eqPatrol.patrolBonus})`);
 
-  // Switch to campaign -> pauses homeland patrolBonus
+  // Switch to campaign -> empty town leaves main city at -8 stability
   const rCamp = actorsMgr.setPatrolGuardMode('campaign', 'cmd_1');
   assert.strictEqual(rCamp.ok, true, 'Switch patrol guard to campaign');
-  assert.strictEqual(sim.computeStabilityEquilibrium().patrolBonus, 0, 'campaign mode pauses homeland patrolBonus');
+  assert.strictEqual(sim.computeStabilityEquilibrium().patrolBonus, -8, 'campaign mode empties town (-8 patrolBonus)');
 
-  // Switch back -> restores +24
+  // Switch back -> restores +12
   const rBack = actorsMgr.setPatrolGuardMode('patrol');
   assert.strictEqual(rBack.ok, true, 'Switch patrol guard back to patrol');
-  assert.strictEqual(rBack.patrolBonus, 24, 'patrol mode restores +24 patrolBonus');
+  assert.strictEqual(rBack.patrolBonus, 12, 'patrol mode restores +12 patrolBonus');
 
-  // AI check: weak bandit <= 1.15x power -> guard intercepts
+  // AI check: weak bandit <= guard.hp (6 <= 9) -> guard intercepts
   const anchorNeighbors = sim.provById.get(ps.anchor_id)?.neighbors || [];
   const passNb = anchorNeighbors.find((n) => sim.provById.get(n.id)?.passable && n.crossing !== 'river');
   const adjProv = passNb ? passNb.id : ps.anchor_id;
@@ -281,16 +282,18 @@ function test2TownPatrolGuardAndAI() {
   };
   actorsMgr.actors.push(weakBandit);
   actorsMgr._stepPatrolGuardAI();
-  assert.strictEqual(guard.targetActorId, weakBandit.id, 'Patrol guard actively intercepts weak hostile <= 1.15x');
+  assert.strictEqual(guard.targetActorId, weakBandit.id, 'Patrol guard actively intercepts enemy <= guard.hp');
 
-  // Strong enemy > 1.15x power -> guard retreats toward main anchor
+  // Outnumbered enemy > guard.hp (even low-tier militia 15 > 9) -> guard retreats to main city anchor
   guard.provId = adjProv;
   guard.targetActorId = null;
-  weakBandit.hp = 80;
-  weakBandit.maxHp = 80;
-  weakBandit.unitKey = 'unit_chariot';
+  weakBandit.hp = 15;
+  weakBandit.maxHp = 15;
+  weakBandit.unitKey = 'unit_militia_wood';
   actorsMgr._stepPatrolGuardAI();
-  assert.ok(guard.provId === ps.anchor_id || guard.path.length > 0, 'Patrol guard withdraws toward main city vs overwhelming enemy');
+  assert.strictEqual(guard.targetActorId, null, 'Outnumbered patrol guard clears pursuit lock');
+  assert.strictEqual(guard.retreatingToAnchor, ps.anchor_id, 'Patrol guard retreats to main city vs numerically superior enemy');
+  assert.ok(guard.provId === ps.anchor_id || guard.path.length > 0, 'Patrol guard paths back to main city');
   console.log('[PASS] T2 T4+ Town Patrol Guard stability bonus, campaign toggle & AI intercept/retreat');
 }
 
@@ -498,15 +501,17 @@ function test6PeaceVassalNonlinearThresholds() {
   const s1Std = { id: 't1_std', tier: 1, households: 20, owner: 'neutral', kind: 'village' };
   const s2 = { id: 't2', tier: 2, households: 30, owner: 'neutral', kind: 'village' };
   const s3 = { id: 't3', tier: 3, households: 40, owner: 'neutral', kind: 'village' };
-  const s4 = sim.settlementById.get('town_quwo');
+  const s4 = sim.settlementById.get('town_huo');
   const s5 = sim.settlementById.get('cap_jieyi');
+  const s5Quwo = sim.settlementById.get('town_quwo');
 
   assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s1Small), 60, 'T1 <=15hh = 60 pres');
   assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s1Std), 80, 'T1 >15hh = 80 pres');
   assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s2), 120, 'T2 = 120 pres');
   assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s3), 160, 'T3 = 160 pres');
-  assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s4), 280, 'T4 Quwo = 280 pres');
+  assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s4), 280, 'T4 Huo = 280 pres');
   assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s5), 480, 'T5 Jieyi = 480 pres');
+  assert.strictEqual(sim.getPeaceVassalPrestigeThreshold(s5Quwo), 480, 'T5 Quwo = 480 pres');
 
   // Verify T5 Jieyi is peacefully vassalizable once prestige >= 480 & rel >= 60
   sim.prestige = 490;
@@ -676,7 +681,7 @@ function test10HeadlessHUDIntegration() {
   const { sim, actorsMgr, eventEngine } = ctrl;
   const ps = sim.settlementById.get(sim.playerSettlementId);
   ps.tier = 4;
-  sim.households.core = 60;
+  sim.households.core = 80;
   sim.resources.wealth = 300;
   sim.resources.grain = 1200;
   sim.resources.salt = 200;
@@ -753,6 +758,8 @@ function test12AuditP1BanditStartDeployedAndOvercapShrink() {
   els.clear();
   const ctrlB = global.HedongHUD.createGameController('bandit', 'easy');
   const { sim: simB, actorsMgr: amB } = ctrlB;
+  const zzAnchor = simB.getClassicBanditStartTileId();
+  assert.ok(zzAnchor && simB.foundSettlement(zzAnchor, 'player'), 'Bandit start can found stronghold before drafting');
   assert.strictEqual(amB.getDeployedMenForSettlement('player_main'), 0, 'Bandit start has 0 deployed player men (not 8/7)');
   assert.strictEqual(amB.getMainDraftStatus().ok, true, 'Bandit start draft status ok=true');
   ctrlB.refreshAll();
@@ -907,7 +914,7 @@ function test16AuditP1MoraleRallyDedupeAndCombatPatrolGuard() {
   const { sim, actorsMgr } = createFoundedCtrl('farm');
   const ps = sim.settlementById.get(sim.playerSettlementId);
   ps.tier = 4;
-  sim.households.core = 60;
+  sim.households.core = 80;
   sim.prestige = 200;
   sim.reconcileHouseholdsAndLabor();
 

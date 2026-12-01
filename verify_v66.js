@@ -55,9 +55,11 @@ function test1TradeTierPricingAndRefugeeEscort() {
   sim.resources.salt = 15; // < 45 triggers smart buyGoal='salt'
   const pJieyi = sim.getTargetTradeProfile(jieyi, false);
   const pQuwo = sim.getTargetTradeProfile(quwo, false);
+  const pHuo = sim.getTargetTradeProfile(sim.settlementById.get('town_huo'), false);
   const pAgri = sim.getTargetTradeProfile(agri, false);
   assert.strictEqual(pJieyi.sellMult, 1.25, 'Jieyi gives +25% trade multiplier');
-  assert.strictEqual(pQuwo.sellMult, 1.15, 'Quwo gives +15% trade multiplier');
+  assert.strictEqual(pQuwo.sellMult, 1.25, 'Quwo (T5) gives +25% trade multiplier');
+  assert.strictEqual(pHuo.sellMult, 1.15, 'Huo (T4) gives +15% trade multiplier');
   assert.strictEqual(pAgri.sellMult, 0.92, 'Normal agri village gives 0.92x multiplier');
 
   const planJ = sim.computeAutoTradePlan(2.4, jieyi, t2, false);

@@ -1304,6 +1304,7 @@ window.HedongRenderer = (() => {
 
     _getActorRelation(actor) {
       if (actor.faction === 'player' || actor.faction === 'player_bandit') return 'player';
+      if (actor.faction === 'companion') return 'quwo';
       if (actor.role === 'caravan' || actor.role === 'refugee') return 'neutral';
       if (
         actor.role === 'hostile'
@@ -1950,7 +1951,34 @@ window.HedongRenderer = (() => {
         this._drawHighContrastPaths(nowSec, actorPos, selCorpsId, posByActorId);
       }
 
-      for (const { a, ax, ay, rel } of actorPos) {
+      // 同格同视觉阵营同兵种聚合（静止战斗部队合并为单一兵牌 + ×N 角标，彻底消除叠叠乐）
+      const visualGroups = [];
+      const stackGroupMap = new Map();
+      for (const item of actorPos) {
+        const { a, rel } = item;
+        const isMoving = Boolean(a.path && a.path.length > 0 && this.sim.speed > 0);
+        const canStack = !isMoving && !['caravan', 'player_caravan', 'refugee', 'hunter_scout', 'town_scout'].includes(a.role);
+        if (!canStack) {
+          visualGroups.push({ primary: item, members: [item], totalHp: a.hp || 0 });
+          continue;
+        }
+        const vTier = this._getVisualArmyTier(a, rel);
+        const unitTypeKey = a.unitKey || a.spriteType || a.role || 'inf';
+        const gKey = `${a.provId}::${vTier}::${a.faction || rel}::${unitTypeKey}`;
+        let grp = stackGroupMap.get(gKey);
+        if (!grp) {
+          grp = { primary: item, members: [item], totalHp: Math.max(0, a.hp || 0) };
+          stackGroupMap.set(gKey, grp);
+          visualGroups.push(grp);
+        } else {
+          grp.members.push(item);
+          grp.totalHp += Math.max(0, a.hp || 0);
+          if (a.id === this.actorsMgr.selectedActorId) grp.primary = item;
+        }
+      }
+
+      for (const grp of visualGroups) {
+        const { a, ax, ay, rel } = grp.primary;
         const isMoving = Boolean(a.path && a.path.length > 0 && this.sim.speed > 0);
         const bobY = isMoving ? -Math.abs(Math.sin((a.stepProgress || 0) * Math.PI * 2)) * 2.4 : 0;
         const stateName = (a.path && a.path.length > 0 ? 'march_' : 'idle_') + animFrame;
@@ -1969,13 +1997,14 @@ window.HedongRenderer = (() => {
 
         this._drawSprite(this.imgs.unitAtlas, frame, ax, ay + bobY, 0.76, a.facing === -1);
 
-        const isCmdHighlighted = Boolean(
+        const isCmdHighlighted = grp.members.some(({ a: ma }) => Boolean(
           selCorpsId
-          && a.faction === 'player'
-          && a.role === 'player_army'
-          && (a.corpsId || this.actorsMgr._getDefaultCorpsIdForActor?.(a)) === selCorpsId
-        );
-        if (a.id === this.actorsMgr.selectedActorId || isCmdHighlighted) {
+          && ma.faction === 'player'
+          && ma.role === 'player_army'
+          && (ma.corpsId || this.actorsMgr._getDefaultCorpsIdForActor?.(ma)) === selCorpsId
+        ));
+        const isSelected = grp.members.some(({ a: ma }) => ma.id === this.actorsMgr.selectedActorId);
+        if (isSelected || isCmdHighlighted) {
           ctx.save();
           ctx.strokeStyle = isCmdHighlighted ? '#f0c25e' : '#7ae89a';
           ctx.lineWidth = isCmdHighlighted ? 2.2 : 1.8;
@@ -1984,7 +2013,7 @@ window.HedongRenderer = (() => {
           ctx.stroke();
           ctx.restore();
         }
-        this._drawUnitPlate(ax, ay + 10, a);
+        this._drawUnitPlate(ax, ay + 10, a, grp.members.length > 1 ? { count: grp.members.length, totalHp: grp.totalHp } : null);
       }
 
       if (!isFounding) {
@@ -2286,22 +2315,51 @@ window.HedongRenderer = (() => {
       ctx.restore();
     }
 
-    _drawUnitPlate(cx, cy, actor) {
+    _getVisualArmyTier(actor, rel = null) {
+      const r = rel || this._getActorRelation(actor);
+      if (actor.alliedDeployment || r === 'friendly') return 'ally';
+      if (actor.faction === 'player' && actor.role === 'player_army') {
+        if (actor.isPatrolGuard) return 'player_direct';
+        const bd = actor.originBreakdown && typeof actor.originBreakdown === 'object' ? actor.originBreakdown : null;
+        if (bd && (Number(bd.player_main) || 0) > 0) return 'player_direct';
+        const rawOrigin = String(actor.originSettlementId || actor.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
+        const isMain = rawOrigin === 'player' || rawOrigin === 'player_main' || rawOrigin === 'player_split'
+          || (this.sim.playerSettlementId && rawOrigin === this.sim.playerSettlementId);
+        return isMain ? 'player_direct' : 'player_vassal';
+      }
+      return r === 'hostile' ? 'hostile' : 'other';
+    }
+
+    _drawUnitPlate(cx, cy, actor, stackInfo = null) {
       const ctx = this.ctx;
       const rel = this._getActorRelation(actor);
+      const vTier = this._getVisualArmyTier(actor, rel);
       const baseType = actor.unitKey === 'unit_archer' ? '弓'
         : this._getIndependentUnitSpriteType(actor) === 'unit_nomad' ? '骑' : actor.role === 'player_scout'
         ? (actor.reconTier === 'hunter' ? '猎户' : '斥')
         : ((actor.role === 'hunter_scout' || actor.role === 'town_scout')
             ? '斥'
             : ((actor.role === 'caravan' || actor.role === 'player_caravan') ? '商' : (this._getIndependentUnitSpriteType(actor) === 'unit_chariot' ? '车' : (actor.role === 'refugee' ? '民' : (actor.role === 'roaming_bandit' ? '匪' : '步')))));
-      const relPrefix = rel === 'hostile' ? '敌·' : (rel === 'friendly' ? '友·' : (rel === 'quwo' ? '曲·' : (rel === 'jin_yi' ? '翼·' : '')));
-      const kingdom = actor.faction === 'player' && actor.role === 'player_army' ? this.sim.getPlayerStateName() : '';
-      const text = `${kingdom ? '【' + kingdom + '】' : relPrefix}${baseType} ${actor.hp}`;
+      const displayHp = stackInfo ? stackInfo.totalHp : actor.hp;
+      let prefix = '';
+      if (vTier === 'player_direct') {
+        const kingdom = this.sim.getPlayerStateName();
+        prefix = kingdom ? `【${kingdom}】` : '';
+      } else if (vTier === 'player_vassal') {
+        prefix = '附·';
+      } else if (vTier === 'ally') {
+        prefix = '盟·';
+      } else {
+        prefix = rel === 'hostile' ? '敌·' : (rel === 'quwo' ? '曲·' : (rel === 'jin_yi' ? '翼·' : ''));
+      }
+      const text = `${prefix}${baseType} ${displayHp}`;
       ctx.save();
       ctx.font = 'bold 10.5px Consolas, "Microsoft YaHei", sans-serif';
       const tw = ctx.measureText(text).width;
 
+      const originCount = (actor.originBreakdown && typeof actor.originBreakdown === 'object')
+        ? Object.values(actor.originBreakdown).filter((v) => (Number(v) || 0) > 0).length
+        : 0;
       let badgeText = null;
       let badgeBg = '#b99646';
       if (actor.ambush && (actor.ambushDaysLeft || 0) > 0) {
@@ -2310,6 +2368,12 @@ window.HedongRenderer = (() => {
       } else if (actor.reportBadge) {
         badgeText = actor.reportBadge;
         badgeBg = actor.reportBadge === '报' ? '#df7058' : '#5aa2e6';
+      } else if (stackInfo && stackInfo.count > 1) {
+        badgeText = `×${stackInfo.count}`;
+        badgeBg = vTier === 'ally' ? '#7fd48b' : (vTier === 'player_vassal' ? '#9bd6d2' : '#e6c267');
+      } else if (originCount > 1) {
+        badgeText = `合${originCount}`;
+        badgeBg = '#e6c267';
       }
 
       const badgeW = badgeText ? Math.max(16, Math.ceil(ctx.measureText(badgeText).width) + 6) : 0;
@@ -2318,22 +2382,46 @@ window.HedongRenderer = (() => {
       const x0 = cx - bw / 2;
       const y0 = cy;
 
-      ctx.fillStyle = rel === 'hostile' ? 'rgba(68, 14, 12, 0.96)' : (rel === 'friendly' ? 'rgba(18, 34, 52, 0.94)' : 'rgba(22, 20, 18, 0.92)');
-      ctx.strokeStyle = rel === 'hostile' ? '#ff5240' : (rel === 'friendly' ? '#5aa2e6' : '#a48755');
-      ctx.lineWidth = rel === 'hostile' ? 1.6 : 1;
+      const fillBg = vTier === 'hostile'
+        ? 'rgba(68, 14, 12, 0.96)'
+        : (vTier === 'player_direct'
+          ? 'rgba(16, 30, 52, 0.95)'
+          : (vTier === 'player_vassal'
+            ? 'rgba(16, 44, 46, 0.94)'
+            : (vTier === 'ally' ? 'rgba(18, 46, 28, 0.94)' : 'rgba(22, 20, 18, 0.92)')));
+      const strokeCol = vTier === 'hostile'
+        ? '#ff5240'
+        : (vTier === 'player_direct'
+          ? '#e6c267'
+          : (vTier === 'player_vassal'
+            ? '#9bd6d2'
+            : (vTier === 'ally' ? '#7fd48b' : '#a48755')));
+      const barCol = vTier === 'player_direct'
+        ? '#4f9cf9'
+        : (vTier === 'player_vassal'
+          ? '#58c9b9'
+          : (vTier === 'ally' ? '#63c774' : (RELATION_HEX[rel] || '#dfb856')));
+
+      ctx.fillStyle = fillBg;
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = (vTier === 'hostile' || vTier === 'player_direct') ? 1.5 : 1.1;
       ctx.fillRect(x0, y0, bw, bh);
       ctx.strokeRect(x0, y0, bw, bh);
 
-      ctx.fillStyle = RELATION_HEX[rel] || '#dfb856';
+      ctx.fillStyle = barCol;
       ctx.fillRect(x0 + 1, y0 + 1, 5, bh - 2);
 
       const morRatio = Math.max(0, Math.min(1, actor.morale / Math.max(1, actor.maxMorale)));
       ctx.fillStyle = '#363228';
       ctx.fillRect(x0 + 6, y0 + bh - 3, bw - 7, 2);
-      ctx.fillStyle = rel === 'hostile' ? '#ff8b78' : '#dfc076';
+      ctx.fillStyle = vTier === 'hostile' ? '#ff8b78' : '#dfc076';
       ctx.fillRect(x0 + 6, y0 + bh - 3, (bw - 7) * morRatio, 2);
 
-      ctx.fillStyle = rel === 'hostile' ? '#ffdcd6' : (rel === 'friendly' ? '#d8efff' : '#f2e6c8');
+      ctx.fillStyle = vTier === 'hostile'
+        ? '#ffdcd6'
+        : (vTier === 'player_vassal'
+          ? '#d6f7f4'
+          : (vTier === 'ally' ? '#d9f8df' : '#f2e6c8'));
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(text, x0 + 10, y0 + 9);

@@ -76,7 +76,7 @@ for (let k = 0; k < 6; k++) {
   assert.ok(b('cap_luoyi') >= 10000 && b('cap_luoyi') <= 50000);
   assert.ok(b('cap_yi') >= 4000 && b('cap_yi') <= 20000);
   assert.ok(b('cap_jieyi') >= 1000 && b('cap_jieyi') <= 10000);
-  assert.ok(b('town_quwo') >= 200 && b('town_quwo') <= 1200);
+  assert.ok(b('town_quwo') >= 1000 && b('town_quwo') <= 10000);
   seenLuoyi.add(b('cap_luoyi'));
   seenYi.add(b('cap_yi'));
   seenJieyi.add(b('cap_jieyi'));
@@ -88,7 +88,7 @@ console.log('[PASS] 七阶重叠人口区间 (5-30 .. 10000-50000) 与开局区�
 const luoyi = byId('cap_luoyi');
 assert.deepEqual([luoyi.tier, luoyi.hierarchy], [7, 'capital']);
 assert.equal(sim.getSettlementPopCap(luoyi), 50000);
-assert.match(sim.getSettlementStance(luoyi).label, /T7 天子王都/);
+assert.match(sim.getSettlementStance(luoyi).label, /T7 王畿·周王城/);
 assert.equal(sim.getTargetTradeProfile(luoyi, false).sellMult, 1.42);
 
 const yi = byId('cap_yi');
@@ -98,12 +98,14 @@ assert.match(sim.getSettlementStance(yi).label, /T6 诸侯国都/);
 
 const jieyi = byId('cap_jieyi');
 const quwo = byId('town_quwo');
+assert.equal(quwo.name, '曲沃邑');
+assert.equal(quwo.tier, 5);
 assert.equal(sim.getSettlementPopCap(jieyi), 10000);
-assert.equal(sim.getSettlementPopCap(quwo), 1200);
+assert.equal(sim.getSettlementPopCap(quwo), 10000);
 assert.equal(sim.getTargetTradeProfile(jieyi, false).sellMult, 1.25);
 assert.equal(sim.getTargetTradeProfile(jieyi, false).saltUnitPrice, 2.7);
-assert.equal(sim.getTargetTradeProfile(quwo, false).sellMult, 1.15);
-assert.equal(sim.getTargetTradeProfile(quwo, false).saltUnitPrice, 3.24);
+assert.equal(sim.getTargetTradeProfile(quwo, false).sellMult, 1.25);
+assert.equal(sim.getTargetTradeProfile(quwo, false).saltUnitPrice, 2.85);
 
 for (const tid of ['town_huo', 'town_guo', 'town_yu', 'town_henei', 'town_liang', 'town_rui', 'town_geng', 'town_wei', 'town_qin_border', 'cap_yi', 'cap_luoyi']) {
   const s = byId(tid);
@@ -121,14 +123,15 @@ assert.equal(sim.computeEffectiveSaltNeed(10000), 1380);
 assert.equal(sim.computeEffectiveSaltNeed(20000), 1980);
 assert.equal(sim.computeEffectiveSaltNeed(50000), 3180);
 
-// Progressive levy pool & capped T6 garrison
+// Progressive levy pool & 50 + patrol T6 garrison
 assert.equal(sim._computeTieredLevyPool(180, 0.5), 90);
-assert.equal(sim._computeTieredLevyPool(1200, 0.5), 225);
-assert.equal(sim._computeTieredLevyPool(10000, 0.5), 489);
-assert.equal(sim._computeTieredLevyPool(20000, 0.5), 689);
-assert.equal(sim._computeTieredLevyPool(50000, 0.5), 1064);
+assert.equal(sim._computeTieredLevyPool(1200, 0.5), 450);
+assert.equal(sim._computeTieredLevyPool(10000, 0.5), 1550);
+assert.equal(sim._computeTieredLevyPool(20000, 0.5), 2550);
+assert.equal(sim._computeTieredLevyPool(50000, 0.5), 5250);
+const yiPatrol = actors.actors.find((a) => a.id === 'ai_yi_patrol');
 const yiGarrison = actors._getSiegeGarrisonSpec(yi);
-assert.ok(yiGarrison.expectedHp >= 80 && yiGarrison.expectedHp <= 145, `cap_yi T6 garrison capped cleanly: ${yiGarrison.expectedHp}`);
+assert.equal(yiGarrison.expectedHp, 50 + (yiPatrol?.hp || 0), `cap_yi garrison equals 50 + patrol (${yiGarrison.expectedHp})`);
 assert.equal(yiGarrison.fortMult, 1.65);
 
 // 8-season sustainability for cap_luoyi, cap_yi, town_liang
@@ -256,5 +259,6 @@ assert.ok(simMig.settlementById.get('cap_luoyi').households >= 10000 && simMig.s
 assert.equal(simMig.settlementById.get('cap_yi').tier, 6);
 assert.ok(simMig.settlementById.get('cap_yi').households >= 4000 && simMig.settlementById.get('cap_yi').households <= 20000);
 assert.ok(simMig.settlementById.get('cap_jieyi').households >= 1000 && simMig.settlementById.get('cap_jieyi').households <= 10000);
-assert.ok(simMig.settlementById.get('town_quwo').households >= 200 && simMig.settlementById.get('town_quwo').households <= 1200);
+assert.equal(simMig.settlementById.get('town_quwo').tier, 5);
+assert.ok(simMig.settlementById.get('town_quwo').households >= 1000 && simMig.settlementById.get('town_quwo').households <= 10000);
 console.log('[PASS] 随机读档保真与旧档迁移入区间校验');

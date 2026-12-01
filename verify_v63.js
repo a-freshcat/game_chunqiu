@@ -318,7 +318,7 @@ function testProof5TrueRandomTwoRunsTable() {
     const a = l1[i];
     const b = l2.find((x) => x.id === a.id);
     if (a.anchor_id !== b.anchor_id) diffCount += 1;
-    const role = a.subType === 'stronghold' ? '豪强坞堡' : (`${a.protectorId === 'cap_jieyi' ? '解邑' : (a.protectorId === 'town_quwo' ? '曲沃' : '远方')}${a.subType}`);
+    const role = a.subType === 'stronghold' ? '垒壁大鄙' : (`${a.protectorId === 'cap_jieyi' ? '解邑' : (a.protectorId === 'town_quwo' ? '曲沃' : '远方')}${a.subType}`);
     rows.push(`| ${String(i + 1).padStart(2, '0')} | ${a.name} | ${role} | #${a.anchor_id} (${Math.round(a.pos_px[0])},${Math.round(a.pos_px[1])}) [${a.tiles.length}地] | #${b.anchor_id} (${Math.round(b.pos_px[0])},${Math.round(b.pos_px[1])}) [${b.tiles.length}地] |`);
   }
   assert.ok(diffCount >= 18, `expected >= 18/22 distinct anchor tiles across 2 fresh games, got ${diffCount}/22`);

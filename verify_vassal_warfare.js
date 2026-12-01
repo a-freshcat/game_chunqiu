@@ -83,7 +83,7 @@ function fightAtTarget(sim, actors, campaign, target) {
 
 {
   const { sim, actors, villages } = world();
-  const leader = attach(sim, villages[1], 4);
+  const leader = attach(sim, villages[1], 5);
   const supporter = attach(sim, villages[2], 3);
   const town = sim.settlementById.get('town_quwo');
   sim.exploredProvIds.add(town.anchor_id);

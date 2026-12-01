@@ -627,6 +627,39 @@ window.HedongEvents = (() => {
         .find((s) => s && !s.is_reserved_slot && ['quwo', 'jin_yi'].includes(s.owner));
     }
 
+    _beginGengHuoWeiCampaign(jinWinnerOwner, action, opts = {}) {
+      const sim = this.sim;
+      const ledger = sim.warLedger;
+      if (!ledger || !jinWinnerOwner) return null;
+      const origin = sim.settlementById.get(jinWinnerOwner.suzId) || this._yubanOrigin();
+      if (!origin || origin.is_reserved_slot || origin.owner === 'player') return null;
+      const war = ledger.openHistorical({
+        campaignKey: 'HIST_661_GENG_HUO_WEI',
+        title: '晋作二军伐耿、霍、魏',
+        attacker: origin.owner,
+        originId: origin.id,
+        objectiveIds: ['town_geng', 'town_huo', 'town_wei'],
+        twoArmies: true,
+        allowAllianceRequests: true,
+        modeTag: '史实基线 · 晋作二军',
+      });
+      if (!war) return null;
+      const dispatched = this.actorsMgr?.dispatchHistoricalTwoArmies
+        ? this.actorsMgr.dispatchHistoricalTwoArmies(war, origin)
+        : this.actorsMgr?.dispatchHistoricalArmy?.(war, origin);
+      if (!dispatched) {
+        ledger.stepHistorical();
+        return null;
+      }
+      const invites = ledger.evaluateHistoricalAllianceRequests(war, opts);
+      const accepted = invites.filter((i) => i.status === 'accepted');
+      const allyText = accepted.length > 0
+        ? `；${accepted.map((i) => `${i.allyName}(${i.dispatchedHp}人·${i.basis})`).join('、')}应约驰援！`
+        : '；周边诸侯观望或道路受阻，未有援师赴难。';
+      sim.pushEvent(`【晋作二军 · 伐耿霍魏】${origin.name}分遣上、下二军同一战役直指耿、霍、魏三邑${allyText}`);
+      return war;
+    }
+
     _beginYuban(action, node, playerChoice) {
       const sim = this.sim;
       const first = node.id === YUBAN_FIRST_ID;
@@ -705,11 +738,39 @@ window.HedongEvents = (() => {
         case 'HIST_730_JIN_STRIFE':
           return { mode: 'popup', variant: 'historical', targetId: 'cap_jieyi', reason: '' };
 
+        case 'HIST_724_ZHUANGBO_SLAYS_XIAOHU': {
+          const js = this.sim.ensureJinStrifeState?.();
+          if (isPlayerOwned('cap_yi') && isPlayerOwned('town_quwo')) {
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '我宗已兼并翼城与曲沃，前 724 年曲沃庄伯伐翼之事未再发生。' };
+          }
+          if (js && js.outcome !== 'ongoing') {
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '翼曲之争已提前定局，前 724 年庄伯弑孝侯旧局无从重演。' };
+          }
+          const involved = isPlayerOwned('cap_yi') || isPlayerOwned('town_quwo');
+          return { mode: 'popup', variant: involved ? 'player_involved' : 'historical', targetId: capYi ? 'cap_yi' : 'town_quwo', reason: '' };
+        }
+
         case 'HIST_718_QUWO_ATTACKS_YI': {
+          const js = this.sim.ensureJinStrifeState?.();
           if (isPlayerOwned('cap_yi') && isPlayerOwned('town_quwo')) {
             return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '我宗已兼并翼城与曲沃，前 718 年曲沃伐翼之战未再发生。' };
           }
+          if (js && js.outcome !== 'ongoing') {
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '晋室宗争已提前落幕，前 718 年王命虢公伐曲沃之局未再发生。' };
+          }
           const involved = isPlayerOwned('cap_yi') || isPlayerOwned('town_quwo') || isPlayerOwned('v_tianma_qucun');
+          return { mode: 'popup', variant: involved ? 'player_involved' : 'historical', targetId: capYi ? 'cap_yi' : 'town_quwo', reason: '' };
+        }
+
+        case 'HIST_705_WUGONG_KILLS_XIAOZI': {
+          const js = this.sim.ensureJinStrifeState?.();
+          if (isPlayerOwned('cap_yi') && isPlayerOwned('town_quwo')) {
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '翼曲皆归我宗，前 705 年曲沃武公诱杀小子侯之事已消弭。' };
+          }
+          if (js && js.outcome !== 'ongoing') {
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'cap_yi', reason: '翼曲大局已定，前 705 年小子侯之变未再上演。' };
+          }
+          const involved = isPlayerOwned('cap_yi') || isPlayerOwned('town_quwo') || (js?.playerAidedYi || 0) >= 25;
           return { mode: 'popup', variant: involved ? 'player_involved' : 'historical', targetId: capYi ? 'cap_yi' : 'town_quwo', reason: '' };
         }
 
@@ -758,7 +819,7 @@ window.HedongEvents = (() => {
             return { mode: 'record_only', variant: 'player_altered', targetId: 'town_guo', reason: '晋室主邑既已易主，前 655 年再假道灭虢执虞之役不再发生。' };
           }
           if (isPlayerOwned('town_yu') && isPlayerOwned('town_guo')) {
-            return { mode: 'record_only', variant: 'player_altered', targetId: 'town_guo', reason: '虞、虢重镇尽属我宗保境之内，晋再假道灭虢之策无从落子。' };
+            return { mode: 'record_only', variant: 'player_altered', targetId: 'town_guo', reason: '虞、虢两邑尽属我宗保境之内，晋再假道灭虢之策无从落子。' };
           }
           const involved = isPlayerOwned('town_yu') || isPlayerOwned('town_guo') || isPlayerOwned('v_maojin');
           return { mode: 'popup', variant: involved ? 'player_involved' : 'historical', targetId: 'town_guo', reason: '' };
@@ -836,6 +897,25 @@ window.HedongEvents = (() => {
         if (evalRes.mode === 'defer') continue;
         if (evalRes.mode === 'record_only') {
           this._recordChronicleOutcome(node, 'recorded', evalRes.variant, evalRes.reason, 'condition_altered');
+          continue;
+        }
+        if (this.sim.spectatorMode) {
+          const specActionMap = {
+            HIST_724_ZHUANGBO_SLAYS_XIAOHU: 'y724_neutral',
+            HIST_718_QUWO_ATTACKS_YI: 'y718_neutral',
+            HIST_705_WUGONG_KILLS_XIAOZI: 'y705_neutral',
+            HIST_679_QUWO_UNIFIES_JIN: 'y679_unify_accept',
+            HIST_661_GENG_HUO_WEI: 'y661_jin_annex',
+            HIST_658_BORROW_PATH_1: 'y658_borrowed',
+            HIST_655_BORROW_PATH_2: 'y655_fall',
+            HIST_660_DONGSHAN_GAOLUO: 'y660_gaoluo_trade',
+            HIST_651_JIN_SUCCESSION: 'y651_guard_ferries',
+          };
+          const defAction = specActionMap[node.id] || node.options?.[0]?.action || null;
+          if (defAction) {
+            this._applyChronicleAction(defAction, node);
+          }
+          this._recordChronicleOutcome(node, 'resolved', 'historical', node.historySummary || '观战模式按史实自动推演', defAction || 'spectator_auto');
           continue;
         }
         if (this.sim.warLedger && [YUBAN_FIRST_ID, YUBAN_SECOND_ID].includes(node.id) && evalRes.variant === 'historical') {
@@ -981,10 +1061,14 @@ window.HedongEvents = (() => {
     _applyChronicleAction(action, ev) {
       if (!action || !this.sim) return;
       const getS = (id) => this.sim.settlementById.get(id);
+      const js = this.sim.ensureJinStrifeState?.();
       const jinWinnerOwner = (() => {
-        const q = getS('town_quwo');
-        if (q && !q.is_reserved_slot && q.owner !== 'player') return { owner: 'quwo', suzId: 'town_quwo' };
         const y = getS('cap_yi');
+        const q = getS('town_quwo');
+        if (js?.outcome === 'yi_revived' && y && !y.is_reserved_slot && y.owner === 'jin_yi') {
+          return { owner: 'jin_yi', suzId: 'cap_yi' };
+        }
+        if (q && !q.is_reserved_slot && q.owner !== 'player') return { owner: 'quwo', suzId: 'town_quwo' };
         if (y && !y.is_reserved_slot && y.owner !== 'player') return { owner: 'jin_yi', suzId: 'cap_yi' };
         return null;
       })();
@@ -995,43 +1079,107 @@ window.HedongEvents = (() => {
             this.actorsMgr.spawnRefugeeBand();
           }
           break;
+        case 'y724_aid_yi':
+          this.sim.adjustSettlementRelScore('cap_yi', 25);
+          this.sim.adjustSettlementRelScore('town_quwo', -20);
+          if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 30;
+          this.sim.pushEvent('【声援晋宗】我宗输粮驰援翼城，助晋孝侯稳住城防，遏止庄伯此番攻势！');
+          break;
+        case 'y724_side_quwo':
+          this.sim.adjustSettlementRelScore('town_quwo', 25);
+          this.sim.adjustSettlementRelScore('cap_yi', -20);
+          if (js) js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 25;
+          this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.14 });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐' });
+          break;
+        case 'y724_neutral':
+          this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.12 });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐' });
+          break;
         case 'y718_aid_yi':
           this.sim.adjustSettlementRelScore('cap_yi', 25);
           this.sim.adjustSettlementRelScore('town_quwo', -20);
           this.sim.flags.zhouIntervened718 = 'yi';
+          if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 30;
+          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军' });
           break;
         case 'y718_side_quwo':
           this.sim.adjustSettlementRelScore('town_quwo', 25);
           this.sim.adjustSettlementRelScore('cap_yi', -20);
           this.sim.flags.zhouIntervened718 = 'quwo';
+          if (js) {
+            js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 30;
+            js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 80) - 22);
+          }
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军' });
           break;
         case 'y718_neutral':
           this.sim.flags.zhouIntervened718 = 'neutral';
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军' });
+          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军' });
+          break;
+        case 'y705_aid_yi':
+          this.sim.adjustSettlementRelScore('cap_yi', 30);
+          this.sim.adjustSettlementRelScore('town_quwo', -25);
+          if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 35;
+          this.sim.relieveYiTurmoil?.(1, '我宗会盟诸姬倾力援翼');
+          break;
+        case 'y705_side_quwo':
+          this.sim.adjustSettlementRelScore('town_quwo', 30);
+          this.sim.adjustSettlementRelScore('cap_yi', -25);
+          if (js) {
+            js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 35;
+            js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 50) - 25);
+          }
+          this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.16 });
+          break;
+        case 'y705_neutral':
+          this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.14 });
           break;
         case 'y679_unify_accept':
         case 'y679_unify_defy': {
+          const q = getS('town_quwo');
+          const y = getS('cap_yi');
+          const yiRevived = Boolean(
+            y && !y.is_reserved_slot && y.owner === 'jin_yi'
+            && (
+              js?.outcome === 'yi_revived'
+              || (!q || q.is_reserved_slot || q.owner !== 'quwo')
+              || ((js?.playerAidedYi || 0) >= 55 && (y.households || 0) >= 3600)
+            )
+          );
+          if (yiRevived) {
+            if (js) {
+              js.outcome = 'yi_revived';
+              this.sim.relieveYiTurmoil?.(4, '前679大宗中兴 · 晋室重振');
+            }
+            if (action === 'y679_unify_accept') this.sim.adjustSettlementRelScore('cap_yi', 30);
+            this.sim.flags.yiRevivedJin679 = true;
+            this.sim.recordRoyalMandate679?.('jin_yi', 'cap_yi', '翼城大宗重申晋侯正朔');
+            this.sim.pushEvent('【大宗中兴】翼城晋侯历数十载苦撑终保宗庙，周室重申大宗正朔，曲沃代翼之局就此改写！');
+            break;
+          }
           if (action === 'y679_unify_accept') {
             this.sim.adjustSettlementRelScore('town_quwo', 25);
             this.sim.adjustSettlementRelScore('cap_yi', 25);
           }
-          const q = getS('town_quwo');
-          if (q && !q.is_reserved_slot && q.owner !== 'player') {
+          if (q && !q.is_reserved_slot && q.owner === 'quwo') {
             this._transferNpcSettlementSafely('cap_yi', 'quwo', null, 'city');
             this._transferNpcSettlementSafely('v_tianma_qucun', 'quwo', 'town_quwo', 'direct');
             this._transferNpcSettlementSafely('v_jiangyi', 'quwo', 'town_quwo', 'direct');
             this._transferNpcSettlementSafely('v_fushan', 'quwo', 'town_quwo', 'nominal');
+            if (js) {
+              js.quwoLegitimized = true;
+              js.outcome = 'quwo_unified';
+            }
+            this.sim.recordRoyalMandate679?.('quwo', 'cap_yi', '曲沃武公受命为晋侯');
           }
           this.sim.flags.quwoUnifiedJin679 = true;
           break;
         }
         case 'y661_jin_annex':
         case 'y661_shelter': {
-          if (jinWinnerOwner) {
-            this._transferNpcSettlementSafely('town_geng', jinWinnerOwner.owner, null, 'town');
-            this._transferNpcSettlementSafely('town_huo', jinWinnerOwner.owner, null, 'town');
-            this._transferNpcSettlementSafely('town_wei', jinWinnerOwner.owner, null, 'town');
-            this._transferNpcSettlementSafely('v_yangyi', jinWinnerOwner.owner, jinWinnerOwner.suzId, 'direct');
-          }
+          this._beginGengHuoWeiCampaign(jinWinnerOwner, action);
           break;
         }
         case 'y661_protect':
@@ -1127,6 +1275,7 @@ window.HedongEvents = (() => {
       const relief = this.sim.zhouRelief;
       if (relief?.status === 'marching' && this.sim.totalDays > relief.deadline) this._finishZhouRelief(relief.actorId, false);
       this.stepChronologicalEvents();
+      if (this.sim.spectatorMode) return null;
       if (this.pendingEvent || this.actorsMgr.pendingThreat || this.actorsMgr.pendingProtectorEvent || this.actorsMgr.pendingConquest
         || (this.actorsMgr.combats || []).some((combat) => !combat.historicalWarId)) {
         return null;

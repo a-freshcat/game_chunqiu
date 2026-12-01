@@ -154,7 +154,7 @@ for (const kind of ['paid', 'refused', 'claim']) {
   const stock = sim.ensureSettlementStock(aggressor);
   const demand = actors.getProtectedAttackDemand(notice);
   Object.assign(stock, {grain:500, wealth:500});
-  sim.households.core = kind === 'paid' ? 2500 : 20;
+  sim.households.core = kind === 'paid' ? 5000 : 20;
   const attackRel = sim.getSettlementRelScore(aggressor.id);
   const villageRel = sim.getSettlementRelScore(village.id);
   const result = actors.resolveProtectedAttack(kind === 'claim' ? 'claim' : 'demand');

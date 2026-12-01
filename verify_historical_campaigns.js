@@ -13,7 +13,7 @@ for (const file of [
 
 const first = 'HIST_658_BORROW_PATH_1';
 const second = 'HIST_655_BORROW_PATH_2';
-const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'test-fixtures', 'acceptance_658bce_yuban.json'), 'utf8'));
+const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'saves', 'acceptance_658bce_yuban.json'), 'utf8'));
 
 function load(pack = fixture) {
   const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);

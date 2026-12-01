@@ -1,5 +1,5 @@
 /**
- * prologue.js — 复用《河东残鼎》30 秒全视频序幕 + 竹简字幕 + 路线/《离乡仓促度》选择
+ * prologue.js — 初始主界面、存档扫描、局外设置、30 秒序幕绘卷、路线抉择与安全退出调度
  */
 (() => {
   const acts = [
@@ -12,6 +12,8 @@
   const decisionStart = 28.5;
 
   const el = (id) => document.getElementById(id);
+  const titleShell = el('title-shell');
+  const exitScreen = el('exit-screen');
   const prologueShell = el('prologue-shell');
   const gameShell = el('game-shell');
   const video = el('prologue-video');
@@ -24,7 +26,7 @@
   const playBtn = el('playback');
   const playIcon = el('play-icon');
   const clock = el('clock');
-  const chapters = [...document.querySelectorAll('.timeline button')];
+  const chapters = [...(document.querySelectorAll?.('.timeline button') || [])];
   const tracks = chapters.map((b) => b.querySelector('.track > span'));
 
   let selectedRoute = 'farm';
@@ -32,120 +34,661 @@
   let frame = 0;
   let displayedAct = -1;
   let launched = false;
+  let videoReturnMode = 'setup';
+  let preGameSettingsAbort = null;
+  let activeConfirmCleanup = null;
 
   const clamp = (v) => Math.max(0, Math.min(1, v));
   const ease = (v) => { const t = clamp(v); return t * t * (3 - 2 * t); };
 
+  function getSharedAudio() {
+    if (!window.__HEDONG_SHARED_AUDIO__ && window.HedongAudio?.AudioEngine) {
+      window.__HEDONG_SHARED_AUDIO__ = new window.HedongAudio.AudioEngine();
+    }
+    return window.__HEDONG_SHARED_AUDIO__ || null;
+  }
+
+  function startMenuBgmIfReady() {
+    const audio = getSharedAudio();
+    if (!audio) return;
+    if (launched) return;
+    if (exitScreen && !exitScreen.hidden) return;
+    if (reel && !reel.hidden && video && !video.paused) return;
+    audio.startBgmIfEnabled?.();
+  }
+
+  const onMenuGesture = () => {
+    const audio = getSharedAudio();
+    if (!audio || launched) return;
+    audio.unlock?.();
+    startMenuBgmIfReady();
+  };
+  window.addEventListener?.('pointerdown', onMenuGesture, { passive: true });
+  window.addEventListener?.('keydown', onMenuGesture, { passive: true });
+
+  function getStorage() {
+    return window.HedongStorage || window.localStorage;
+  }
+
+  function saveKeyFor(mode, slotKey) {
+    return mode === 'solo' ? `hedong_v5_save_${slotKey}` : `hedong_v5_${mode}_save_${slotKey}`;
+  }
+
+  function scanAllSaves() {
+    const store = getStorage();
+    if (!store || typeof store.getItem !== 'function') return [];
+    const results = [];
+    const slotDefs = [
+      { key: 'auto', label: '季末自动存档' },
+      { key: '1', label: '手动存档槽 一' },
+      { key: '2', label: '手动存档槽 二' },
+      { key: '3', label: '手动存档槽 三' },
+    ];
+    for (const mode of ['solo', 'companion', 'spectator']) {
+      const modeLabel = mode === 'solo' ? '单人沙盘' : (mode === 'spectator' ? 'AI 观战' : 'AI 陪玩');
+      for (const slot of slotDefs) {
+        const storageKey = saveKeyFor(mode, slot.key);
+        try {
+          const raw = store.getItem(storageKey);
+          if (!raw) continue;
+          const p = JSON.parse(raw);
+          const sim = p?.sim;
+          if (!sim || !Array.isArray(sim.settlementsState) || sim.settlementsState.length === 0 || !sim.resources) continue;
+          const ps = sim.playerSettlementId
+            ? sim.settlementsState.find((s) => s.id === sim.playerSettlementId)
+            : null;
+          const sName = '春夏秋冬'[sim.seasonIndex || 0] || '春';
+          const savedAt = sim.savedAt || '';
+          const savedAtMs = savedAt ? (Date.parse(savedAt) || 0) : 0;
+          results.push({
+            mode,
+            modeLabel,
+            slotKey: slot.key,
+            slotLabel: slot.label,
+            storageKey,
+            year: sim.year || 1,
+            seasonIndex: sim.seasonIndex || 0,
+            seasonName: sName,
+            day: sim.day || 1,
+            totalDays: sim.totalDays || 0,
+            savedAt,
+            savedAtMs,
+            route: sim.route || 'farm',
+            difficulty: sim.difficulty || 'easy',
+            mainName: ps?.name || '河东宗社',
+            grain: Math.round(sim.resources.grain ?? 0),
+            prestige: Math.round(sim.prestige ?? 0),
+          });
+        } catch (_err) {}
+      }
+    }
+    results.sort((a, b) => (b.savedAtMs - a.savedAtMs) || (b.totalDays - a.totalDays));
+    return results;
+  }
+
+  function formatSavedTime(savedAt) {
+    if (!savedAt || typeof savedAt !== 'string') return '';
+    return savedAt.slice(5, 16).replace('T', ' ');
+  }
+
+  function refreshTitleSaves() {
+    const saves = scanAllSaves();
+    const latest = saves[0] || null;
+    const contBtn = el('btn-title-continue');
+    const contSub = el('title-continue-sub');
+    const metaEl = el('title-latest-save-meta');
+    const detailEl = el('title-latest-save-detail');
+
+    if (latest) {
+      if (contBtn) contBtn.disabled = false;
+      const dt = formatSavedTime(latest.savedAt);
+      const summary = `${latest.modeLabel} · ${latest.mainName} · 第${latest.year}年${latest.seasonName}${latest.day}日`;
+      if (contSub) contSub.textContent = summary;
+      if (metaEl) metaEl.textContent = `${latest.mainName}（${latest.modeLabel} · ${latest.slotLabel}）`;
+      if (detailEl) {
+        detailEl.textContent = `第 ${latest.year} 年 ${latest.seasonName}第 ${latest.day} 日 · 公仓 ${latest.grain} 粮 · 威望 ${latest.prestige}${dt ? ` · 保存于 ${dt}` : ''}`;
+      }
+    } else {
+      if (contBtn) contBtn.disabled = true;
+      if (contSub) contSub.textContent = '尚无可用本地存档';
+      if (metaEl) metaEl.textContent = '尚未立社启卷';
+      if (detailEl) detailEl.textContent = '点击左侧「开始新游戏」或「直入沙盘」，率十五户宗族残部西渡入河东。';
+    }
+    return saves;
+  }
+
+  function renderTitleLoadDialog() {
+    const listEl = el('title-load-list');
+    if (!listEl) return;
+    const store = getStorage();
+    const groups = [
+      { mode: 'solo', label: '单人沙盘卷宗' },
+      { mode: 'companion', label: 'AI 陪玩 · 临晋之盟卷宗' },
+    ];
+    const slotDefs = [
+      { key: 'auto', name: '季末自动存档' },
+      { key: '1', name: '手动存档槽 一' },
+      { key: '2', name: '手动存档槽 二' },
+      { key: '3', name: '手动存档槽 三' },
+    ];
+    const parts = [];
+    for (const g of groups) {
+      parts.push(`<div class="title-load-group-head">${g.label}</div>`);
+      for (const sl of slotDefs) {
+        let metaText = '空卷宗（尚无记录）';
+        let hasData = false;
+        let route = 'farm';
+        let difficulty = 'easy';
+        try {
+          const raw = store?.getItem?.(saveKeyFor(g.mode, sl.key));
+          if (raw) {
+            const p = JSON.parse(raw);
+            if (p?.sim && Array.isArray(p.sim.settlementsState) && p.sim.settlementsState.length > 0) {
+              hasData = true;
+              route = p.sim.route || 'farm';
+              difficulty = p.sim.difficulty || 'easy';
+              const sName = '春夏秋冬'[p.sim.seasonIndex || 0] || '春';
+              const dt = formatSavedTime(p.sim.savedAt);
+              const ps = p.sim.playerSettlementId
+                ? p.sim.settlementsState.find((s) => s.id === p.sim.playerSettlementId)
+                : null;
+              metaText = `${ps?.name || '未立社'} · 第${p.sim.year}年${sName}${p.sim.day || 1}日 · ${Math.round(p.sim.resources?.grain ?? 0)}粮/${Math.round(p.sim.prestige ?? 0)}威望${dt ? ` (${dt})` : ''}`;
+            }
+          }
+        } catch (_err) {}
+        parts.push(`
+          <div class="save-slot-row">
+            <div class="save-slot-info"><b>${sl.name}</b><small>${metaText}</small></div>
+            <div class="save-slot-btns">
+              <button type="button" data-title-load-mode="${g.mode}" data-title-load-slot="${sl.key}" data-title-load-route="${route}" data-title-load-diff="${difficulty}" ${hasData ? '' : 'disabled'}>读取</button>
+            </div>
+          </div>
+        `);
+      }
+    }
+    listEl.innerHTML = parts.join('');
+    listEl.querySelectorAll('[data-title-load-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dlg = el('title-load-dialog');
+        if (dlg) {
+          if (typeof dlg.close === 'function' && dlg.open) dlg.close('load');
+          else { dlg.open = false; dlg.hidden = true; }
+        }
+        enterSandbox(
+          btn.dataset.titleLoadRoute || 'farm',
+          btn.dataset.titleLoadDiff || 'easy',
+          btn.dataset.titleLoadMode || 'solo',
+          { loadSlotKey: btn.dataset.titleLoadSlot }
+        );
+      });
+    });
+  }
+
+  function openLoadDialog() {
+    const dlg = el('title-load-dialog');
+    if (!dlg) return;
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.play?.('click');
+    renderTitleLoadDialog();
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.hidden = false;
+      dlg.open = true;
+    }
+  }
+
   function renderVideoOverlay() {
+    if (!video) return;
     const t = Math.min(total, video.currentTime || 0);
     const act = acts.findLastIndex((a) => t >= a.start);
     const local = t - acts[Math.max(0, act)].start;
     if (act >= 0 && act !== displayedAct) {
       displayedAct = act;
-      el('chapter-index').textContent = `第${'一二三四'[act]}幕`;
-      el('chapter-name').textContent = acts[act].title;
-      el('caption-first').textContent = acts[act].lines[0];
-      el('caption-second').textContent = acts[act].lines[1];
+      if (el('chapter-index')) el('chapter-index').textContent = `第${'一二三四'[act]}幕`;
+      if (el('chapter-name')) el('chapter-name').textContent = acts[act].title;
+      if (el('caption-first')) el('caption-first').textContent = acts[act].lines[0];
+      if (el('caption-second')) el('caption-second').textContent = acts[act].lines[1];
       chapters.forEach((b, i) => b.setAttribute('aria-current', i === act ? 'step' : 'false'));
     }
-    clock.firstChild.nodeValue = `00:${String(Math.floor(t)).padStart(2, '0')} `;
+    if (clock?.firstChild) clock.firstChild.nodeValue = `00:${String(Math.floor(t)).padStart(2, '0')} `;
     tracks.forEach((tr, i) => {
-      tr.style.transform = `scaleX(${clamp((t - acts[i].start) / acts[i].duration)})`;
+      if (tr) tr.style.transform = `scaleX(${clamp((t - acts[i].start) / acts[i].duration)})`;
     });
     const closing = t >= decisionStart;
-    chapter.hidden = closing;
+    if (chapter) chapter.hidden = closing;
     const fadeIn = ease((local - (act === 0 ? 0.6 : 0.18)) / 0.37);
-    captions.hidden = closing || fadeIn <= 0;
-    captions.style.opacity = fadeIn;
+    if (captions) {
+      captions.hidden = closing || fadeIn <= 0;
+      captions.style.opacity = fadeIn;
+    }
   }
 
   function tick() {
-    if (video.paused) return;
+    if (!video || video.paused) return;
     renderVideoOverlay();
     frame = requestAnimationFrame(tick);
   }
 
-  function showSetup() {
-    cancelAnimationFrame(frame);
-    video.pause();
-    cover.hidden = true;
-    reel.hidden = true;
-    transport.hidden = true;
-    setupPanel.hidden = false;
+  function stopPrologueVideo() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    try { video?.pause?.(); } catch (_err) {}
+    if (playIcon) playIcon.textContent = '▶';
   }
 
-  function enterSandbox(route = selectedRoute, difficulty = selectedDiff) {
+  function showTitleScreen() {
+    launched = false;
+    stopPrologueVideo();
+    openPreGameSettings(false);
+    if (prologueShell) prologueShell.hidden = true;
+    if (gameShell) gameShell.hidden = true;
+    if (exitScreen) exitScreen.hidden = true;
+    if (titleShell) titleShell.hidden = false;
+    refreshTitleSaves();
+    startMenuBgmIfReady();
+  }
+
+  function showSetup() {
+    stopPrologueVideo();
+    if (titleShell) titleShell.hidden = true;
+    if (exitScreen) exitScreen.hidden = true;
+    if (gameShell) gameShell.hidden = true;
+    if (prologueShell) prologueShell.hidden = false;
+    if (cover) cover.hidden = true;
+    if (reel) reel.hidden = true;
+    if (transport) transport.hidden = true;
+    if (setupPanel) setupPanel.hidden = false;
+    startMenuBgmIfReady();
+  }
+
+  function playPrologueVideo(returnMode = 'setup') {
+    videoReturnMode = returnMode;
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.bgm?.pause?.();
+    if (titleShell) titleShell.hidden = true;
+    if (exitScreen) exitScreen.hidden = true;
+    if (gameShell) gameShell.hidden = true;
+    if (prologueShell) prologueShell.hidden = false;
+    if (setupPanel) setupPanel.hidden = true;
+    if (cover) cover.hidden = true;
+    if (reel) reel.hidden = false;
+    if (transport) transport.hidden = false;
+    if (video) {
+      video.currentTime = 0;
+      video.play?.().catch(() => {});
+      if (playIcon) playIcon.textContent = 'Ⅱ';
+      frame = requestAnimationFrame(tick);
+    }
+  }
+
+  function syncPreGameSettingsUi() {
+    const audio = getSharedAudio();
+    if (!audio) return;
+    const s = audio.getSettings();
+    if (el('set-bgm-vol')) el('set-bgm-vol').value = String(Math.round(s.bgmVolume * 100));
+    if (el('set-bgm-val')) el('set-bgm-val').textContent = `${Math.round(s.bgmVolume * 100)}%`;
+    if (el('set-bgm-toggle')) {
+      el('set-bgm-toggle').textContent = s.bgmEnabled ? '开启' : '静音';
+      el('set-bgm-toggle').classList.toggle('active', s.bgmEnabled);
+    }
+    if (el('set-sfx-vol')) el('set-sfx-vol').value = String(Math.round(s.sfxVolume * 100));
+    if (el('set-sfx-val')) el('set-sfx-val').textContent = `${Math.round(s.sfxVolume * 100)}%`;
+    if (el('set-sfx-toggle')) {
+      el('set-sfx-toggle').textContent = s.sfxEnabled ? '开启' : '关闭';
+      el('set-sfx-toggle').classList.toggle('active', s.sfxEnabled);
+    }
+    if (el('set-edge-toggle')) {
+      el('set-edge-toggle').textContent = s.edgeScrollEnabled ? '已开启' : '已关闭';
+      el('set-edge-toggle').classList.toggle('active', s.edgeScrollEnabled);
+    }
+    if (el('set-edge-margin')) el('set-edge-margin').value = String(s.edgeMargin ?? 56);
+    if (el('set-edge-margin-val')) el('set-edge-margin-val').textContent = `${s.edgeMargin ?? 56}px`;
+    if (el('set-edge-speed')) el('set-edge-speed').value = String(Math.round((s.edgeSpeedMult ?? 1.0) * 100));
+    if (el('set-edge-speed-val')) el('set-edge-speed-val').textContent = `${(s.edgeSpeedMult ?? 1.0).toFixed(1)}×`;
+  }
+
+  function abortPreGameSettings() {
+    if (preGameSettingsAbort) {
+      preGameSettingsAbort.abort();
+      preGameSettingsAbort = null;
+    }
+  }
+
+  function openPreGameSettings(show) {
     if (launched) return;
+    const modal = el('settings-modal');
+    if (!modal) return;
+    abortPreGameSettings();
+    modal.hidden = !show;
+    if (!show) return;
+
+    if (el('setting-row-tutorial')) el('setting-row-tutorial').hidden = true;
+    if (el('settings-save-block')) el('settings-save-block').hidden = true;
+    if (el('settings-session-block')) el('settings-session-block').hidden = true;
+
+    const audio = getSharedAudio();
+    syncPreGameSettingsUi();
+
+    preGameSettingsAbort = new AbortController();
+    const { signal } = preGameSettingsAbort;
+
+    const closeModal = () => {
+      audio?.play?.('click');
+      openPreGameSettings(false);
+    };
+    el('settings-close-x')?.addEventListener('click', closeModal, { signal });
+    el('settings-close')?.addEventListener('click', closeModal, { signal });
+    el('settings-reset')?.addEventListener('click', () => {
+      audio?.resetDefaults?.();
+      audio?.play?.('click');
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-bgm-vol')?.addEventListener('input', (e) => {
+      audio?.unlock?.();
+      audio?.setBgmVolume?.(Number(e.target.value) / 100);
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-sfx-vol')?.addEventListener('input', (e) => {
+      audio?.unlock?.();
+      audio?.setSfxVolume?.(Number(e.target.value) / 100);
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-sfx-vol')?.addEventListener('change', () => audio?.play?.('click'), { signal });
+    el('set-bgm-toggle')?.addEventListener('click', () => {
+      audio?.unlock?.();
+      audio?.toggleBgm?.();
+      audio?.play?.('click');
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-sfx-toggle')?.addEventListener('click', () => {
+      audio?.unlock?.();
+      audio?.toggleSfx?.();
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-edge-toggle')?.addEventListener('click', () => {
+      audio?.unlock?.();
+      if (audio) audio.setEdgeScrollEnabled?.(!audio.edgeScrollEnabled);
+      audio?.play?.('click');
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-edge-margin')?.addEventListener('input', (e) => {
+      audio?.unlock?.();
+      audio?.setEdgeMargin?.(Number(e.target.value));
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-edge-speed')?.addEventListener('input', (e) => {
+      audio?.unlock?.();
+      audio?.setEdgeSpeedMult?.(Number(e.target.value) / 100);
+      syncPreGameSettingsUi();
+    }, { signal });
+    el('set-fullscreen-btn')?.addEventListener('click', (e) => {
+      audio?.unlock?.();
+      audio?.play?.('click');
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+      e.currentTarget?.blur?.();
+    }, { signal });
+    document.addEventListener?.('keydown', (e) => {
+      if (launched || modal.hidden) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        openPreGameSettings(false);
+      }
+    }, { signal });
+  }
+
+  function openLeaveConfirm({ action = 'return_title', canAutoSave = false, onConfirm } = {}) {
+    const dlg = el('confirm-leave-dialog');
+    if (!dlg) {
+      if (typeof onConfirm === 'function') onConfirm('leave');
+      return;
+    }
+    if (activeConfirmCleanup) {
+      activeConfirmCleanup();
+      activeConfirmCleanup = null;
+    }
+
+    const titleEl = el('confirm-leave-title');
+    const descEl = el('confirm-leave-desc');
+    const saveBtn = el('confirm-leave-save-btn');
+    const directBtn = el('confirm-leave-direct-btn');
+    const cancelBtn = el('confirm-leave-cancel-btn');
+
+    if (action === 'quit_game') {
+      if (titleEl) titleEl.textContent = '确认结束游戏？';
+      if (descEl) {
+        descEl.textContent = canAutoSave
+          ? '即将退出《河东残鼎》。是否先将当前局势存入「季末自动存档」再退出？'
+          : '即将封存卷宗并退出《河东残鼎》。';
+      }
+      if (saveBtn) {
+        saveBtn.hidden = !canAutoSave;
+        saveBtn.textContent = '自动存档并退出';
+      }
+      if (directBtn) directBtn.textContent = canAutoSave ? '不保存退出' : '确认退出';
+    } else {
+      if (titleEl) titleEl.textContent = '确认退回初始界面？';
+      if (descEl) {
+        descEl.textContent = canAutoSave
+          ? '即将退出当前对局并返回初始主界面。是否先存入「季末自动存档」？'
+          : '尚未正式立社启卷，退回初始界面不会保留当前选址草图。';
+      }
+      if (saveBtn) {
+        saveBtn.hidden = !canAutoSave;
+        saveBtn.textContent = '自动存档并返回';
+      }
+      if (directBtn) directBtn.textContent = canAutoSave ? '不保存返回' : '确认返回';
+    }
+
+    let resolved = false;
+    const ac = new AbortController();
+    const finish = (choice) => {
+      if (resolved) return;
+      resolved = true;
+      dlg.returnValue = '';
+      ac.abort();
+      activeConfirmCleanup = null;
+      if ((choice === 'save_leave' || choice === 'leave') && typeof onConfirm === 'function') {
+        onConfirm(choice);
+      }
+    };
+
+    dlg.returnValue = '';
+    dlg.addEventListener('close', () => finish(dlg.returnValue || 'cancel'), { signal: ac.signal });
+
+    // Fallback for headless DOM stubs without native form[method=dialog] close behavior
+    const wireFallback = (btn, val) => {
+      btn?.addEventListener('click', () => {
+        if (typeof dlg.showModal !== 'function') {
+          dlg.open = false;
+          dlg.hidden = true;
+          dlg.returnValue = val;
+          finish(val);
+        }
+      }, { signal: ac.signal });
+    };
+    wireFallback(cancelBtn, 'cancel');
+    wireFallback(saveBtn, 'save_leave');
+    wireFallback(directBtn, 'leave');
+
+    activeConfirmCleanup = () => ac.abort();
+
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else {
+      dlg.hidden = false;
+      dlg.open = true;
+    }
+  }
+
+  function performQuit() {
+    launched = false;
+    stopPrologueVideo();
+    openPreGameSettings(false);
+    const audio = getSharedAudio();
+    try { audio?.bgm?.pause?.(); } catch (_err) {}
+    if (titleShell) titleShell.hidden = true;
+    if (prologueShell) prologueShell.hidden = true;
+    if (gameShell) gameShell.hidden = true;
+    if (el('settings-modal')) el('settings-modal').hidden = true;
+    if (exitScreen) exitScreen.hidden = false;
+    try { window.close?.(); } catch (_err) {}
+  }
+
+  function enterSandbox(route = selectedRoute, difficulty = selectedDiff, mode = 'solo', opts = {}) {
+    if (launched) return null;
     launched = true;
-    cancelAnimationFrame(frame);
-    video.pause();
-    prologueShell.hidden = true;
-    gameShell.hidden = false;
-    const ctrl = window.HedongHUD.createGameController(route, difficulty);
+    abortPreGameSettings();
+    stopPrologueVideo();
+    if (titleShell) titleShell.hidden = true;
+    if (prologueShell) prologueShell.hidden = true;
+    if (exitScreen) exitScreen.hidden = true;
+    if (gameShell) gameShell.hidden = false;
+    const ctrl = window.HedongHUD.createGameController(route, difficulty, mode);
     ctrl.start();
+    if (opts.loadSlotKey && typeof ctrl.loadSlot === 'function') {
+      ctrl.loadSlot(opts.loadSlotKey);
+    }
     ctrl.audio?.unlock?.();
     window.__HEDONG_GAME__ = ctrl;
+    return ctrl;
   }
 
-  el('start-prologue').addEventListener('click', () => {
-    cover.hidden = true;
-    video.currentTime = 0;
-    video.play().catch(() => {});
-    playIcon.textContent = 'Ⅱ';
-    frame = requestAnimationFrame(tick);
+  el('btn-title-continue')?.addEventListener('click', () => {
+    const saves = scanAllSaves();
+    const latest = saves[0];
+    if (!latest) return;
+    getSharedAudio()?.play?.('click');
+    enterSandbox(latest.route || 'farm', latest.difficulty || 'easy', latest.mode || 'solo', { loadSlotKey: latest.slotKey });
+  });
+  el('btn-title-load')?.addEventListener('click', openLoadDialog);
+  el('btn-title-new')?.addEventListener('click', () => {
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.play?.('click');
+    showSetup();
+  });
+  el('btn-title-settings')?.addEventListener('click', () => {
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.play?.('click');
+    openPreGameSettings(el('settings-modal')?.hidden !== false);
+  });
+  el('btn-title-quit')?.addEventListener('click', () => {
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.play?.('click');
+    openLeaveConfirm({
+      action: 'quit_game',
+      canAutoSave: false,
+      onConfirm: () => performQuit(),
+    });
+  });
+  el('btn-title-motion-toggle')?.addEventListener('click', (e) => {
+    const bgMap = el('title-bg-map');
+    if (!bgMap) return;
+    const paused = bgMap.classList.toggle('motion-paused');
+    e.currentTarget.textContent = paused ? '开启动态' : '暂停背景';
+  });
+  el('btn-exit-back-title')?.addEventListener('click', () => {
+    getSharedAudio()?.play?.('click');
+    showTitleScreen();
+  });
+  el('btn-setup-back-title')?.addEventListener('click', () => {
+    getSharedAudio()?.play?.('click');
+    showTitleScreen();
+  });
+  el('btn-cover-back-title')?.addEventListener('click', () => {
+    getSharedAudio()?.play?.('click');
+    showTitleScreen();
+  });
+  el('btn-setup-watch-prologue')?.addEventListener('click', () => {
+    getSharedAudio()?.play?.('click');
+    playPrologueVideo('setup');
   });
 
-  el('skip-to-sandbox').addEventListener('click', () => enterSandbox('farm', 'easy'));
-  el('skip-prologue').addEventListener('click', showSetup);
-  playBtn.addEventListener('click', () => {
+  el('start-prologue')?.addEventListener('click', () => playPrologueVideo('setup'));
+  el('skip-to-sandbox')?.addEventListener('click', () => enterSandbox('farm', 'easy'));
+  el('enter-spectator')?.addEventListener('click', () => enterSandbox('farm', 'easy', 'spectator'));
+  el('skip-prologue')?.addEventListener('click', showSetup);
+  for (const id of ['enter-companion', 'setup-companion']) {
+    el(id)?.addEventListener('click', () => enterSandbox('farm', selectedDiff, 'companion'));
+  }
+  for (const id of ['enter-ai-test', 'setup-ai-test']) {
+    el(id)?.addEventListener('click', () => enterSandbox('farm', 'easy', 'test'));
+  }
+
+  playBtn?.addEventListener('click', () => {
+    if (!video) return;
     if (video.paused) {
-      cover.hidden = true;
-      video.play().catch(() => {});
-      playIcon.textContent = 'Ⅱ';
+      if (cover) cover.hidden = true;
+      video.play?.().catch(() => {});
+      if (playIcon) playIcon.textContent = 'Ⅱ';
       frame = requestAnimationFrame(tick);
     } else {
-      video.pause();
-      playIcon.textContent = '▶';
+      video.pause?.();
+      if (playIcon) playIcon.textContent = '▶';
     }
   });
 
-  el('audio-toggle').addEventListener('click', (e) => {
+  el('audio-toggle')?.addEventListener('click', (e) => {
+    if (!video) return;
     video.muted = !video.muted;
     e.currentTarget.setAttribute('aria-pressed', String(!video.muted));
   });
 
   chapters.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
-      cover.hidden = true;
+      if (!video) return;
+      if (cover) cover.hidden = true;
       video.currentTime = acts[idx].start;
-      video.play().catch(() => {});
-      playIcon.textContent = 'Ⅱ';
+      video.play?.().catch(() => {});
+      if (playIcon) playIcon.textContent = 'Ⅱ';
       frame = requestAnimationFrame(tick);
     });
   });
 
-  video.addEventListener('ended', showSetup);
+  video?.addEventListener?.('ended', () => {
+    if (videoReturnMode === 'setup') showSetup();
+    else showTitleScreen();
+  });
 
-  for (const btn of document.querySelectorAll('.route-card')) {
+  for (const btn of document.querySelectorAll?.('.route-card') || []) {
     btn.addEventListener('click', () => {
       selectedRoute = btn.dataset.route;
       document.querySelectorAll('.route-card').forEach((b) => b.classList.toggle('active', b === btn));
     });
   }
 
-  for (const btn of document.querySelectorAll('.diff-card')) {
+  for (const btn of document.querySelectorAll?.('.diff-card') || []) {
     btn.addEventListener('click', () => {
       selectedDiff = btn.dataset.diff;
       document.querySelectorAll('.diff-card').forEach((b) => b.classList.toggle('active', b === btn));
     });
   }
 
-  el('enter-world').addEventListener('click', () => enterSandbox(selectedRoute, selectedDiff));
+  el('enter-world')?.addEventListener('click', () => enterSandbox(selectedRoute, selectedDiff));
 
-  document.addEventListener('keydown', (e) => {
-    if (!setupPanel.hidden && (e.key === '1' || e.key === '2')) {
+  document.addEventListener?.('keydown', (e) => {
+    if (setupPanel && !setupPanel.hidden && (e.key === '1' || e.key === '2')) {
       selectedRoute = e.key === '1' ? 'farm' : 'bandit';
       document.querySelectorAll('.route-card').forEach((b) => b.classList.toggle('active', b.dataset.route === selectedRoute));
     }
   });
+
+  refreshTitleSaves();
+
+  window.HedongTitleMenu = {
+    scanAllSaves,
+    refreshTitleSaves,
+    showTitleScreen,
+    showSetup,
+    openPreGameSettings,
+    openLoadDialog,
+    openLeaveConfirm,
+    performQuit,
+    enterSandbox,
+    isLaunched: () => launched,
+  };
 })();

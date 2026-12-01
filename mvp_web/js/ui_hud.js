@@ -2,16 +2,28 @@
  * ui_hud.js — P 社桌面端三页签 HUD、空格暂停、全局音效/BGM、政策冷却、猎户告警与攻村事件绑定
  */
 window.HedongHUD = (() => {
-  function createGameController(route = 'farm', difficulty = 'easy') {
-    const audio = new window.HedongAudio.AudioEngine();
+  function createGameController(route = 'farm', difficulty = 'easy', mode = 'solo') {
+    const audio = (typeof window !== 'undefined' && window.__HEDONG_SHARED_AUDIO__)
+      ? window.__HEDONG_SHARED_AUDIO__
+      : new window.HedongAudio.AudioEngine();
+    if (typeof window !== 'undefined') window.__HEDONG_SHARED_AUDIO__ = audio;
+    let destroyed = false;
     const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
-    sim.initCampaign(route, difficulty);
+    sim.initCampaign(route, difficulty, { spectator: mode === 'spectator' });
     const actorsMgr = new window.HedongActors.ActorsManager(sim, audio);
     const eventEngine = new window.HedongEvents.EventEngine(sim, actorsMgr, audio);
     const ledger = window.HedongWar ? new window.HedongWar.WarLedger(sim, actorsMgr) : null;
     sim.warLedger = ledger;
-    let warLedgerPanel;
-    const saveKey = (slot) => 'hedong_v5_save_' + slot;
+    if (typeof window !== 'undefined') {
+      window.__chunqiuApp = { sim, actors: actorsMgr, eventEngine, ledger, mode };
+    }
+    const campaign = (mode === 'solo' || mode === 'spectator') ? null : new window.HedongCompanion.CompanionCampaign(sim, actorsMgr, eventEngine, ledger, mode);
+    if (mode === 'test') sim.randomSource = () => campaign.random();
+    if (campaign) campaign.loadFixture();
+    let companionPanel;
+    const companionAgent = mode === 'companion'
+      ? new window.HedongCompanionAgent.CompanionAgent(campaign, () => companionPanel?.render(true)) : null;
+    const saveKey = (slot) => mode === 'solo' ? 'hedong_v5_save_' + slot : 'hedong_v5_' + mode + '_save_' + slot;
 
     // V7.0：取消开局零成本白嫖斥候；仅于人力槽分配 1–2 户后实人成编（占山初始先由同步校验决定）
     if (sim.playerSettlementId) {
@@ -225,7 +237,7 @@ window.HedongHUD = (() => {
           ? (customArcherCount > 0
             ? `对步/弓需前排 ≥ 1:1 护阵；对游骑/战车需前排 ≥ 2:1 · 弓箭手另耗 ${customArcherCount * 3} 木石 / ${customArcherCount * 2} 财`
             : '对步/弓需前排 ≥ 1:1 护阵；对游骑/战车需前排 ≥ 2:1 · 弓箭手每名另耗 3 木石 / 2 财')
-          : 'T3 豪强坞堡解锁弓箭手（每名另耗 3 木石 / 2 财）';
+          : 'T3 垒壁大鄙解锁弓箭手（每名另耗 3 木石 / 2 财）';
       }
       if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
         const g2Val = Math.floor(customDraftCount / 3);
@@ -550,7 +562,13 @@ window.HedongHUD = (() => {
           }
           if (sim.phase === 'founding') {
             const occ = sim.inspectFoundingOccupancy(prov.id);
-            tooltip.innerHTML = `
+            const isBanditFound = sim.route === 'bandit';
+            tooltip.innerHTML = isBanditFound ? `
+              <div class="tt-title">${occ.isClassicZhongzuo ? '中左匪谷旧址' : '未探山域'}</div>
+              <div class="tt-sub">立寨前全图迷雾 · 仅可勘察人烟与山势</div>
+              <div class="tt-row"><span>山势 / 人烟</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
+              <div class="tt-row"><span>立寨踏勘</span><b style="color:${occ.ok ? '#7fc087' : '#e07b68'}">${occ.ok ? '无人山险 · 可占山立寨' : occ.reason}</b></div>
+            ` : `
               <div class="tt-title">未探荒域</div>
               <div class="tt-sub">立社前全图迷雾 · 仅可勘察人烟</div>
               <div class="tt-row"><span>人烟情况</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
@@ -736,7 +754,7 @@ window.HedongHUD = (() => {
               ? `${name}:中立`
               : `${name}:友好`);
       const dipTag = $('hud-diplomacy-tag');
-      dipTag.textContent = `${fmtDip('解邑城', sim.diplomacy.jieyi)} · ${fmtDip('曲沃镇', sim.diplomacy.quwo)}${hVillages.length > 0 ? ` · 敌村:${hVillages.length}` : ' · 诸村中立'}`;
+      dipTag.textContent = `${fmtDip('解邑城', sim.diplomacy.jieyi)} · ${fmtDip('曲沃邑', sim.diplomacy.quwo)}${hVillages.length > 0 ? ` · 敌村:${hVillages.length}` : ' · 诸村中立'}`;
       dipTag.classList.toggle('alert', sim.diplomacy.jieyi === 'hostile' || sim.diplomacy.quwo === 'hostile' || sim.diplomacy.jieyi === 'warned' || hVillages.length > 1);
       const cal = typeof sim.getCalendarInfo === 'function' ? sim.getCalendarInfo() : null;
       $('hud-date').textContent = cal
@@ -757,10 +775,11 @@ window.HedongHUD = (() => {
         const psMainTop = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
         const isT4Top = Boolean(psMainTop && (psMainTop.tier || 1) >= 4);
         const patrolCount = isT4Top ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
+        const patrolCapTop = isT4Top && typeof sim.getPatrolGuardCap === 'function' ? sim.getPatrolGuardCap(psMainTop) : 0;
         const levyCount = actorsMgr.getDeployedMenForSettlement('player_main');
         const levyCapTop = psMainTop ? sim.getSettlementMaxArmyCap(psMainTop) : (sim.getMainLevyCap ? sim.getMainLevyCap() : 0);
         $('res-army-patrol').hidden = !isT4Top;
-        $('res-army-patrol-count').textContent = patrolCount;
+        $('res-army-patrol-count').textContent = `${patrolCount}/${patrolCapTop}`;
         $('res-army-levy').textContent = `征兵 ${levyCount}/${levyCapTop}`;
       }
       const psTopPop = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
@@ -802,8 +821,17 @@ window.HedongHUD = (() => {
 
     function renderMapBanner() {
       if (sim.phase === 'founding') {
-        if ($('banner-title')) $('banner-title').textContent = '第一步 · 素图盲勘：从无人之处择一立社';
-        if ($('banner-desc')) $('banner-desc').textContent = '全图尚在迷雾之中，点击地图仅知「有人 / 无人」；立社后再遣斥候四方探图。';
+        const isBanditFound = sim.route === 'bandit';
+        if ($('banner-title')) {
+          $('banner-title').textContent = isBanditFound
+            ? '第一步 · 择山立寨：于丘陵林谷择一无人险地'
+            : '第一步 · 素图盲勘：从无人之处择一立社';
+        }
+        if ($('banner-desc')) {
+          $('banner-desc').textContent = isBanditFound
+            ? '占山成王须择丘陵、密林、溪谷或深山险隘立 T2 山寨（不限水距）；也可一键选中「中左匪谷」旧址。'
+            : '全图尚在迷雾之中，点击地图仅知「有人 / 无人」；立社后再遣斥候四方探图。';
+        }
         return;
       }
       const ps = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
@@ -894,16 +922,41 @@ window.HedongHUD = (() => {
         settlePanel.hidden = true;
         renderMapBanner();
 
+        const isBanditFound = sim.route === 'bandit';
+        if ($('found-panel-kicker')) {
+          $('found-panel-kicker').textContent = isBanditFound
+            ? '第一步 · 择山立寨（丘陵 / 密林 / 溪谷 / 深山）'
+            : '第一步 · 盲图踏勘（未识全貌）';
+        }
+        $('btn-confirm-found').textContent = isBanditFound ? '在此占山立寨（T2 山寨木砦）' : '在此立桩建村';
+        $('btn-auto-found').textContent = isBanditFound ? '寻一处无人山险（可连点换山）' : '寻一处无人良地';
+        const zzBtn = $('btn-found-zhongzuo');
+        if (zzBtn) {
+          const classicTileId = isBanditFound && typeof sim.getClassicBanditStartTileId === 'function'
+            ? sim.getClassicBanditStartTileId()
+            : null;
+          zzBtn.hidden = !classicTileId;
+        }
+
         if (!selectedFoundTileId) {
-          $('found-prov-name').textContent = '点击素图任意地块勘察人烟';
+          $('found-prov-name').textContent = isBanditFound
+            ? '点击素图任意山地/林丘勘察寨址'
+            : '点击素图任意地块勘察人烟';
           $('found-prov-stats').innerHTML = '';
-          $('found-validation').textContent = '各中立村落每局随机迁徙，尚未遣斥前地形与村名不明；请择一无人且宜垦处立桩。';
+          $('found-validation').textContent = isBanditFound
+            ? '占山成王不限水距，须择丘陵、密林、山麓溪谷或深山险隘无人处立 T2 山寨；也可点下方按钮选中经典「中左匪谷」旧址。'
+            : '各中立村落每局随机迁徙，尚未遣斥前地形与村名不明；请择一无人且宜垦处立桩。';
           $('found-validation').className = 'validation-msg';
           $('btn-confirm-found').disabled = true;
         } else {
           const occ = sim.inspectFoundingOccupancy(selectedFoundTileId);
-          $('found-prov-name').textContent = `待勘地块 #${selectedFoundTileId}`;
-          $('found-prov-stats').innerHTML = `
+          $('found-prov-name').textContent = isBanditFound && occ.isClassicZhongzuo
+            ? `中左匪谷旧址（地块 #${selectedFoundTileId}）`
+            : `待勘地块 #${selectedFoundTileId}`;
+          $('found-prov-stats').innerHTML = isBanditFound ? `
+            <div><span>人烟 / 山势</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
+            <div><span>地形勘察</span><b>${occ.terrainName || '未知'}${occ.ok ? '（符合占山立寨地势）' : ''}</b></div>
+          ` : `
             <div><span>人烟侦察</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
             <div><span>舆图细节</span><b>迷雾未开（立社遣斥后方显地形与道路）</b></div>
           `;
@@ -921,7 +974,7 @@ window.HedongHUD = (() => {
         const zName = ['内圈', '中圈', '外圈'][ps.zone] || '河东';
         const tierLabel = ps.kind === 'bandit'
           ? 'T2 山寨木砦'
-          : ({ 1: 'T1 普通散村', 2: 'T2 木栅村', 3: 'T3 豪强坞堡', 4: 'T4 重镇大邑', 5: 'T5 普通城', 6: 'T6 国都大城' }[ps.tier] || `T${ps.tier} 宗聚`);
+          : ({ 1: 'T1 野鄙小聚', 2: 'T2 筑栅鄙村', 3: 'T3 垒壁大鄙', 4: 'T4 邑', 5: 'T5 大城', 6: 'T6 诸侯国都' }[ps.tier] || `T${ps.tier} 宗聚`);
         $('settle-zone-tag').textContent = `${zName} · 占地 ${ps.tiles.length} 块 / ${sim.getTerritoryArea(ps.tiles)} 面积`;
         $('settle-name').textContent = sim.getPlayerSettlementLabel(ps);
         $('settle-tier').textContent = tierLabel;
@@ -1196,15 +1249,25 @@ window.HedongHUD = (() => {
         const isT4Gov = Boolean(ps && (ps.tier || 1) >= 4);
         patrolRow.hidden = !isT4Gov;
         const pVal = isT4Gov ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
-        if ($('lb-patrol')) $('lb-patrol').textContent = pVal;
+        const pCap = isT4Gov && typeof sim.getPatrolGuardCap === 'function' ? sim.getPatrolGuardCap(ps) : 0;
+        const patRad = isT4Gov && typeof sim.getPatrolRadiusForSettlement === 'function' ? sim.getPatrolRadiusForSettlement(ps) : 14;
+        if ($('lb-patrol')) $('lb-patrol').textContent = `${pVal}/${pCap}`;
+        if (typeof patrolRow.querySelectorAll === 'function') {
+          patrolRow.querySelectorAll('button[data-labor="patrol"]').forEach((b) => {
+            const d = Number(b.dataset?.delta || 0);
+            if (d > 0) b.disabled = pVal >= pCap;
+            else if (d < 0) b.disabled = pVal <= 0;
+          });
+        }
         if ($('hint-labor-patrol')) {
           const eqP = typeof sim.computeStabilityEquilibrium === 'function' ? sim.computeStabilityEquilibrium() : { patrolBonus: 0 };
           const pGrain = Math.round(pVal * 1.2);
           const inCamp = sim.patrolGuardState?.mode === 'campaign';
-          const covNote = !inCamp && patrolCov > 0 ? ` · 兼管隶农省${patrolCov}户` : '';
+          const inDefZone = sim.patrolGuardState?.inDefenseZone !== false;
+          const covNote = !inCamp && inDefZone && patrolCov > 0 ? ` · 兼管隶农省${patrolCov}户` : '';
           $('hint-labor-patrol').textContent = pVal <= 0
-            ? '(T4常驻脱产兵 · 不占征兵且可兼管隶农)'
-            : `(常驻${pVal}人 · 季耗${pGrain}粮 · ${inCamp ? '征战中暂停稳盘' : `稳+${eqP.patrolBonus}`}${covNote} · 免折减)`;
+            ? `(上限${pCap}人 · 巡防${patRad}格/视野4格 · 满编稳+12 / 空城-8 · 助守主城)`
+            : `(常驻${pVal}/${pCap}人 · 巡防${patRad}格 · 季耗${pGrain}粮 · ${(inCamp || !inDefZone) ? `出征/离防(50空城 · 稳${eqP.patrolBonus})` : `稳+${eqP.patrolBonus}`}${covNote} · 免折减)`;
         }
       }
       const saltRow = $('labor-row-salt');
@@ -1294,7 +1357,7 @@ window.HedongHUD = (() => {
 
       const lockedItems = [];
       if (!sim.bitterSaltUnlocked) lockedItems.push({ name: '🧂 煎熬苦盐', req: '需在「方舆」荒滩寻盐或研习启盐解锁' });
-      if (!ps || (ps.tier || 1) < 4) lockedItems.push({ name: '🛡 常驻巡逻卫队', req: '需主邑晋升 T4 重镇大邑开启' });
+      if (!ps || (ps.tier || 1) < 4) lockedItems.push({ name: '🛡 常驻巡逻卫队', req: '需主邑晋升 T4「邑」开启' });
       if (!sim.hasTech('tech_pol_3')) lockedItems.push({ name: '📜 爰田释奴授田', req: '需点亮「礼法军政 · 爰田改制」（位于礼政 · 名分）' });
       const lockedFold = $('govern-locked-details');
       const lockedList = $('govern-locked-list');
@@ -1350,11 +1413,24 @@ window.HedongHUD = (() => {
         ? ` · 再调 +${Math.max(0, sim.getWaterHouseholdsNeededForLv(defLvNow + 1) - waterHh)} 户升 Lv.${defLvNow + 1}`
         : (defCapNow < 3 ? ` · 研习农耕格物可提上限至 Lv.${defCapNow + 1}` : ' · 已达最高防洪等级');
       const patrolMenNow = (ps && (ps.tier || 1) >= 4) ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
+      const patrolCapNow = (ps && (ps.tier || 1) >= 4 && typeof sim.getPatrolGuardCap === 'function') ? sim.getPatrolGuardCap(ps) : 0;
+      const patrolRadNow = (ps && (ps.tier || 1) >= 4 && typeof sim.getPatrolRadiusForSettlement === 'function') ? sim.getPatrolRadiusForSettlement(ps) : 14;
       const levyMenNow = actorsMgr.getDeployedMenForSettlement('player_main');
-      const patrolModeTxt = sim.patrolGuardState?.mode === 'campaign' ? '出征状态' : '本土巡防';
+      const patrolModeTxt = sim.patrolGuardState?.mode === 'campaign'
+        ? '出征中(主城空城)'
+        : (sim.patrolGuardState?.inSiegeZone ? '在城协防(<=3格)' : '外巡远郊(>3格)');
+      const mainDefSpec = (ps && (ps.tier || 1) >= 4 && typeof actorsMgr._getSiegeGarrisonSpec === 'function')
+        ? actorsMgr._getSiegeGarrisonSpec(ps)
+        : null;
+      const mainGarrisonLine = mainDefSpec
+        ? (mainDefSpec.isEmptyTown
+          ? `空城 50 人（巡防未在 3 格内，仅余 50 城卒）`
+          : `${mainDefSpec.expectedHp} 人（50 城卒 + ${mainDefSpec.patrolHp} 在防巡卫）`)
+        : '民丁乡勇守村（T4「邑」起改为 50+巡卫）';
       $('village-defense-status').innerHTML = `
         <div><b>主邑征兵：</b>${levyMenNow}/${maxArmyCap} 人（非脱产民户 ${(sim.totalHouseholds() - patrolMenNow - (sim.labor?.recon || 0))}×${(sim.totalWarSeasonsLeft || 0) > 0 ? '0.68' : '0.50'}）</div>
-        <div><b>常驻巡卫：</b>${(ps && (ps.tier || 1) >= 4) ? `${patrolMenNow} 人（${patrolModeTxt} · 于「治邑」调户 · 免劳作折减）` : '未解锁（T4 重镇开启）'}</div>
+        <div><b>常驻巡卫：</b>${(ps && (ps.tier || 1) >= 4) ? `${patrolMenNow}/${patrolCapNow} 人（${patrolModeTxt} · 巡防${patrolRadNow}格/视野4格 · 于「治邑」调户 · 免劳作折减）` : '未解锁（T4 邑开启）'}</div>
+        <div><b>主邑守备：</b>${mainGarrisonLine}</div>
         <div><b>征召占役：</b>征召 ${sim.mobilizedHouseholds || 0} 人（按效率折减不拆槽） · 出差 ${sim.expeditionLaborLocked || 0} 户</div>
         <div><b>抗洪堤防：</b>Lv.${defLvNow} / 科技上限 Lv.${defCapNow}（当前治水 ${waterHh} 户${nextFloodHint}）${sim.floodPeakActive ? `（🌊 ${sim.currentFloodLevel} 级洪峰过境！）` : ''}</div>
         <div class="sub-note" style="font-size:11px;color:#b8aa8a;margin-top:2px;">堤防户数门槛：Lv.1 需 ${needFlood1} 户(12%) · Lv.2 需 ${needFlood2} 户(22%${defCapNow < 2 ? '·需科技' : ''}) · Lv.3 需 ${needFlood3} 户(30%${defCapNow < 3 ? '·需科技' : ''})</div>
@@ -1369,7 +1445,7 @@ window.HedongHUD = (() => {
         if (!nextSpec || ps.tier >= 6) {
           upBtn.disabled = true;
           $('upgrade-main-badge').textContent = '已臻极境';
-          $('upgrade-main-desc').textContent = `主邑已臻 T6 国都大城（人口上限 ${popCapNow} 户 · 附庸上限 ${sim.getMaxVassalsCap()} 席）`;
+          $('upgrade-main-desc').textContent = `主邑已臻 T6 诸侯国都（人口上限 ${popCapNow} 户 · 附庸上限 ${sim.getMaxVassalsCap()} 席）`;
         } else {
           const req = nextSpec.upgradeReq;
           const ctrlCnt = sim.getControlledSettlementCount();
@@ -1635,7 +1711,7 @@ window.HedongHUD = (() => {
 
     function renderPolicyTab(onlySubtab = null) {
       const psPol = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
-      const tierLabelPol = psPol ? ({ 1: 'T1 散村', 2: 'T2 木栅村', 3: 'T3 豪强坞堡', 4: 'T4 重镇大邑', 5: 'T5 普通城', 6: 'T6 国都大城' }[psPol.tier] || `T${psPol.tier} 宗聚`) : '未立社';
+      const tierLabelPol = psPol ? ({ 1: 'T1 野鄙小聚', 2: 'T2 筑栅鄙村', 3: 'T3 垒壁大鄙', 4: 'T4 邑', 5: 'T5 大城', 6: 'T6 诸侯国都' }[psPol.tier] || `T${psPol.tier} 宗聚`) : '未立社';
       if ($('policy-sticky-title')) $('policy-sticky-title').textContent = psPol ? sim.getPlayerSettlementLabel(psPol) : '主邑礼政';
       if ($('policy-sticky-tier')) $('policy-sticky-tier').textContent = tierLabelPol;
       if ($('sticky-pol-stab')) $('sticky-pol-stab').textContent = String(Math.round(sim.stability));
@@ -1663,11 +1739,13 @@ window.HedongHUD = (() => {
         renderVassalBatch();
         const isT4Pol = Boolean(psPol && (psPol.tier || 1) >= 4);
         const patMenPol = isT4Pol ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
-        if ($('policy-patrol-badge')) $('policy-patrol-badge').textContent = isT4Pol ? `${patMenPol} 人` : '需 T4';
+        const patCapPol = isT4Pol && typeof sim.getPatrolGuardCap === 'function' ? sim.getPatrolGuardCap(psPol) : 0;
+        const patRadPol = isT4Pol && typeof sim.getPatrolRadiusForSettlement === 'function' ? sim.getPatrolRadiusForSettlement(psPol) : 14;
+        if ($('policy-patrol-badge')) $('policy-patrol-badge').textContent = isT4Pol ? `${patMenPol}/${patCapPol} 人` : '需 T4';
         if ($('policy-patrol-status')) {
           $('policy-patrol-status').textContent = isT4Pol
-            ? `当前常驻巡卫 ${patMenPol} 人（${sim.patrolGuardState?.mode === 'campaign' ? '出征中' : '本土巡防'}），点此直达「治邑 · 人力」增减编制。`
-            : 'T4 重镇大邑开启常驻脱产巡卫，解锁后可于「治邑 · 人力」调编。';
+            ? `当前常驻巡卫 ${patMenPol}/${patCapPol} 人（巡防${patRadPol}格 · ${sim.patrolGuardState?.mode === 'campaign' ? '出征中(主城变50空城)' : (sim.patrolGuardState?.inSiegeZone ? '在防协守(50+' + patMenPol + ')' : '外巡远郊(城内50)')}），点此直达「治邑 · 人力」增减编制。`
+            : 'T4「邑」开启常驻脱产巡卫，解锁后可于「治邑 · 人力」调编。';
         }
       }
       const pArmy = (doDraft) ? actorsMgr.getMainSettlementArmy() : null;
@@ -1763,8 +1841,8 @@ window.HedongHUD = (() => {
           .filter((s) => !s.is_reserved_slot && sim.isSettlementHostile(s))
           .map((s) => s.name);
         $('diplomacy-overview').innerHTML = `
-          <div><span>解邑城（国都 · 蓝）</span><b style="color:${jStance.color}">${jStance.label}</b></div>
-          <div><span>曲沃镇（重镇 · 青紫）</span><b style="color:${qStance.color}">${qStance.label}</b></div>
+          <div><span>解邑城（T5 大城 · 蓝）</span><b style="color:${jStance.color}">${jStance.label}</b></div>
+          <div><span>曲沃邑（T5 大城 · 青紫）</span><b style="color:${qStance.color}">${qStance.label}</b></div>
           <div><span>河东诸村与敌对名单</span><b style="color:${hostileNames.length > 0 ? '#ff6b57' : '#e6c366'}">${hostileNames.length > 0 ? `敌对(${hostileNames.length})：${hostileNames.slice(0, 4).join('、')}` : '诸村安靖（直辖连坐 · 虚封无波）'}</b></div>
           <div><span>北境戎狄与中条山匪</span><b style="color:#ff5d4a">赤红敌对（散户可互市 / 部落可雇）</b></div>
           <div><span>解邑官道斥候</span><b>${tScout && sim.isVisible(tScout.provId) && tScoutProv ? `${tScoutProv.name} (${tScoutProv.is_official_road ? '官道+50%速' : '巡路'})` : '视野之外巡哨中'}</b></div>
@@ -2362,9 +2440,15 @@ window.HedongHUD = (() => {
       }
 
       const protectorName = s?.protectorId
-        ? (sim.settlementById.get(s.protectorId)?.name || (s.protectorId === 'town_quwo' ? '曲沃镇' : '解邑城'))
+        ? (sim.settlementById.get(s.protectorId)?.name || (s.protectorId === 'town_quwo' ? '曲沃邑' : '解邑城'))
         : '解邑城';
       const isHegemonCap = s && sim.isHegemonCapital ? sim.isHegemonCapital(s) : false;
+      const gInspSpec = (s && !s.is_reserved_slot && (s.tier || 1) >= 4 && typeof actorsMgr._getSiegeGarrisonSpec === 'function')
+        ? actorsMgr._getSiegeGarrisonSpec(s)
+        : null;
+      const inspDefTag = gInspSpec
+        ? (gInspSpec.isEmptyTown ? ' · 空城50守卒' : ` · 50+${gInspSpec.patrolHp}守城`)
+        : '';
       const settleScopeStr = s
         ? (s.is_reserved_slot
             ? '待垦荒野留白位（未建村）'
@@ -2376,24 +2460,24 @@ window.HedongHUD = (() => {
                     : s.isVassal
                       ? `外姓附庸（忠诚 ${s.vassalLoyalty ?? 72}）`
                     : (s.id === 'cap_luoyi' || s.subType === 'royal_capital')
-                      ? 'T7 天子王都（周室东都 · 紫金宫阙 · 禁卫严防）'
+                      ? 'T7 王畿·周王城（东周王畿 · 紫金宫阙 · 禁卫严防）'
                       : isHegemonCap
-                        ? '🏆 T7 春秋霸主国都（T6 国都基底 · 军政财用冠绝诸侯）'
+                        ? '🏆 T7 春秋霸主盟都（T6 诸侯国都基底 · 军政财用冠绝诸侯）'
                         : ((Number(s.tier) || 1) >= 6 || s.hierarchy === 'capital')
-                          ? 'T6 诸侯国都（朱金 · 重城外廓 · 宗社虎贲守御）'
-                          : (sim.isOriginalMajorCapital(s) || s.hierarchy === 'city' || (Number(s.tier) || 1) === 5)
-                            ? 'T5 普通城（蓝 · 亲卫战车守御）'
-                            : (sim.isOriginalMajorTown(s) || s.hierarchy === 'town' || (Number(s.tier) || 1) === 4)
-                              ? 'T4 重镇大邑（青紫 · 精锐步卒驻守）'
+                          ? `T6 诸侯国都（朱金 · 重城外廓${inspDefTag}）`
+                          : (sim.isOriginalMajorCapital(s) || sim.isOriginalMajorTown(s) || s.hierarchy === 'city' || (Number(s.tier) || 1) === 5)
+                            ? `T5 大城（重城高垣${inspDefTag}）`
+                            : (s.hierarchy === 'town' || (Number(s.tier) || 1) === 4)
+                              ? `T4 邑（夯土城垣${inspDefTag}）`
                               : ((Number(s.tier) || 1) === 3 && String(s.id || '').startsWith('town_'))
-                                ? 'T3 边邑重关（雄关甲士守御）'
+                                ? 'T3 边鄙要塞（雄关甲士守御）'
                                 : (s.subType === 'stronghold' || s.owner === 'haochi_npc')
-                                  ? 'T3 豪强坞堡（孤立重防）'
+                                  ? 'T3 垒壁大鄙（孤立重防）'
                                   : s.subType === 'direct'
-                                    ? `${protectorName}直辖腹心村（打即交恶）`
+                                    ? `${protectorName}直辖腹心鄙村（打即交恶）`
                                     : s.subType === 'nominal'
-                                      ? `${protectorName}口头庇护村（打不报镇）`
-                                      : (sim.isSettlementHostile(s) ? '已将我宗标为敌对' : '远方中立诸村')
+                                      ? `${protectorName}口头庇护村（打不惊动大城）`
+                                      : (sim.isSettlementHostile(s) ? '已将我宗标为敌对' : '远方中立诸鄙')
               }`)
         : null;
 
@@ -2427,6 +2511,13 @@ window.HedongHUD = (() => {
         }
       }
 
+      const settleTraits = (s && !s.is_reserved_slot && typeof sim.getSettlementTraits === 'function')
+        ? sim.getSettlementTraits(s)
+        : [];
+      const settleTraitsHtml = settleTraits.length > 0
+        ? `<div><span>城邑特质</span><div class="settlement-trait-badges">${settleTraits.map((tr) => `<span class="settlement-trait-badge is-${tr.kind || 'neutral'}" title="${String(tr.detail || '').replace(/"/g, '&quot;')}"><b>${tr.name}</b><small>${tr.summary}</small></span>`).join('')}</div></div>`
+        : '';
+
       $('inspect-details').innerHTML = `
         <div><span>地块名称</span><b>${p.name} (#${p.id})${p.has_spring ? ` · 🏔 ${p.spring_name}` : ''}</b></div>
         <div><span>地貌 / 水网</span><b>${sim.getTerrainName(p.terrain_id)} · ${wInfo.tag} · ${floodBadge}</b></div>
@@ -2434,6 +2525,7 @@ window.HedongHUD = (() => {
         <div><span>地形设伏掩体</span><b style="color:${sim.isAmbushEligibleTerrain(p) ? '#7fc087' : '#d96b58'}">${sim.getAmbushTerrainDesc(p)}</b></div>
         <div><span>外交与归属</span><b style="color:${stance.color}">${s ? `${sim.getPlayerSettlementLabel(s)} · ` : (ntInfo ? `${ntInfo.label} · ` : '')}${stance.label}</b></div>
         ${settleScopeStr ? `<div><span>聚落阶层 / 实情</span><b>${settleScopeStr}</b></div>` : ''}
+        ${settleTraitsHtml}
         ${s && !s.is_reserved_slot ? `<div><span>实占领地</span><b>${s.tiles.length} 块 · ${sim.getTerritoryArea(s.tiles)} 面积</b></div>` : ''}
         ${npcStockHtml}
         ${ntInfo ? `<div><span>戎狄实情 · 战备</span><b>${ntInfo.label} · 约 ${ntInfo.troops} 骑 · ${ntInfo.defText}</b></div>` : ''}
@@ -2471,9 +2563,9 @@ window.HedongHUD = (() => {
       const targetKindNow = getInspectTargetKind(p);
       const isDirectSubjectNow = sim.isDirectPlayerSubject(s);
       if (s && !s.is_reserved_slot) {
-        const tierNm = s.id === 'cap_luoyi' || s.subType === 'royal_capital' ? 'T7 天子王都'
-          : (sim.isHegemonCapital?.(s) ? 'T7 春秋霸主'
-          : ({ 1: 'T1 散村', 2: 'T2 木栅村', 3: 'T3 豪强坞堡', 4: 'T4 重镇大邑', 5: 'T5 城邑', 6: 'T6 国都大城' }[s.tier || 1] || `T${s.tier || 1}`));
+        const tierNm = s.id === 'cap_luoyi' || s.subType === 'royal_capital' ? 'T7 王畿·周王城'
+          : (sim.isHegemonCapital?.(s) ? 'T7 春秋霸主盟都'
+          : ({ 1: 'T1 野鄙小聚', 2: 'T2 筑栅鄙村', 3: 'T3 垒壁大鄙', 4: 'T4 邑', 5: 'T5 大城', 6: 'T6 诸侯国都' }[s.tier || 1] || `T${s.tier || 1}`));
         const relSticky = isDirectSubjectNow
           ? `忠心 ${sim.getVassalLoyaltyDetail(s).loyalty}/100`
           : (s.id === sim.playerSettlementId ? '我宗主邑' : `好感 ${sim.getSettlementRelScore(s.id) >= 0 ? '+' : ''}${sim.getSettlementRelScore(s.id)}`);
@@ -2712,7 +2804,12 @@ window.HedongHUD = (() => {
         const warBtn = $('btn-declare-npc-war');
         warBtn.dataset.sid = s.id;
         warBtn.disabled = !declaration.ok;
-        warBtn.title = declaration.ok ? '正式宣战，随后可邀请盟友参战' : declaration.msg;
+        warBtn.textContent = declaration.isHegemonClaimWar ? '🏆 争霸宣战（免罚）' : '正式宣战';
+        warBtn.title = declaration.ok
+          ? (declaration.isHegemonClaimWar
+            ? '凭「争霸宣称」向在位霸主正式宣战（免扣稳定与威望），随后可邀请盟友参战'
+            : '正式宣战，随后可邀请盟友参战')
+          : declaration.msg;
 
         const support = $('npc-alliance-support');
         support.hidden = !alliance;
@@ -2922,7 +3019,7 @@ window.HedongHUD = (() => {
             ? (customVassalArcherCount > 0
               ? `本次弓箭手另耗主邑 ${levyChk.woodCost} 木石 / ${levyChk.wealthCost} 财`
               : '拖动配比弓箭手（每名另耗主邑 3 木石 / 2 财）')
-            : '该属邑需升至 T3 豪强坞堡方可编练弓箭手';
+            : '该属邑需升至 T3 垒壁大鄙方可编练弓箭手';
         }
         const levyBtn = $('btn-vassal-levy');
         levyBtn.dataset.sid = s.id;
@@ -3213,14 +3310,14 @@ window.HedongHUD = (() => {
           hintEl.textContent = `${s.kind === 'bandit' || s.id === 'v_zhongzuo' ? '山匪据点' : '已翻红敌对聚落'}（守军 ${gSpec ? `${gSpec.expectedHp} 人 · ${gSpec.fortLabel}` : '敌军据守'}）：直接进攻或清剿，不计任何宣战/奇袭礼法惩罚。`;
         } else if (atkChk.isMajorCity && gSpec) {
           hintEl.style.color = '#ff7b6b';
-          hintEl.textContent = `${gSpec.riskLabel}｜守军 ${gSpec.expectedHp} 人 · ${gSpec.fortLabel}｜攻此城/镇本体将致其全境及直辖村全面翻红征讨！`;
+          hintEl.textContent = `${gSpec.riskLabel}｜守军 ${gSpec.expectedHp} 人 · ${gSpec.fortLabel}｜攻此大城国都本体将致其全境及直辖鄙全面翻红征讨！`;
         } else {
           hintEl.style.color = '';
           hintEl.textContent = esc.mode === 'direct_hostile'
             ? `⚠ 核心警告：【${s.name}】乃【${esc.parentName}】直辖近郊村！一旦动兵或奇袭，即刻触发【${esc.parentName}】全面翻红并遣大军征讨！`
             : esc.reason === 'nominal_protection'
-              ? `虚封口头庇护村：受【${esc.parentName}】名义庇护，攻伐此村不报镇求援、不引发城邑庇护探查，破寨后可二选一处置（纳为外姓附庸 / 破村掳口实主邑）。`
-              : `远方中立诸村 / 豪强坞堡${gSpec ? `（守军 ${gSpec.expectedHp} 人 · ${gSpec.fortLabel}）` : ''}：无城/镇直辖连坐，克城破寨后可择「纳为外姓附庸 / 破村掳口实主邑」（不可直接空降宗亲）。`;
+              ? `虚封口头庇护村：受【${esc.parentName}】名义庇护，攻伐此村不惊动上邦、不引发大城庇护探查，破寨后可二选一处置（纳为外姓附庸 / 破村掳口实主邑）。`
+              : `远方中立鄙村 / 垒壁大鄙${gSpec ? `（守军 ${gSpec.expectedHp} 人 · ${gSpec.fortLabel}）` : ''}：无大城直辖连坐，克城破寨后可择「纳为外姓附庸 / 破村掳口实主邑」（不可直接空降宗亲）。`;
         }
       }
     }
@@ -3354,7 +3451,7 @@ window.HedongHUD = (() => {
       const pq = actorsMgr.pendingConquest;
       const cModal = $('conquest-modal');
       renderConquestAward(pq);
-      if (pq && pq.settlement) {
+      if (pq && pq.settlement && !(mode === 'test' && pq.settlement.id === 'v_linjin')) {
         cModal.hidden = false;
         const cs = pq.settlement;
         const curV = sim.getExternalVassals().length;
@@ -3401,7 +3498,7 @@ window.HedongHUD = (() => {
 
       const dynModal = $('dynamic-event-modal');
       const dynEv = eventEngine.pendingEvent;
-      if (dynEv) {
+      if (dynEv && mode !== 'test') {
         dynModal.hidden = false;
         const ev = dynEv.event;
         const tgt = dynEv.targetSettlement;
@@ -3963,6 +4060,7 @@ window.HedongHUD = (() => {
           actors: actorsMgr.exportActorsState(),
           events: eventEngine.exportState(),
           warLedger: ledger?.export() || null,
+          companion: campaign?.export() || null,
         };
         const store = window.HedongStorage || window.localStorage;
         const savedOk = store.setItem(key, JSON.stringify(payload));
@@ -4041,6 +4139,7 @@ window.HedongHUD = (() => {
           actors: actorsMgr.exportActorsState(),
           events: eventEngine.exportState(),
           warLedger: ledger?.export() || null,
+          companion: campaign?.export() || null,
         };
 
         const okSim = sim.importState(payload.sim);
@@ -4051,6 +4150,14 @@ window.HedongHUD = (() => {
         if (!okEv) throw new Error('eventEngine.importState returned false');
         ledger?.reset(payload.warLedger);
         for (const target of sim.getPlayerOffensiveWarTargets()) ledger?.open(target);
+        sim.reconcileHegemonAfterLoad?.(actorsMgr);
+        if (campaign) {
+          companionAgent?.cancel();
+          campaign.reset(payload.companion);
+          campaign.state.lastDecisionKey = '';
+          companionAgent?.tick();
+        }
+
         dayAccumMs = 0;
         selectedFoundTileId = null;
         renderer.foundPreviewProvId = null;
@@ -4069,6 +4176,7 @@ window.HedongHUD = (() => {
             actorsMgr.importActorsState(backup.actors);
             eventEngine.importState(backup.events);
             ledger?.reset(backup.warLedger);
+            campaign?.reset(backup.companion);
           } catch (_rollbackErr) {}
         }
         sim.speed = prevSpeed;
@@ -4130,6 +4238,9 @@ window.HedongHUD = (() => {
       const modal = $('settings-modal');
       modal.hidden = !show;
       if (show) {
+        if ($('setting-row-tutorial')) $('setting-row-tutorial').hidden = false;
+        if ($('settings-save-block')) $('settings-save-block').hidden = false;
+        if ($('settings-session-block')) $('settings-session-block').hidden = false;
         syncSettingsUi();
         renderSaveSlots();
       }
@@ -4226,7 +4337,7 @@ window.HedongHUD = (() => {
           ? `army-corps-card patrol-guard-card ${isCampaign ? 'campaign' : ''} ${isGroupActive ? 'active' : ''}`
           : `army-corps-card ${isGroupActive ? 'active' : ''}`;
         const statusPillText = (c.isPatrolGuard && !isCampaign && cOrder.orderKind === 'patrol')
-          ? `🛡 本土巡防+${eqInfo.patrolBonus}稳`
+          ? (eqInfo.patrolBonus < 0 ? `⚠ 离防/空城${eqInfo.patrolBonus}稳` : `🛡 本土巡防+${eqInfo.patrolBonus}稳`)
           : cOrder.statusText;
         const countTag = c.isPatrolGuard ? '' : ` · ${c.units.length}队`;
         const triggerId = `leader-btn-${c.id}`;
@@ -4266,12 +4377,33 @@ window.HedongHUD = (() => {
           && !u.campaignId
           && !actorsMgr._isAllianceUnitLocked(u)
         ));
+        const patFormation = typeof actorsMgr.getPlayerPatrolFormation === 'function' ? actorsMgr.getPlayerPatrolFormation() : 'split';
+        const patNextFormation = patFormation === 'split' ? 'concentrated' : 'split';
+        const patFormationBtnHtml = !isCampaign
+          ? `<button type="button" class="cmd-mini-btn" data-patrol-formation="${patNextFormation}" ${c.inCombat ? 'disabled' : ''} title="${patFormation === 'split' ? '当前：分路巡哨（T5+且≥80人自动留守30%并分多路官道）；点击切为集结单队' : '当前：集结单队（全员集中巡防）；点击切为分路巡哨'}">${patFormation === 'split' ? '🔀 分路巡哨' : '🛡 集结单队'}</button>`
+          : '';
+        const corpsTiles = new Set(c.units.filter((u) => !u.isPatrolGuard && !u.alliedDeployment).map((u) => u.provId));
+        const hasCrossSameTileMerge = !c.isPatrolGuard && corpsTiles.size > 0 && actorsMgr.actors.some((o) => (
+          o.faction === 'player'
+          && o.role === 'player_army'
+          && !o.isPatrolGuard
+          && !o.alliedDeployment
+          && !o.campaignId
+          && (o.hp ?? 0) > 0
+          && !o.deployedInCombatId
+          && !actorsMgr.isActorInCombat(o.id)
+          && corpsTiles.has(o.provId)
+          && actorsMgr._getDefaultCorpsIdForActor(o) !== c.id
+          && c.units.some((cu) => !cu.isPatrolGuard && !cu.alliedDeployment && cu.provId === o.provId && (cu.unitKey || 'unit_militia_wood') === (o.unitKey || 'unit_militia_wood'))
+        ));
+        const canMergeCorps = !c.inCombat && (c.units.length >= 2 || hasCrossSameTileMerge);
         const actionsHtml = c.isPatrolGuard
           ? `
             <div class="cmd-slot-actions">
               ${isCampaign
                 ? `<button type="button" class="cmd-mini-btn" data-patrol-mode="patrol" ${c.inCombat ? 'disabled' : ''}>🛡 归城巡防</button>`
                 : `<button type="button" class="cmd-mini-btn" data-patrol-mode="campaign" ${c.inCombat ? 'disabled' : ''} title="${levyCorpsList.length > 0 ? `智能并入 ${levyCorpsList[0].name} 协同征战（暂停本土稳盘）` : '转为野战编制出征（暂停本土稳盘）'}">⚔ 编入征战</button>`}
+              ${patFormationBtnHtml}
               ${patrolAttachControlHtml}
               <button type="button" class="cmd-mini-btn" data-goto-govern="patrol" title="在「治邑 → 🛡 巡逻卫队」增减常驻户数">⚙ 治邑调编</button>
             </div>
@@ -4279,7 +4411,7 @@ window.HedongHUD = (() => {
           : `
             <div class="cmd-slot-actions">
               <button type="button" class="cmd-mini-btn" data-rally-corps="${c.id}" ${c.inCombat ? 'disabled' : ''}>🚩 集结</button>
-              <button type="button" class="cmd-mini-btn" data-merge-corps="${c.id}" ${c.units.length < 2 || c.inCombat ? 'disabled' : ''}>⚔ 合编</button>
+              <button type="button" class="cmd-mini-btn" data-merge-corps="${c.id}" ${!canMergeCorps ? 'disabled' : ''} title="${hasCrossSameTileMerge ? '一键合并本军团及同格其他己方同兵种征召兵（内部保留各邑来源账本）' : '一键按兵种合并同格分队（支持主邑与属邑合编，内部保留来源账本）'}">${hasCrossSameTileMerge ? '⚔ 一键合兵' : '⚔ 合编'}</button>
               <button type="button" class="cmd-mini-btn" data-disband-corps="${c.id}" ${!canDisbandCorps ? 'disabled' : ''} title="${c.kind === 'vassal' ? '遣散该属邑在外协军，释还该邑兵额' : '解散该军团征召兵归农（保留并入巡卫）'}">解甲</button>
             </div>
           `;
@@ -4320,8 +4452,10 @@ window.HedongHUD = (() => {
           const transferBtn = (!c.isPatrolGuard && !inCb && canNewCorps && (c.units.length > 1 || otherLevyCorps.length > 0))
             ? `<button type="button" class="chip-tool" data-move-corps-unit="${u.id}" data-to-corps="${moveTarget}" title="${moveTitle}">⇄</button>`
             : '';
+          const bdTxt = typeof actorsMgr.formatOriginBreakdownText === 'function' ? actorsMgr.formatOriginBreakdownText(u) : '';
+          const bdTitleAttr = bdTxt ? ` title="兵员来源：${bdTxt}"` : '';
           return `
-            <div class="cmd-subunit-chip ${isSingleSel ? 'selected-single' : ''} ${inCb ? 'in-combat' : ''}" data-select-unit="${u.id}">
+            <div class="cmd-subunit-chip ${isSingleSel ? 'selected-single' : ''} ${inCb ? 'in-combat' : ''}" data-select-unit="${u.id}"${bdTitleAttr}>
               <span>${inCb ? '⚔ ' : ''}${u.name} (${u.hp})</span>
               ${uMeta.orderKind !== 'idle' ? `<span class="chip-order-tag kind-${uMeta.orderKind}">${uMeta.shortStatus}</span>` : ''}
               ${splitBtn}${transferBtn}
@@ -4442,6 +4576,16 @@ window.HedongHUD = (() => {
         });
       });
 
+      dock.querySelectorAll('[data-patrol-formation]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          audio.unlock();
+          const r = actorsMgr.setPatrolFormation?.(btn.dataset.patrolFormation);
+          if (r && !r.ok && r.msg) sim.pushEvent(r.msg);
+          dock.dataset.renderSig = '';
+          refreshAll();
+        });
+      });
       dock.querySelectorAll('[data-patrol-mode]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -4520,8 +4664,13 @@ window.HedongHUD = (() => {
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           audio.unlock();
-          const r = actorsMgr.mergeSameTileArmies(el.dataset.mergeCorps);
+          let r = actorsMgr.mergeSameTileArmies(el.dataset.mergeCorps);
+          if (!r.ok) {
+            const cross = actorsMgr.mergeSameTileArmies(el.dataset.mergeCorps, { crossCorps: true });
+            if (cross.ok) r = cross;
+          }
           if (!r.ok && r.msg) sim.pushEvent(r.msg);
+          dock.dataset.renderSig = '';
           refreshAll();
         });
       });
@@ -4604,7 +4753,7 @@ window.HedongHUD = (() => {
       sideDirty = false;
       lastSideRenderMs = getPerfNow();
       applyUiLayout();
-      warLedgerPanel?.render();
+      companionPanel?.render();
     }
 
     function refreshAutoTick(nowMs, advancedDaysCount = 1) {
@@ -4624,7 +4773,7 @@ window.HedongHUD = (() => {
       if ($('locator-modal') && !$('locator-modal').hidden) {
         renderZhouPolicies();
       }
-      warLedgerPanel?.render();
+      companionPanel?.render();
       perf.ui.coreHudUpdates += 1;
 
       const isObscured = Boolean(uiPrefs.sideCollapsed || uiPrefs.sideHidden || uiPrefs.hudHidden);
@@ -4905,7 +5054,7 @@ window.HedongHUD = (() => {
       audio.play('click');
       refreshAll();
     });
-    $('btn-fullscreen').addEventListener('click', () => {
+    $('btn-fullscreen').addEventListener('click', (e) => {
       audio.unlock();
       audio.play('click');
       if (!document.fullscreenElement) {
@@ -4913,6 +5062,7 @@ window.HedongHUD = (() => {
       } else {
         document.exitFullscreen?.().catch(() => {});
       }
+      e.currentTarget?.blur?.();
     });
     $('btn-settings').addEventListener('click', () => {
       audio.unlock();
@@ -4989,13 +5139,105 @@ window.HedongHUD = (() => {
       audio.play('click');
       refreshAll();
     });
-    $('set-fullscreen-btn').addEventListener('click', () => {
+    $('set-fullscreen-btn').addEventListener('click', (e) => {
       audio.unlock();
       audio.play('click');
       if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen?.().catch(() => {});
       } else {
         document.exitFullscreen?.().catch(() => {});
+      }
+      e.currentTarget?.blur?.();
+    });
+
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      sim.speed = 0;
+      if (forecastAutoTimer) {
+        clearTimeout(forecastAutoTimer);
+        forecastAutoTimer = null;
+      }
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      companionAgent?.cancel?.();
+      try { audio.bgm?.pause?.(); } catch (_err) {}
+    }
+
+    function returnToTitle({ autoSave = false } = {}) {
+      if (autoSave && sim.phase !== 'founding') {
+        saveSlot('auto', true);
+      }
+      destroy();
+      openSettingsModal(false);
+      if ($('game-shell')) $('game-shell').hidden = true;
+      if (typeof window !== 'undefined') window.__HEDONG_GAME__ = null;
+      const proto = typeof window !== 'undefined' && window.location ? (window.location.protocol || '') : '';
+      const useReload = typeof window !== 'undefined'
+        && !window.__HEDONG_HEADLESS_TEST__
+        && typeof window.location?.reload === 'function'
+        && /^https?:|^file:/.test(proto);
+      if (useReload) {
+        window.location.reload();
+        return;
+      }
+      window.HedongTitleMenu?.showTitleScreen?.();
+    }
+
+    function quitGame({ autoSave = false } = {}) {
+      if (autoSave && sim.phase !== 'founding') {
+        saveSlot('auto', true);
+      }
+      destroy();
+      openSettingsModal(false);
+      if ($('game-shell')) $('game-shell').hidden = true;
+      if (typeof window !== 'undefined') window.__HEDONG_GAME__ = null;
+      if (window.HedongTitleMenu?.performQuit) {
+        window.HedongTitleMenu.performQuit();
+      } else if ($('exit-screen')) {
+        $('exit-screen').hidden = false;
+      }
+    }
+
+    $('btn-settings-return-title')?.addEventListener('click', () => {
+      audio.unlock();
+      audio.play('click');
+      if (sim.speed > 0) {
+        sim.lastNonZeroSpeed = sim.speed;
+        sim.speed = 0;
+        refreshAll();
+      }
+      const canSave = sim.phase !== 'founding';
+      if (window.HedongTitleMenu?.openLeaveConfirm) {
+        window.HedongTitleMenu.openLeaveConfirm({
+          action: 'return_title',
+          canAutoSave: canSave,
+          onConfirm: (choice) => returnToTitle({ autoSave: choice === 'save_leave' }),
+        });
+      } else {
+        returnToTitle({ autoSave: canSave });
+      }
+    });
+
+    $('btn-settings-quit-game')?.addEventListener('click', () => {
+      audio.unlock();
+      audio.play('click');
+      if (sim.speed > 0) {
+        sim.lastNonZeroSpeed = sim.speed;
+        sim.speed = 0;
+        refreshAll();
+      }
+      const canSave = sim.phase !== 'founding';
+      if (window.HedongTitleMenu?.openLeaveConfirm) {
+        window.HedongTitleMenu.openLeaveConfirm({
+          action: 'quit_game',
+          canAutoSave: canSave,
+          onConfirm: (choice) => quitGame({ autoSave: choice === 'save_leave' }),
+        });
+      } else {
+        quitGame({ autoSave: canSave });
       }
     });
 
@@ -5226,15 +5468,17 @@ window.HedongHUD = (() => {
       const totalHh = sim.totalHouseholds();
       switch (key) {
         case 'grain':
-          return `<b>公仓存粮</b><div class="rt-line"><span>当前结余</span><strong>${Math.round(sim.resources.grain)}</strong></div><div class="rt-line"><span>季预计产入</span><strong>+${Math.round(f.grossPublic || 0)}</strong></div>${f.patrolGrainCost > 0 ? `<div class="rt-line"><span>常驻巡卫粮耗</span><strong>-${f.patrolGrainCost}/季</strong></div>` : ''}<div class="rt-line"><span>公仓净收支</span><strong>${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}/季</strong></div>`;
+          return `<b>公仓存粮</b><div class="rt-line"><span>当前结余</span><strong>${Math.round(sim.resources.grain)}</strong></div><div class="rt-line"><span>季预计产入</span><strong>+${Math.round(f.grossPublic || 0)}</strong></div>${f.patrolGrainCost > 0 ? `<div class="rt-line"><span>常驻巡卫粮耗</span><strong>-${f.patrolGrainCost}/季</strong></div>` : ''}${f.levyGrainCost > 0 ? `<div class="rt-line"><span>现役征召军粮</span><strong>-${f.levyGrainCost}/季</strong></div>` : ''}<div class="rt-line"><span>公仓净收支</span><strong>${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}/季</strong></div>`;
         case 'army': {
           const psArmy = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
           const isT4Tip = Boolean(psArmy && (psArmy.tier || 1) >= 4);
           const pCnt = isT4Tip ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
+          const pCapTip = isT4Tip && typeof sim.getPatrolGuardCap === 'function' ? sim.getPatrolGuardCap(psArmy) : 0;
+          const pRadTip = isT4Tip && typeof sim.getPatrolRadiusForSettlement === 'function' ? sim.getPatrolRadiusForSettlement(psArmy) : 14;
           const lCnt = actorsMgr.getDeployedMenForSettlement('player_main');
           const lCap = psArmy ? sim.getSettlementMaxArmyCap(psArmy) : (sim.getMainLevyCap ? sim.getMainLevyCap() : 0);
           const effP = Math.round((sim.getWorkEfficiency ? sim.getWorkEfficiency() : 1) * 100);
-          return `<b>宗族兵力（脱产与征召分离）</b>${isT4Tip ? `<div class="rt-line"><span>常驻巡卫</span><strong>${pCnt} 人（季耗 ${f.patrolGrainCost || 0} 粮 · 不折减劳作）</strong></div>` : '<div class="rt-line"><span>常驻巡卫</span><strong>T4 重镇大邑开启</strong></div>'}<div class="rt-line"><span>征召乡勇</span><strong>${lCnt} / ${lCap} 人</strong></div><div class="rt-line"><span>全邑劳作效率</span><strong>${effP}%</strong></div>`;
+          return `<b>宗族兵力（脱产与征召分离）</b>${isT4Tip ? `<div class="rt-line"><span>常驻巡卫</span><strong>${pCnt}/${pCapTip} 人（巡防${pRadTip}格 · 季耗 ${f.patrolGrainCost || 0} 粮 · 不折减劳作）</strong></div>` : '<div class="rt-line"><span>常驻巡卫</span><strong>T4「邑」开启</strong></div>'}<div class="rt-line"><span>征召乡勇</span><strong>${lCnt} / ${lCap} 人${f.levyGrainCost > 0 ? `（季耗 ${f.levyGrainCost} 粮）` : ''}</strong></div><div class="rt-line"><span>全邑劳作效率</span><strong>${effP}%</strong></div>`;
         }
         case 'salt':
           return `<b>食盐储备</b><div class="rt-line"><span>当前结余</span><strong>${sim.resources.salt.toFixed(1)}</strong></div><div class="rt-line"><span>全村季耗与产</span><strong>${f.netSaltDelta >= 0 ? '+' : ''}${f.netSaltDelta.toFixed(1)}/季</strong></div><div class="rt-line"><span>断盐风险</span><strong>${sim.resources.salt < 20 ? '偏紧（注意补盐）' : '充足'}</strong></div>`;
@@ -5337,7 +5581,7 @@ window.HedongHUD = (() => {
 
     $('btn-auto-found').addEventListener('click', () => {
       audio.unlock();
-      const bestId = sim.findBestFoundingCandidate();
+      const bestId = sim.findBestFoundingCandidate({ excludeTileId: selectedFoundTileId });
       if (bestId) {
         selectedFoundTileId = bestId;
         renderer.foundPreviewProvId = bestId;
@@ -5348,6 +5592,22 @@ window.HedongHUD = (() => {
         refreshAll();
       }
     });
+
+    if ($('btn-found-zhongzuo')) {
+      $('btn-found-zhongzuo').addEventListener('click', () => {
+        audio.unlock();
+        const zzTileId = typeof sim.getClassicBanditStartTileId === 'function' ? sim.getClassicBanditStartTileId() : null;
+        if (zzTileId) {
+          selectedFoundTileId = zzTileId;
+          renderer.foundPreviewProvId = zzTileId;
+          const p = sim.provById.get(zzTileId);
+          const defZoom = typeof renderer.getDefaultZoom === 'function' ? renderer.getDefaultZoom() : 0.68;
+          if (p) renderer.centerOn(p.centroid_px[0], p.centroid_px[1], defZoom);
+          audio.play('click');
+          refreshAll();
+        }
+      });
+    }
 
     document.querySelectorAll('.stepper button').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -5961,7 +6221,7 @@ window.HedongHUD = (() => {
         const townCnt = activeS.filter((s) => s.hierarchy === 'town').length;
         const strongCnt = activeS.filter((s) => s.hierarchy === 'stronghold').length;
         const capacity = sim.getSettlementCapacity();
-        $('locator-stats-line').textContent = `全境格局：${cityCnt}都城（解邑·翼城·洛邑） · ${townCnt}重镇大邑 · ${strongCnt}豪强坞堡 · 在籍聚落 ${capacity.active}/${capacity.limit} · 在途预留 ${capacity.reserved} · 外姓附庸 ${sim.getExternalVassals().length}/${sim.getMaxVassalsCap()} · 宗亲分封 ${sim.getKinBranches().length} 邑 · 北狄/东山/西戎营寨 ${sim.nomadCamps.filter((c) => !c.cleared).length} 处`;
+        $('locator-stats-line').textContent = `全境格局：${cityCnt}城都（解邑·曲沃·翼城·洛邑） · ${townCnt}邦邑 · ${strongCnt}垒壁大鄙 · 在籍聚落 ${capacity.active}/${capacity.limit} · 在途预留 ${capacity.reserved} · 外姓附庸 ${sim.getExternalVassals().length}/${sim.getMaxVassalsCap()} · 宗亲分封 ${sim.getKinBranches().length} 邑 · 北狄/东山/西戎营寨 ${sim.nomadCamps.filter((c) => !c.cleared).length} 处`;
       }
     };
     $('btn-locator-top').addEventListener('click', () => { audio.unlock(); audio.play('click'); openLocatorModal(true); });
@@ -6320,7 +6580,7 @@ window.HedongHUD = (() => {
           audio.play(floodStarted ? 'flood' : 'season');
         }
       }
-      const floodWarn = sim.checkSpringFloodWarning();
+      const floodWarn = sim.spectatorMode ? false : sim.checkSpringFloodWarning();
       if (floodWarn) {
         sim.speed = 0;
         if (!opts.suppressSeasonAudio) audio.play('alarm');
@@ -6353,6 +6613,8 @@ window.HedongHUD = (() => {
       const rr = sim.stepRoadProjectDay();
       if (rr.builtTile) audio.play('found');
       actorsMgr.stepDay();
+      campaign?.step();
+      companionAgent?.tick();
       _checkCombatInjuryEventHook();
       eventEngine.stepDay();
       eventEngine.popNextQueuedEvent();
@@ -6501,8 +6763,14 @@ window.HedongHUD = (() => {
       });
     });
 
+    const FULLSCREEN_BTN_IDS = new Set(['btn-fullscreen', 'set-fullscreen-btn']);
     window.addEventListener('keydown', (e) => {
-      if ($('game-shell').hidden) return;
+      if (destroyed || $('game-shell').hidden) return;
+      if ((e.code === 'Space' || e.key === ' ') && FULLSCREEN_BTN_IDS.has(document.activeElement?.id)) {
+        e.preventDefault();
+      }
+      const confirmDlg = $('confirm-leave-dialog');
+      if (confirmDlg?.open) return;
       if (resTipEl && !resTipEl.hidden && e.key === 'Escape') {
         resTipEl.hidden = true;
       }
@@ -6608,6 +6876,7 @@ window.HedongHUD = (() => {
     let lastNow = performance.now();
 
     function tick(now) {
+      if (destroyed) return;
       const dtMs = Math.min(80, Math.max(0, now - lastNow));
       lastNow = now;
       try {
@@ -6646,7 +6915,7 @@ window.HedongHUD = (() => {
       } catch (err) {
         console.error('[HedongLoop]', err);
       } finally {
-        requestAnimationFrame(tick);
+        if (!destroyed) requestAnimationFrame(tick);
       }
     }
 
@@ -6703,7 +6972,93 @@ window.HedongHUD = (() => {
       sync: () => renderTutorialDock(),
     };
 
-    warLedgerPanel = window.HedongWarLedgerPanel?.create(ledger, refreshAll);
+    const reloadFixture = () => {
+      campaign.loadFixture();
+      dayAccumMs = 0;
+      const home = sim.settlementById.get(sim.playerSettlementId);
+      inspectedProvId = home.anchor_id;
+      renderer.centerOn(home.pos_px[0], home.pos_px[1], renderer.getDefaultZoom());
+      refreshAll();
+    };
+    const replayFixture = () => {
+      const snapshot = { sim: sim.exportState(), actors: actorsMgr.exportActorsState(), events: eventEngine.exportState(),
+        companion: campaign.export(), ledger: ledger.export() };
+      const endDay = sim.totalDays;
+      const expected = JSON.stringify(ledger.view());
+      campaign.loadFixture();
+      try {
+        for (const step of snapshot.companion.replay) {
+          while (sim.totalDays < step.day) {
+            if (!advanceOneDay().advanced) throw new Error('回放遇到未记录的游戏事件。');
+          }
+          const result = step.action ? campaign.execute(step.side, step.action) : campaign.sendMessage(step.message);
+          if (!result.ok) throw new Error(result.message);
+        }
+        while (sim.totalDays < endDay) {
+          if (!advanceOneDay().advanced) throw new Error('回放遇到未记录的游戏事件。');
+        }
+        if (JSON.stringify(ledger.view()) !== expected) throw new Error('战报与上次不同。');
+        return { ok: true, message: '回放完成，战报与上次一致。' };
+      } catch (error) {
+        sim.importState(snapshot.sim);
+        actorsMgr.importActorsState(snapshot.actors);
+        eventEngine.importState(snapshot.events);
+        ledger.reset(snapshot.ledger);
+        campaign.reset(snapshot.companion);
+        return { ok: false, message: error.message + ' 已恢复回放前进度。' };
+      } finally {
+        refreshAll();
+      }
+    };
+    companionPanel = window.HedongCompanionPanel?.create({ campaign, ledger, agent: companionAgent, mode,
+      advance: advanceOneDay, reloadFixture, replay: replayFixture, refresh: refreshAll });
+    companionAgent?.tick();
+    const testPanel = mode === 'test' ? Object.freeze({
+      observe: (side = 'player') => campaign.observe(side),
+      execute: (side, command) => {
+        const receipt = campaign.execute(side, command);
+        refreshAll();
+        return receipt;
+      },
+      advanceOneDay: () => {
+        const receipt = advanceOneDay();
+        refreshAll();
+        return receipt;
+      },
+      reloadFixture, replayFixture,
+      readWarLedger: () => ledger.view(),
+      readTrace: () => campaign.export().log,
+    }) : undefined;
+    const jumpToNextWarEvent = ({ maxDays = 1440 } = {}) => {
+      if (!sim.spectatorMode) return { ok: false, reason: '仅 AI 观战模式支持跳至下一次宣战或议和。' };
+      sim.speed = 0;
+      const startDay = sim.totalDays || 0;
+      let stoppedBy = null;
+      let steps = 0;
+      while (steps < maxDays) {
+        const res = advanceOneDay({ suppressSeasonAudio: true });
+        if (!res?.advanced) break;
+        steps += 1;
+        if (sim.flags.lastWarEventDay === sim.totalDays && (sim.flags.lastWarEventType === 'declare' || sim.flags.lastWarEventType === 'peace')) {
+          stoppedBy = sim.flags.lastWarEventType;
+          break;
+        }
+      }
+      sim.speed = 0;
+      refreshAll();
+      return { ok: Boolean(stoppedBy), stoppedBy, startDay, endDay: sim.totalDays, steps };
+    };
+    const specJumpBtn = $('btn-spectator-jump');
+    if (specJumpBtn) {
+      specJumpBtn.hidden = mode !== 'spectator';
+      specJumpBtn.onclick = () => {
+        const res = jumpToNextWarEvent();
+        if (res.stoppedBy) {
+          sim.pushEvent(`【观战停点】快进 ${res.steps} 日，已精确停于「${res.stoppedBy === 'declare' ? '宣战' : '议和'}」当日（前 ${sim.getHistoricalYearBce?.(sim.year) ?? (730 - sim.year + 1)} 年）。`);
+          refreshAll();
+        }
+      };
+    }
     const getUiState = () => ({
       activeTab: currentTab,
       activeSubTabs: { ...activeSubTabs },
@@ -6712,7 +7067,7 @@ window.HedongHUD = (() => {
       inspectedProvId,
       lastInspectTargetKind,
     });
-    return { sim, actorsMgr, renderer, audio, eventEngine, start, refreshAll, refreshAutoTick, flushActiveSidePanel, saveSlot, loadSlot, advanceOneDay, getMsPerDay, tutorial, perf, navigateTo, setSubTab, switchTab, getUiState };
+    return { sim, actorsMgr, renderer, audio, eventEngine, ledger, start, destroy, returnToTitle, quitGame, refreshAll, refreshAutoTick, flushActiveSidePanel, saveSlot, loadSlot, advanceOneDay, jumpToNextWarEvent, getMsPerDay, tutorial, testPanel, perf, navigateTo, setSubTab, switchTab, getUiState };
   }
 
   return { createGameController };
