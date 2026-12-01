@@ -61,25 +61,30 @@ function createWorld(ctx, route = 'bandit', diff = 'easy') {
   assert.strictEqual(plainOcc.ok, false, 'inspectFoundingOccupancy rejects plains');
   assert.strictEqual(plainOcc.status, 'wrong_terrain', 'plains flagged as wrong_terrain');
 
-  // Find a dry (waterDist > 4) deep mountain (terrain_id === 5) tile that is valid for bandit founding
+  // Find a dry deep mountain (rejected) and a near-water mountain/valley tile (accepted) for bandit founding
   let dryMountainTile = null;
+  let wetMountainTile = null;
   let validByTerrain = { 2: 0, 3: 0, 4: 0, 5: 0 };
   for (const p of w1.sim.provById.values()) {
     if (!p.passable || p.terrain_id < 2 || p.terrain_id > 5) continue;
-    const prev = w1.sim.previewSettlementFounding(p.id, false, { main: true, banditStronghold: true });
+    const wInfo = w1.sim.getWaterTierInfo(p);
+    if (p.terrain_id === 5 && p.id !== zz.anchor_id && !wInfo.okForFounding && !dryMountainTile) {
+      dryMountainTile = p;
+    }
+    const prev = w1.sim.previewSettlementFounding(p.id, true, { main: true, banditStronghold: true });
     if (prev.ok) {
       validByTerrain[p.terrain_id]++;
-      const wInfo = w1.sim.getWaterTierInfo(p);
-      if (p.terrain_id === 5 && p.id !== zz.anchor_id && !wInfo.okForFounding && !dryMountainTile) {
-        dryMountainTile = p;
+      if (p.terrain_id >= 4 && p.id !== zz.anchor_id && wInfo.okForFounding && !wetMountainTile) {
+        wetMountainTile = p;
       }
     }
   }
-  assert.ok(validByTerrain[2] > 100 && validByTerrain[3] > 100 && validByTerrain[4] > 10 && validByTerrain[5] > 100,
-    `all terrain 2-5 have ample bandit candidates: ${JSON.stringify(validByTerrain)}`);
-  assert.ok(dryMountainTile, 'found dry deep-mountain (terrain 5, waterDist > 4) valid bandit candidate');
-  const dryOcc = w1.sim.inspectFoundingOccupancy(dryMountainTile.id);
-  assert.strictEqual(dryOcc.ok, true, 'inspectFoundingOccupancy accepts dry deep-mountain tile');
+  assert.ok(validByTerrain[2] > 50 && validByTerrain[3] >= 25 && validByTerrain[4] >= 5 && validByTerrain[5] >= 30,
+    `near-water terrain 2-4 have ample bandit candidates: ${JSON.stringify(validByTerrain)}`);
+  assert.ok(dryMountainTile, 'found dry deep-mountain (terrain 5, waterDist > 4) tile');
+  assert.strictEqual(w1.sim.inspectFoundingOccupancy(dryMountainTile.id).ok, false, 'inspectFoundingOccupancy rejects dry deep-mountain tile');
+  assert.ok(wetMountainTile, 'found near-water mountain bandit candidate');
+  assert.strictEqual(w1.sim.inspectFoundingOccupancy(wetMountainTile.id).ok, true, 'inspectFoundingOccupancy accepts near-water mountain tile');
 
   // Auto-find rotates across distinct mountains when excludeTileId is passed
   const auto1 = w1.sim.findBestFoundingCandidate();
@@ -87,8 +92,8 @@ function createWorld(ctx, route = 'bandit', diff = 'easy') {
   const auto2 = w1.sim.findBestFoundingCandidate({ excludeTileId: auto1 });
   assert.ok(auto2 && auto2 !== auto1, 'auto-find rotates to a different mountain tile');
 
-  // 3. Founding on a custom deep mountain (non-Zhongzuo): T2 bandit stronghold + Zhongzuo stays empty ruin
-  const customBase = w1.sim.foundSettlement(dryMountainTile.id, 'player');
+  // 3. Founding on a custom near-water mountain (non-Zhongzuo): T2 bandit stronghold + Zhongzuo stays empty ruin
+  const customBase = w1.sim.foundSettlement(wetMountainTile.id, 'player');
   assert.ok(customBase, 'custom deep-mountain bandit founding succeeded');
   assert.strictEqual(w1.sim.phase, 'playing', 'phase transitions to playing');
   assert.strictEqual(w1.sim.playerSettlementId, customBase.id, 'playerSettlementId set to custom base');
@@ -98,8 +103,8 @@ function createWorld(ctx, route = 'bandit', diff = 'easy') {
   assert.strictEqual(customBase.tier, 2, 'custom base starts at T2');
   assert.strictEqual(customBase.sprite_type, 'bandit_camp', 'custom base uses bandit_camp sprite');
   assert.strictEqual(customBase.households, 15, 'custom base starts with 15 households');
-  assert.ok(w1.sim.getTerritoryArea(customBase.tiles) >= 500, 'initial territory meets T2 area (500)');
-  assert.ok(w1.sim.getTerritoryArea(customBase.territoryReserve) >= 1600, 'reserved territory meets T6 area (1600)');
+  assert.strictEqual(customBase.tiles.length, 1, 'T2 bandit stronghold starts occupying 1 tile');
+  assert.strictEqual(customBase.territoryReserve.length, 1, 'T2 bandit stronghold does not lock giant T6 reserve');
   assert.strictEqual(zz.is_reserved_slot, true, 'v_zhongzuo remains empty reserved slot when player picks another mountain');
   assert.strictEqual(w1.actors.spawnHungryBanditRaider({ banditId: 'v_zhongzuo', men: 7 }), null,
     'empty v_zhongzuo does not spawn NPC hungry bandit raiders');

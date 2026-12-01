@@ -58,7 +58,11 @@ assert.equal(lakeDist3.length, 0, '淡水湖供水必须严格限制在 2 格内
 assert.equal(sim.getWaterTierInfo(lakeDist1[0]).yieldPct, 100);
 assert.equal(sim.getWaterTierInfo(lakeDist2[0]).yieldPct, 75);
 
-// 5. 戎狄部落历史兵力与战力校准
+// 5. 全图所有在籍聚落（城邑、村落、匪寨）0 座无水
+const drySeats = sim.settlements.filter((s) => !s.is_reserved_slot && !sim.getWaterTierInfo(sim.provById.get(s.anchor_id)).okForFounding);
+assert.equal(drySeats.length, 0, `全图不应存在无水在籍聚落，当前=${drySeats.map((s) => `${s.name}(wd=${sim.provById.get(s.anchor_id)?.water_dist})`).join(',')}`);
+
+// 6. 戎狄部落历史兵力与战力校准
 const gaoluo = sim.nomadCamps.find((c) => c.id === 'camp_exp_gaoluo');
 const weinan = sim.nomadCamps.find((c) => c.id === 'camp_rong_weinan');
 const beiyuan = sim.nomadCamps.find((c) => c.id === 'camp_605');

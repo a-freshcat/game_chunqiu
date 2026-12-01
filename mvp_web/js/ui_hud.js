@@ -829,7 +829,7 @@ window.HedongHUD = (() => {
         }
         if ($('banner-desc')) {
           $('banner-desc').textContent = isBanditFound
-            ? '占山成王须择丘陵、密林、溪谷或深山险隘立 T2 山寨（不限水距）；也可一键选中「中左匪谷」旧址。'
+            ? '占山成王须择近水之丘陵、密林、溪谷或深山险隘立 T2 山寨（距河 ≤ 4 格、距湖 ≤ 2 格或山泉）；也可一键选中「中左匪谷」旧址。'
             : '全图尚在迷雾之中，点击地图仅知「有人 / 无人」；立社后再遣斥候四方探图。';
         }
         return;
@@ -944,7 +944,7 @@ window.HedongHUD = (() => {
             : '点击素图任意地块勘察人烟';
           $('found-prov-stats').innerHTML = '';
           $('found-validation').textContent = isBanditFound
-            ? '占山成王不限水距，须择丘陵、密林、山麓溪谷或深山险隘无人处立 T2 山寨；也可点下方按钮选中经典「中左匪谷」旧址。'
+            ? '占山成王须择近水之丘陵、密林、山麓溪谷或深山险隘无人处立 T2 山寨（距河 ≤ 4 格、距湖 ≤ 2 格或山泉）；也可点下方按钮选中经典「中左匪谷」旧址。'
             : '各中立村落每局随机迁徙，尚未遣斥前地形与村名不明；请择一无人且宜垦处立桩。';
           $('found-validation').className = 'validation-msg';
           $('btn-confirm-found').disabled = true;

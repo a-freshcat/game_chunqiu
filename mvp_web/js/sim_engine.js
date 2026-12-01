@@ -3045,7 +3045,15 @@ window.HedongSim = (() => {
         }
       }
 
-      // 5. 古泉供水收紧：仅自身与直接相邻 1 格
+      // 5. 古泉供水收紧：仅自身与直接相邻 1 格（并为史实依山泉而立的 6 处老据点补标当地山泉，杜绝无水城邑）
+      const PRESET_SPRING_SEAT_IDS = new Set(['v_zhongzuo', 'town_rui', 'v_fushan', 'v_qu_jin', 'v_zanmao', 'v_dali_wang']);
+      for (const s of this.settlements || []) {
+        if (!s || s.is_reserved_slot || !PRESET_SPRING_SEAT_IDS.has(s.id)) continue;
+        const ap = this.provById.get(s.anchor_id);
+        if (ap && (riverDist.get(ap.id) ?? 99) > 4 && (lakeDist.get(ap.id) ?? 99) > 2) {
+          ap.has_spring = true;
+        }
+      }
       const springDist = new Map();
       for (const p of this.provById.values()) {
         if (p.has_spring || p.kind === 'spring') {
@@ -3371,7 +3379,7 @@ window.HedongSim = (() => {
       const terrainName = this.getTerrainName(p.terrain_id);
       const zz = isBanditRoute ? this.settlementById.get('v_zhongzuo') : null;
       const isClassicZhongzuo = Boolean(zz && zz.is_reserved_slot && zz.anchor_id === tileId);
-      const chk = this.previewSettlementFounding(tileId, !isBanditRoute, { main: true, banditStronghold: isBanditRoute });
+      const chk = this.previewSettlementFounding(tileId, true, { main: true, banditStronghold: isBanditRoute });
       if (isBanditRoute) {
         if (!p.passable || p.terrain_id === 6 || p.terrain_id === 7 || p.kind === 'border_exit') {
           return { status: 'unpassable', label: '绝险无人', ok: false, terrainName, isClassicZhongzuo, reason: '此地乃盐沼、绝壁或边关要冲，不可立寨。' };
@@ -4654,6 +4662,7 @@ window.HedongSim = (() => {
         if (p.terrain_id < 2 || p.terrain_id > 5) continue; // 丘陵/密林/山地险隘
         if (TERRITORY_EXCLUDED_KINDS.has(p.kind)) continue;
         if (p.flood_prone || (p.floodMaxLevel || 0) > 0) continue;
+        if (!this.getWaterTierInfo(p).okForFounding) continue; // 山匪立寨同样必须近水源（距河<=4、距湖<=2或山泉）
         if (p.settlement_id || index.actual.has(p.id) || campBlocked.has(p.id)) continue;
         candidates.push(p);
       }
@@ -4754,7 +4763,7 @@ window.HedongSim = (() => {
       if (existing?.anchorId === tileId) {
         return { ...existing, ok: true, area: this.getTerritoryArea(existing.tiles), maxTier: 5 };
       }
-      const basic = this._validateFoundingAnchor(tileId, banditStronghold ? false : requireWater, index, reservationId, { banditStronghold });
+      const basic = this._validateFoundingAnchor(tileId, requireWater, index, reservationId, { banditStronghold });
       if (!basic.ok) return basic;
       const p = this.provById.get(tileId);
       const isRuinedAnchor = index.ruins.has(tileId) && (p?.kind === 'ai_town' || p?.kind === 'bandit');
@@ -5044,7 +5053,7 @@ window.HedongSim = (() => {
     getClassicBanditStartTileId() {
       const zz = this.settlementById.get('v_zhongzuo');
       if (!zz || !zz.is_reserved_slot) return null;
-      const chk = this.previewSettlementFounding(zz.anchor_id, false, { main: true, banditStronghold: true });
+      const chk = this.previewSettlementFounding(zz.anchor_id, true, { main: true, banditStronghold: true });
       return chk.ok ? zz.anchor_id : null;
     }
 
@@ -5053,7 +5062,7 @@ window.HedongSim = (() => {
       const isBandit = this.route === 'bandit';
       const excludeTileId = opts.excludeTileId ?? null;
       if (isBandit) {
-        const legal = (id) => this.previewSettlementFounding(id, false, { index, main: true, banditStronghold: true }).ok;
+        const legal = (id) => this.previewSettlementFounding(id, true, { index, main: true, banditStronghold: true }).ok;
         const candidates = [];
         const terrainPriority = { 4: 0, 5: 1, 3: 2, 2: 3 };
         for (const p of this.provById.values()) {
@@ -5101,6 +5110,7 @@ window.HedongSim = (() => {
       const tile = this.provById.get(tileId);
       if (!tile?.passable || tile.isFloodedNow || !this.isAmbushEligibleTerrain(tile) ||
           TERRITORY_EXCLUDED_KINDS.has(tile.kind) || index.camps.has(tileId) || index.occupied.has(tileId)) return false;
+      if (!this.getWaterTierInfo(tile).okForFounding) return false;
       if (tile.owner !== 'unclaimed' && tile.owner !== 'neutral') return false;
       if (tile.settlement_id && !this.settlementById.get(tile.settlement_id)?.is_reserved_slot) return false;
       return ![...this.bfsGraphDist([tileId], true, 2).keys()].some((id) => index.actual.has(id));
