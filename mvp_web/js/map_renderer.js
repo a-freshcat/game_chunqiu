@@ -670,20 +670,27 @@ window.HedongRenderer = (() => {
             regionGroup[p.id] = 9000;
             col = [188, 52, 42, 42];
             bCol = RELATION_BORDER_RGB.tribe;
+          } else if (p.kind === 'fresh_lake' || p.is_fresh_lake) {
+            regionGroup[p.id] = 8900;
+            col = [48, 134, 176, 215];
+            bCol = [175, 228, 244];
           } else if (p.kind === 'wasteland') {
             col = [32, 28, 25, 36];
           }
         } else if (this.filterMode === 'terrain') {
-          col = TERRAIN_TINT[p.terrain_id] || null;
+          col = (p.kind === 'fresh_lake' || p.is_fresh_lake) ? [48, 134, 176, 215] : (TERRAIN_TINT[p.terrain_id] || null);
         } else if (this.filterMode === 'water') {
-          const wd = this.sim.getProvWaterDist ? this.sim.getProvWaterDist(p) : (p.has_water ? 0 : 4);
+          const wd = this.sim.getProvWaterDist ? this.sim.getProvWaterDist(p) : (p.has_water ? 1 : 5);
           const fMax = p.floodMaxLevel || (p.flood_prone ? 2 : 0);
-          if (p.has_spring) col = [64, 212, 236, 155];
+          if (p.kind === 'fresh_lake' || p.is_fresh_lake) {
+            col = [42, 140, 188, 225];
+            bCol = [180, 232, 248];
+          } else if (p.has_spring) col = [64, 212, 236, 155];
           else if (fMax >= 3) col = [212, 86, 52, 145];
           else if (fMax === 2) col = [218, 134, 58, 128];
           else if (fMax === 1) col = [216, 178, 72, 112];
           else if (wd <= 2) col = [86, 162, 198, 110];
-          else if (wd <= 5) col = [142, 178, 122, 85];
+          else if (wd <= 4) col = [142, 178, 122, 85];
           else if (p.passable) col = [138, 102, 74, 72];
         }
         if (col) {

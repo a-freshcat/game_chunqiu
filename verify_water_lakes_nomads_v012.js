@@ -1,0 +1,80 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+global.window = global;
+for (const file of [
+  'data/balance_config_v5.js',
+  'data/provinces_v5_meta.js',
+  'data/events_v5_108.js',
+  'js/sim_engine.js',
+  'js/actors_combat.js',
+]) {
+  const full = path.join(__dirname, 'mvp_web', file);
+  vm.runInThisContext(fs.readFileSync(full, 'utf8'), { filename: full });
+}
+
+const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
+sim.initCampaign('farm', 'easy');
+
+// 1. 真实 1 起始水距（无 passable 陆地格再标为 0）
+let passableWd0 = 0;
+let riverEdgeWd1 = 0;
+let riverEdgeTotal = 0;
+for (const p of sim.provById.values()) {
+  if (p.passable && p.water_dist === 0) passableWd0++;
+  if (p.passable && p.kind !== 'salt_lake' && p.kind !== 'alkali' && p.kind !== 'wasteland' && p.kind !== 'border_exit'
+    && (p.neighbors || []).some((nb) => nb.crossing === 'river' || nb.crossing === 'ford')) {
+    riverEdgeTotal++;
+    if (p.water_dist === 1) riverEdgeWd1++;
+  }
+}
+assert.equal(passableWd0, 0, '可通行陆地格不应再出现 0 起始水距');
+assert.equal(riverEdgeWd1, riverEdgeTotal, `所有淡水河岸格应严格标为水距 1 格 (${riverEdgeWd1}/${riverEdgeTotal})`);
+
+// 2. 新产粮衰减梯度（110% / 95% / 70% / 45%，>=5格禁垦）
+assert.equal(sim.getWaterYieldMultiplier(1, 'river'), 1.10);
+assert.equal(sim.getWaterYieldMultiplier(2, 'river'), 0.95);
+assert.equal(sim.getWaterYieldMultiplier(3, 'river'), 0.70);
+assert.equal(sim.getWaterYieldMultiplier(4, 'river'), 0.45);
+assert.equal(sim.getWaterTierInfo({ water_dist: 4, water_source: 'river', passable: true }).okForFounding, true);
+assert.equal(sim.getWaterTierInfo({ water_dist: 5, water_source: 'river', passable: true }).okForFounding, false);
+
+// 3. 解池盐湖绝不作为淡水源
+const salt = [...sim.provById.values()].find((p) => p.kind === 'salt_lake');
+assert.ok(salt && salt.water_dist === 99, '解池盐湖本身不应标为淡水');
+
+// 4. 7 座内陆春秋淡水湖，严格仅支持 2 格范围
+assert.equal(sim.freshLakes.length, 7, `应生成 7 座内陆淡水湖，当前=${sim.freshLakes.length}`);
+const lakeDist1 = [...sim.provById.values()].filter((p) => p.water_source === 'lake' && p.water_dist === 1 && !p.is_fresh_lake);
+const lakeDist2 = [...sim.provById.values()].filter((p) => p.water_source === 'lake' && p.water_dist === 2);
+const lakeDist3 = [...sim.provById.values()].filter((p) => p.water_source === 'lake' && p.water_dist >= 3);
+assert.ok(lakeDist1.length >= 20, `淡水湖 1 格润土应充足，当前=${lakeDist1.length}`);
+assert.ok(lakeDist2.length >= 30, `淡水湖 2 格润土应充足，当前=${lakeDist2.length}`);
+assert.equal(lakeDist3.length, 0, '淡水湖供水必须严格限制在 2 格内，不得外溢至 3 格');
+assert.equal(sim.getWaterTierInfo(lakeDist1[0]).yieldPct, 100);
+assert.equal(sim.getWaterTierInfo(lakeDist2[0]).yieldPct, 75);
+
+// 5. 戎狄部落历史兵力与战力校准
+const gaoluo = sim.nomadCamps.find((c) => c.id === 'camp_exp_gaoluo');
+const weinan = sim.nomadCamps.find((c) => c.id === 'camp_rong_weinan');
+const beiyuan = sim.nomadCamps.find((c) => c.id === 'camp_605');
+const luochuan = sim.nomadCamps.find((c) => c.id === 'camp_rong_luochuan');
+assert.equal(gaoluo.troops, 880, '东山皋落氏大王庭应为 880 战士');
+assert.equal(weinan.troops, 820, '渭南犬戎大帐应为 820 战士');
+assert.equal(beiyuan.troops, 760, '北原大帐应为 760 战士');
+assert.equal(luochuan.troops, 310, '洛川犬戎部落应为 310 战士');
+assert.equal(sim.keyIndex.unit_nomad['单人攻击'], 9);
+assert.equal(sim.keyIndex.unit_nomad['单人防御'], 7);
+assert.equal(sim.keyIndex.unit_nomad['基础士气'], 68);
+
+console.log('ALL WATER DISTANCE + 7 FRESH LAKES + NOMAD STRENGTH CHECKS PASSED!', {
+  riverEdgeWd1,
+  freshLakes: sim.freshLakes.map((l) => l.name),
+  lakeDist1Count: lakeDist1.length,
+  lakeDist2Count: lakeDist2.length,
+  nomads: { gaoluo: gaoluo.troops, weinan: weinan.troops, beiyuan: beiyuan.troops, luochuan: luochuan.troops },
+});

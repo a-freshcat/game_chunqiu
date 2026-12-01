@@ -80,8 +80,8 @@ function createWorld(seedInit = 7) {
 
   const gaoluo = sim.nomadCamps.find((c) => c.id === 'camp_exp_gaoluo');
   const weinan = sim.nomadCamps.find((c) => c.id === 'camp_rong_weinan');
-  assert.ok(gaoluo && gaoluo.tier === 3 && gaoluo.troops >= 95 && gaoluo.troops <= 120, `东山皋落氏应为 T3 劲旅(95~120)，实际 T${gaoluo?.tier}/${gaoluo?.troops}`);
-  assert.ok(weinan && weinan.troops >= 85 && weinan.troops <= 105, `渭南犬戎应回落至 85~105 骑，实际 ${weinan?.troops}`);
+  assert.ok(gaoluo && gaoluo.tier === 3 && gaoluo.troops >= 650 && gaoluo.troops <= 1100, `东山皋落氏应为 T3 大王庭(650~1100)，实际 T${gaoluo?.tier}/${gaoluo?.troops}`);
+  assert.ok(weinan && weinan.troops >= 650 && weinan.troops <= 1100, `渭南犬戎大帐应为 650~1100 战士，实际 ${weinan?.troops}`);
 
   // 2. 特质徽章断言
   const yiTraits = sim.getSettlementTraits(yi).map((t) => t.id);

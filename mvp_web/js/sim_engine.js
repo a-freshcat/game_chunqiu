@@ -91,7 +91,7 @@ window.HedongSim = (() => {
   const TERRITORY_AREA = { 1: 350, 2: 500, 3: 700, 4: 950, 5: 1200, 6: 1600, 7: 1600 };
   const TERRITORY_RADIUS_BY_TIER = { 1: 0, 2: 0, 3: 1, 4: 1, 5: 2, 6: 3, 7: 3 };
   const TERRITORY_EXCLUDED_KINDS = new Set([
-    'salt_lake', 'alkali', 'wasteland', 'border_exit', 'tribe', 'spring', 'pass', 'valley',
+    'salt_lake', 'fresh_lake', 'alkali', 'wasteland', 'border_exit', 'tribe', 'spring', 'pass', 'valley',
     'mine_copper', 'mine_iron', 'bandit', 'ai_town',
   ]);
 
@@ -244,16 +244,20 @@ window.HedongSim = (() => {
         const calTier = isGaoluo ? 3 : (c.tier || 2);
         const calNomadType = isGaoluo ? 'nomad_great' : (c.nomadType || 'nomad_tribe');
         const calTroops = isGaoluo
-          ? 105
+          ? 880
           : (isWeinanRong
-            ? 95
+            ? 820
             : (isBeiyuan
-              ? 98
-              : (c.branch === 'quanrong'
-                ? c.troops
-                : ((calNomadType === 'nomad_great' || calTier >= 3)
-                  ? 88
-                  : ((calNomadType === 'nomad_band' || calTier === 1) ? (cIdx % 2 === 0 ? 10 : 12) : (cIdx % 2 === 0 ? 30 : 36))))));
+              ? 760
+              : (c.id === 'camp_rong_luochuan'
+                ? 310
+                : (c.id === 'camp_exp_north_w'
+                  ? 260
+                  : (c.id === 'camp_rong_dali'
+                    ? 65
+                    : ((calNomadType === 'nomad_great' || calTier >= 3)
+                      ? 720
+                      : ((calNomadType === 'nomad_band' || calTier === 1) ? (cIdx % 2 === 0 ? 42 : 55) : (cIdx % 2 === 0 ? 210 : 245))))))));
         return {
           ...c,
           nomadType: calNomadType,
@@ -276,6 +280,7 @@ window.HedongSim = (() => {
       this.fixedOfficialCorridors = null;
       this.officialRoadSegments = [];
       this._buildOfficialRoadNetwork();
+      this._rebuildWaterDistanceAndFreshLakes();
 
       this.exploredProvIds = new Set();
       this.visibleProvIds = new Set();
@@ -2910,7 +2915,178 @@ window.HedongSim = (() => {
     getProvWaterDist(p) {
       if (!p) return 99;
       if (typeof p.water_dist === 'number') return p.water_dist;
-      return (p.has_water || p.has_spring) ? 0 : 3;
+      return (p.has_water || p.has_spring) ? 1 : 5;
+    }
+
+    _rebuildWaterDistanceAndFreshLakes() {
+      // 1. 识别解池盐湖及盐碱地（绝不作为淡水灌溉源）
+      const saltTiles = new Set();
+      for (const p of this.provById.values()) {
+        if (p.kind === 'salt_lake' || p.kind === 'alkali') saltTiles.add(p.id);
+      }
+      const saltAdj = new Set(saltTiles);
+      for (const sid of saltTiles) {
+        const sp = this.provById.get(sid);
+        for (const nb of sp?.neighbors || []) saltAdj.add(nb.id);
+      }
+
+      // 2. 收集真正紧贴淡水河道的第 1 排河岸格（水距 = 1，严格 1 起始）
+      const riverDist = new Map();
+      const queue = [];
+      for (const p of this.provById.values()) {
+        p.water_source = 'none';
+        p.lake_dist = 99;
+        p.spring_dist = 99;
+        if (!p.passable || p.kind === 'salt_lake' || p.kind === 'alkali' || p.kind === 'wasteland' || p.kind === 'border_exit') {
+          continue;
+        }
+        const touchesRiverEdge = Array.isArray(p.neighbors)
+          && p.neighbors.some((nb) => nb.crossing === 'river' || nb.crossing === 'ford');
+        const isFreshBank = touchesRiverEdge || (Boolean(p.has_water) && !p.has_spring && !saltAdj.has(p.id));
+        if (isFreshBank) {
+          riverDist.set(p.id, 1);
+          queue.push(p.id);
+        }
+      }
+      for (let qi = 0; qi < queue.length; qi++) {
+        const curId = queue[qi];
+        const curD = riverDist.get(curId);
+        const curP = this.provById.get(curId);
+        for (const nb of curP?.neighbors || []) {
+          if (riverDist.has(nb.id)) continue;
+          const np = this.provById.get(nb.id);
+          if (!np || !np.passable || np.kind === 'salt_lake' || np.kind === 'fresh_lake') continue;
+          riverDist.set(nb.id, curD + 1);
+          queue.push(nb.id);
+        }
+      }
+
+      // 3. 在远离河流（riverDist >= 6）的内陆平旷空地补加 7 座春秋淡水湖/大泽（严格仅支持 2 格范围）
+      const LAKE_NAMES = ['董泽', '张扬泽', '焦获泽', '阳华之薮', '弦蒲泽', '大陆野泽', '涑北清泽'];
+      const occupiedBySeatOrCamp = new Set();
+      for (const s of this.settlements || []) {
+        if (s.is_reserved_slot) continue;
+        for (const tid of s.tiles || [s.anchor_id]) occupiedBySeatOrCamp.add(tid);
+      }
+      for (const c of this.nomadCamps || []) occupiedBySeatOrCamp.add(c.anchor_id);
+
+      const lakeCandidates = [];
+      for (const p of this.provById.values()) {
+        if (!p.passable || p.terrain_id > 2) continue;
+        if (p.kind !== 'wild_tile' || p.is_official_road || p.has_spring) continue;
+        if (occupiedBySeatOrCamp.has(p.id) || saltAdj.has(p.id)) continue;
+        const rd = riverDist.get(p.id) ?? 99;
+        if (rd < 6 || rd > 24) continue;
+        lakeCandidates.push(p);
+      }
+      // 确定性排序（按网格坐标均匀采样，不依赖随机种子波动）
+      lakeCandidates.sort((a, b) => (a.id * 2654435761 % 99991) - (b.id * 2654435761 % 99991));
+
+      this.freshLakes = [];
+      const lakeAllTiles = new Set();
+      for (const center of lakeCandidates) {
+        if (this.freshLakes.length >= LAKE_NAMES.length) break;
+        const [cx, cy] = center.centroid_200 || [0, 0];
+        if (this.freshLakes.some((lk) => ((cx - lk.pos_200[0]) ** 2 + (cy - lk.pos_200[1]) ** 2) < 676)) continue;
+        const lakeTiles = [center.id];
+        for (const nb of center.neighbors || []) {
+          if (lakeTiles.length >= 3) break;
+          if (nb.crossing === 'river' || nb.crossing === 'ford') continue;
+          const np = this.provById.get(nb.id);
+          if (!np || !np.passable || np.terrain_id > 2 || np.kind !== 'wild_tile' || np.is_official_road) continue;
+          if (occupiedBySeatOrCamp.has(np.id) || lakeAllTiles.has(np.id)) continue;
+          lakeTiles.push(np.id);
+        }
+        const name = LAKE_NAMES[this.freshLakes.length];
+        const id = `fresh_lake_${this.freshLakes.length + 1}`;
+        for (const tid of lakeTiles) {
+          const lp = this.provById.get(tid);
+          lp.kind = 'fresh_lake';
+          lp.is_fresh_lake = true;
+          lp.fresh_lake_name = name;
+          lp.passable = false;
+          lp.water_dist = 0;
+          lp.water_source = 'lake';
+          lakeAllTiles.add(tid);
+        }
+        this.freshLakes.push({
+          id,
+          name,
+          centerId: center.id,
+          tiles: lakeTiles,
+          pos_200: [cx, cy],
+          pos_px: [...(center.centroid_px || [cx * 16, cy * 16])],
+        });
+      }
+
+      // 4. 淡水湖供水 BFS：严格限制仅 2 格范围（湖岸第 1 格 = 1，第 2 格 = 2，>= 3 格不受湖泊供水）
+      const lakeDist = new Map();
+      const lq = [];
+      for (const tid of lakeAllTiles) {
+        const lp = this.provById.get(tid);
+        for (const nb of lp?.neighbors || []) {
+          if (lakeAllTiles.has(nb.id) || lakeDist.has(nb.id)) continue;
+          const np = this.provById.get(nb.id);
+          if (!np || !np.passable || np.kind === 'salt_lake') continue;
+          lakeDist.set(nb.id, 1);
+          lq.push(nb.id);
+        }
+      }
+      for (let qi = 0; qi < lq.length; qi++) {
+        const curId = lq[qi];
+        const curD = lakeDist.get(curId);
+        if (curD >= 2) continue; // 湖泊严格仅支持 2 格范围
+        const curP = this.provById.get(curId);
+        for (const nb of curP?.neighbors || []) {
+          if (lakeAllTiles.has(nb.id) || lakeDist.has(nb.id)) continue;
+          const np = this.provById.get(nb.id);
+          if (!np || !np.passable || np.kind === 'salt_lake') continue;
+          lakeDist.set(nb.id, 2);
+        }
+      }
+
+      // 5. 古泉供水收紧：仅自身与直接相邻 1 格
+      const springDist = new Map();
+      for (const p of this.provById.values()) {
+        if (p.has_spring || p.kind === 'spring') {
+          springDist.set(p.id, 1);
+          for (const nb of p.neighbors || []) {
+            const np = this.provById.get(nb.id);
+            if (np && np.passable && !lakeAllTiles.has(np.id) && np.kind !== 'salt_lake') {
+              springDist.set(np.id, 1);
+            }
+          }
+        }
+      }
+
+      // 6. 写入最终水距与水源类型
+      for (const p of this.provById.values()) {
+        if (p.is_fresh_lake) continue;
+        if (p.kind === 'salt_lake') {
+          p.water_dist = 99;
+          p.water_source = 'none';
+          continue;
+        }
+        const rd = riverDist.get(p.id) ?? 99;
+        const ld = lakeDist.get(p.id) ?? 99;
+        const sd = springDist.get(p.id) ?? 99;
+        p.river_dist = rd;
+        p.lake_dist = ld;
+        p.spring_dist = sd;
+        if (sd <= 1 && sd < rd) {
+          p.water_dist = 1;
+          p.water_source = 'spring';
+        } else if (ld <= 2 && ld < rd) {
+          p.water_dist = ld;
+          p.water_source = 'lake';
+        } else if (rd < 99) {
+          p.water_dist = rd;
+          p.water_source = 'river';
+        } else {
+          p.water_dist = 99;
+          p.water_source = 'none';
+        }
+      }
     }
 
     _buildRiverFloodModel() {
@@ -3077,21 +3253,44 @@ window.HedongSim = (() => {
       this.dirtyFlood = true;
     }
 
-    getWaterYieldMultiplier(wd) {
+    getWaterYieldMultiplier(wd, source = 'river') {
+      if (source === 'lake') {
+        if (wd <= 1) return 1.00;
+        if (wd === 2) return 0.75;
+        return 0.30;
+      }
+      if (source === 'spring') {
+        return wd <= 1 ? 1.05 : 0.30;
+      }
       if (wd <= 1) return 1.10;
-      if (wd === 2) return 1.00;
-      if (wd === 3) return 0.80;
-      if (wd === 4) return 0.65;
-      return 0.50;
+      if (wd === 2) return 0.95;
+      if (wd === 3) return 0.70;
+      if (wd === 4) return 0.45;
+      return 0.30;
     }
 
     getWaterTierInfo(p) {
       const wd = this.getProvWaterDist(p);
-      const yieldMult = this.getWaterYieldMultiplier(wd);
+      const source = p?.water_source || (p?.has_spring ? 'spring' : 'river');
+      const yieldMult = this.getWaterYieldMultiplier(wd, source);
       const yieldPct = Math.round(yieldMult * 100);
       const floodMax = p?.floodMaxLevel || (p?.flood_prone ? 2 : 0);
       const floodRisk = floodMax >= 3 ? 'high' : (floodMax >= 2 ? 'medium' : (floodMax === 1 ? 'low' : 'none'));
       const floodDesc = floodMax > 0 ? this.getTileFloodRiskLabel(p) : '高爽避涝';
+      if (p?.is_fresh_lake || p?.kind === 'fresh_lake') {
+        return {
+          tier: 3, wd: 0, yieldMult: 0, yieldPct: 0, okForFounding: false, floodRisk: 'none', floodMax: 0,
+          tag: `内陆淡水湖 · ${p.fresh_lake_name || '清泽'}（供周边 2 格取水）`,
+          note: '湖面水域不可立村，周边 2 格内台地可汲水垦荒且无大河汛患',
+        };
+      }
+      if (source === 'lake' && wd <= 2) {
+        return {
+          tier: wd === 1 ? 1 : 2, wd, yieldMult, yieldPct, okForFounding: true, floodRisk, floodMax,
+          tag: `湖畔润土（距湖 ${wd} 格 ≤ 2 格 · 产粮${yieldPct}%）`,
+          note: wd === 1 ? '紧邻内陆淡水湖，稳产百成且无大河汛患' : '距湖 2 格（湖泊灌溉外缘），产粮七成五且避涝',
+        };
+      }
       if (wd <= 1) {
         return {
           tier: 1,
@@ -3101,7 +3300,7 @@ window.HedongSim = (() => {
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: p?.has_spring ? `古泉沃土（水距 ${wd} 格 · 产粮${yieldPct}%）` : `临河沃土（水距 ${wd} 格 · 产粮${yieldPct}%）`,
+          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 1 格 · 产粮${yieldPct}%）` : `临河沃土（水距 1 格 · 产粮${yieldPct}%）`,
           note: floodMax > 0
             ? `${floodDesc}，需配足水利民夫筑堤防灾（仅水距加成，无额外高汛险产粮加成）`
             : '高爽近水稳产（无汛涝淹没风险）',
@@ -3116,10 +3315,10 @@ window.HedongSim = (() => {
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: `近水台地（水距 ${wd} 格 · 产粮${yieldPct}%）`,
+          tag: `近水台地（水距 2 格 · 产粮${yieldPct}%）`,
           note: floodMax > 0
             ? `${floodDesc}，遇特大洪峰可能受淹`
-            : '稳产百成，高爽避涝且日常安稳',
+            : '高爽近水，产粮九成五且日常安稳',
         };
       }
       if (wd === 3) {
@@ -3131,8 +3330,8 @@ window.HedongSim = (() => {
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: `远水旱台（水距 ${wd} 格 · 产粮${yieldPct}%）`,
-          note: floodMax > 0 ? `${floodDesc}，远水土厚农耕八成` : '全免河患水灾，然土厚水远，农耕产粮降为八成',
+          tag: `远水旱台（水距 3 格 · 产粮${yieldPct}%）`,
+          note: floodMax > 0 ? `${floodDesc}，远水土厚农耕七成` : '全免河患水灾，然土厚水远，农耕产粮降为七成',
         };
       }
       if (wd === 4) {
@@ -3144,8 +3343,8 @@ window.HedongSim = (() => {
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: `极远旱坡（水距 ${wd} 格 ≤ 4 格 · 产粮${yieldPct}%）`,
-          note: floodMax > 0 ? `${floodDesc}，地薄汲难六成五` : '高爽绝无水患，然地薄汲难，农耕产粮仅为六成五',
+          tag: `极远旱坡（水距 4 格上限 · 产粮${yieldPct}%）`,
+          note: floodMax > 0 ? `${floodDesc}，地薄汲难四成五` : '高爽绝无水患，然地薄汲难，农耕产粮仅四成五',
         };
       }
       return {
@@ -3157,7 +3356,7 @@ window.HedongSim = (() => {
         floodRisk,
         floodMax,
         tag: `极旱高塬（水距 ${wd} 格 > 4 格）`,
-        note: '距水超过 4 格上限，干渴难支，严禁垦荒立村',
+        note: '距淡水超过 4 格上限（或距湖超 2 格），干渴难支，严禁垦荒立村',
       };
     }
 
@@ -9363,7 +9562,7 @@ window.HedongSim = (() => {
 
     stepNomadRaidChecks(activeNomadRaiderCampIds = null, activeNomadRaiderCount = 0) {
       if (this.phase !== 'playing' || this.floodActive) return [];
-      if (activeNomadRaiderCount >= 3) return [];
+      if (activeNomadRaiderCount >= 5) return [];
       const nowDay = this.totalDays || 1;
       const isAutumnCheckDay = this.seasonIndex === 2 && (this.day === 5 || this.day === 30 || this.day === 55);
       const isPeriodicCheck = (nowDay % 15) === 0;
@@ -9374,7 +9573,7 @@ window.HedongSim = (() => {
       const queued = [];
       let activeTotal = activeNomadRaiderCount;
       for (const nc of this.nomadCamps || []) {
-        if (activeTotal >= 3) break;
+        if (activeTotal >= 5) break;
         if (!nc || (nc.troops || 0) < 8) continue;
         if (nc.initialHostile === false) continue;
         if (busyCamps.has(nc.id) || this.pendingNomadRaids.some((r) => r.campId === nc.id)) continue;
