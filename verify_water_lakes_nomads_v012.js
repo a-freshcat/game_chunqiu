@@ -21,10 +21,14 @@ const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROV
 sim.initCampaign('farm', 'easy');
 
 // 1. 碰到水的格 = 0 格，往外 1~4 格有效（>=5 格禁垦），且解池盐湖不计入淡水源
-const p2718 = [...sim.provById.values()].find((x) => x.name === '河东原_2718');
-const p4248 = [...sim.provById.values()].find((x) => x.name === '河东原_4248');
+const p2718 = sim.provById.get(2778); // 河东原_2718
+const p1857 = sim.provById.get(1917); // 河东原_1857
+const p4248 = sim.provById.get(4308); // 河东原_4248
+const p6510 = sim.provById.get(6570); // 河东原_6510
 assert.equal(p2718?.water_dist, 0, `碰到河水的 河东原_2718 应为 0 格，实际=${p2718?.water_dist}`);
+assert.equal(p1857?.water_dist, 1, `隔河 1 格的 河东原_1857 应为 1 格，实际=${p1857?.water_dist}`);
 assert.equal(p4248?.water_dist, 1, `隔河 1 格的 河东原_4248 应为 1 格，实际=${p4248?.water_dist}`);
+assert.equal(p6510?.water_dist, 2, `隔河 2 格的 河东原_6510 应为 2 格，实际=${p6510?.water_dist}`);
 const riverEdgeWd0 = [...sim.provById.values()].filter((p) => p.passable && p.water_dist === 0 && p.water_source === 'river').length;
 assert.ok(riverEdgeWd0 > 800, `临河 0 格数量应正常，实际=${riverEdgeWd0}`);
 

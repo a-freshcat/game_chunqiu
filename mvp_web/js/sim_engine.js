@@ -2930,8 +2930,11 @@ window.HedongSim = (() => {
         for (const nb of sp?.neighbors || []) saltAdj.add(nb.id);
       }
 
-      // 2. 收集真正紧贴淡水河道的第 1 排河岸格（临河 = 0 格，往外 1~4 格有效，>=5 格禁垦）
+      // 2. 按网格中心到实绘淡水河道折线的精确几何距离识别真正碰水的 0 格，并记录直线距离防狭长多边形少算
+      const rp = this.meta?.river_polylines_200 || RIVER_POLYLINES_200;
+      const riverEntries = Object.entries(rp).filter(([, pts]) => Array.isArray(pts) && pts.length >= 2);
       const riverDist = new Map();
+      const riverGeomExcess = new Map();
       const queue = [];
       for (const p of this.provById.values()) {
         p.water_source = 'none';
@@ -2940,8 +2943,23 @@ window.HedongSim = (() => {
         if (!p.passable || p.kind === 'salt_lake' || p.kind === 'alkali' || p.kind === 'wasteland' || p.kind === 'border_exit') {
           continue;
         }
-        const isFreshBank = Boolean(p.has_water) && !p.has_spring && !saltAdj.has(p.id);
-        if (isFreshBank) {
+        if (saltAdj.has(p.id)) continue;
+        const [px, py] = Array.isArray(p.centroid_200) ? p.centroid_200 : (p.pos_200 || [0, 0]);
+        let touchesFreshRiver = false;
+        let minExcess = 1e9;
+        for (let ri = 0; ri < riverEntries.length; ri++) {
+          const [rKey, pts] = riverEntries[ri];
+          const thresh = rKey === 'yellow' ? 2.0 : 1.75;
+          const d = distPointToPolyline200(px, py, pts);
+          if (d <= thresh) {
+            touchesFreshRiver = true;
+            minExcess = 0;
+            break;
+          }
+          if (d - thresh < minExcess) minExcess = d - thresh;
+        }
+        riverGeomExcess.set(p.id, minExcess);
+        if (touchesFreshRiver) {
           riverDist.set(p.id, 0);
           queue.push(p.id);
         }
@@ -2956,6 +2974,15 @@ window.HedongSim = (() => {
           if (!np || !np.passable || np.kind === 'salt_lake' || np.kind === 'fresh_lake') continue;
           riverDist.set(nb.id, curD + 1);
           queue.push(nb.id);
+        }
+      }
+      // 用真实几何距离下限修正狭长多边形导致的跳数偏小问题（按内圈标准格距 2.2 换算）
+      for (const [pid, hops] of riverDist.entries()) {
+        if (hops <= 0) continue;
+        const ex = riverGeomExcess.get(pid);
+        if (Number.isFinite(ex) && ex > 0) {
+          const geomFloor = Math.ceil(ex / 2.2);
+          if (geomFloor > hops) riverDist.set(pid, geomFloor);
         }
       }
 
@@ -4559,13 +4586,17 @@ window.HedongSim = (() => {
       for (const nc of this.nomadCamps || []) {
         for (const bid of this.bfsGraphDist([nc.anchor_id], true, 3).keys()) campBlocked.add(bid);
       }
+      const zzSeat = this.settlementById.get('v_zhongzuo');
+      if (zzSeat) {
+        for (const bid of this.bfsGraphDist([zzSeat.anchor_id], true, 2).keys()) campBlocked.add(bid);
+      }
       const candidates = [];
       for (const p of this.provById.values()) {
         if (!p?.passable || p.terrain_id > 3) continue;
         if (TERRITORY_EXCLUDED_KINDS.has(p.kind)) continue;
         if (p.flood_prone || (p.floodMaxLevel || 0) > 0) continue;
         if (p.settlement_id || campBlocked.has(p.id)) continue;
-        if ((p.water_dist ?? 9) > 4) continue;
+        if ((p.water_dist ?? 99) > 4 || (p.water_source === 'lake' && (p.water_dist ?? 99) > 2)) continue;
         candidates.push(p);
       }
       // 确定性伪随机洗牌（使用 this.random()）
@@ -4668,6 +4699,10 @@ window.HedongSim = (() => {
       const campBlocked = new Set();
       for (const nc of this.nomadCamps || []) {
         for (const bid of this.bfsGraphDist([nc.anchor_id], true, 3).keys()) campBlocked.add(bid);
+      }
+      const zzSeat = this.settlementById.get('v_zhongzuo');
+      if (zzSeat) {
+        for (const bid of this.bfsGraphDist([zzSeat.anchor_id], true, 2).keys()) campBlocked.add(bid);
       }
       const index = this._getTerritoryIndex();
       const candidates = [];
