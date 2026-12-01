@@ -2940,9 +2940,7 @@ window.HedongSim = (() => {
         if (!p.passable || p.kind === 'salt_lake' || p.kind === 'alkali' || p.kind === 'wasteland' || p.kind === 'border_exit') {
           continue;
         }
-        const touchesRiverEdge = Array.isArray(p.neighbors)
-          && p.neighbors.some((nb) => nb.crossing === 'river' || nb.crossing === 'ford');
-        const isFreshBank = touchesRiverEdge || (Boolean(p.has_water) && !p.has_spring && !saltAdj.has(p.id));
+        const isFreshBank = Boolean(p.has_water) && !p.has_spring && !saltAdj.has(p.id);
         if (isFreshBank) {
           riverDist.set(p.id, 0);
           queue.push(p.id);
@@ -3300,19 +3298,34 @@ window.HedongSim = (() => {
           note: wd === 1 ? '紧邻内陆淡水湖，稳产百成且无大河汛患' : '距湖 2 格（湖泊灌溉外缘），产粮七成五且避涝',
         };
       }
-      if (wd <= 1) {
+      if (wd <= 0) {
         return {
           tier: 1,
-          wd,
+          wd: 0,
           yieldMult,
           yieldPct,
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 · 产粮${yieldPct}%）` : `临河沃土（水距 ${wd} 格 · 产粮${yieldPct}%）`,
+          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 · 产粮${yieldPct}%）` : `临河沃土（水距 0 格 · 产粮${yieldPct}%）`,
           note: floodMax > 0
             ? `${floodDesc}，需配足水利民夫筑堤防灾（仅水距加成，无额外高汛险产粮加成）`
             : '高爽近水稳产（无汛涝淹没风险）',
+        };
+      }
+      if (wd === 1) {
+        return {
+          tier: 1,
+          wd: 1,
+          yieldMult,
+          yieldPct,
+          okForFounding: true,
+          floodRisk,
+          floodMax,
+          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 1 格 · 产粮${yieldPct}%）` : `近水沃土（水距 1 格 · 产粮${yieldPct}%）`,
+          note: floodMax > 0
+            ? `${floodDesc}，近河沃土稳产百成`
+            : '高爽近水稳产百成（无汛涝淹没风险）',
         };
       }
       if (wd === 2) {

@@ -20,17 +20,13 @@ for (const file of [
 const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
 sim.initCampaign('farm', 'easy');
 
-// 1. 临河格 = 0 格，往外 1~4 格有效（>=5 格禁垦），且解池盐湖不计入淡水源
-let riverEdgeWd0 = 0;
-let riverEdgeTotal = 0;
-for (const p of sim.provById.values()) {
-  if (p.passable && p.kind !== 'salt_lake' && p.kind !== 'alkali' && p.kind !== 'wasteland' && p.kind !== 'border_exit'
-    && (p.neighbors || []).some((nb) => nb.crossing === 'river' || nb.crossing === 'ford')) {
-    riverEdgeTotal++;
-    if (p.water_dist === 0) riverEdgeWd0++;
-  }
-}
-assert.equal(riverEdgeWd0, riverEdgeTotal, `所有淡水河岸格应严格标为水距 0 格 (${riverEdgeWd0}/${riverEdgeTotal})`);
+// 1. 碰到水的格 = 0 格，往外 1~4 格有效（>=5 格禁垦），且解池盐湖不计入淡水源
+const p2718 = [...sim.provById.values()].find((x) => x.name === '河东原_2718');
+const p4248 = [...sim.provById.values()].find((x) => x.name === '河东原_4248');
+assert.equal(p2718?.water_dist, 0, `碰到河水的 河东原_2718 应为 0 格，实际=${p2718?.water_dist}`);
+assert.equal(p4248?.water_dist, 1, `隔河 1 格的 河东原_4248 应为 1 格，实际=${p4248?.water_dist}`);
+const riverEdgeWd0 = [...sim.provById.values()].filter((p) => p.passable && p.water_dist === 0 && p.water_source === 'river').length;
+assert.ok(riverEdgeWd0 > 800, `临河 0 格数量应正常，实际=${riverEdgeWd0}`);
 
 // 2. 新产粮衰减梯度（0格110% / 1格100% / 2格88% / 3格68% / 4格45%，>=5格禁垦）
 assert.equal(sim.getWaterYieldMultiplier(0, 'river'), 1.10);
