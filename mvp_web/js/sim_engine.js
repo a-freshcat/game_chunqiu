@@ -2930,7 +2930,7 @@ window.HedongSim = (() => {
         for (const nb of sp?.neighbors || []) saltAdj.add(nb.id);
       }
 
-      // 2. 收集真正紧贴淡水河道的第 1 排河岸格（水距 = 1，严格 1 起始）
+      // 2. 收集真正紧贴淡水河道的第 1 排河岸格（临河 = 0 格，往外 1~4 格有效，>=5 格禁垦）
       const riverDist = new Map();
       const queue = [];
       for (const p of this.provById.values()) {
@@ -2944,7 +2944,7 @@ window.HedongSim = (() => {
           && p.neighbors.some((nb) => nb.crossing === 'river' || nb.crossing === 'ford');
         const isFreshBank = touchesRiverEdge || (Boolean(p.has_water) && !p.has_spring && !saltAdj.has(p.id));
         if (isFreshBank) {
-          riverDist.set(p.id, 1);
+          riverDist.set(p.id, 0);
           queue.push(p.id);
         }
       }
@@ -3270,9 +3270,10 @@ window.HedongSim = (() => {
       if (source === 'spring') {
         return wd <= 1 ? 1.05 : 0.30;
       }
-      if (wd <= 1) return 1.10;
-      if (wd === 2) return 0.95;
-      if (wd === 3) return 0.70;
+      if (wd <= 0) return 1.10;
+      if (wd === 1) return 1.00;
+      if (wd === 2) return 0.88;
+      if (wd === 3) return 0.68;
       if (wd === 4) return 0.45;
       return 0.30;
     }
@@ -3308,7 +3309,7 @@ window.HedongSim = (() => {
           okForFounding: true,
           floodRisk,
           floodMax,
-          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 1 格 · 产粮${yieldPct}%）` : `临河沃土（水距 1 格 · 产粮${yieldPct}%）`,
+          tag: (source === 'spring' || p?.has_spring) ? `古泉沃土（泉畔 · 产粮${yieldPct}%）` : `临河沃土（水距 ${wd} 格 · 产粮${yieldPct}%）`,
           note: floodMax > 0
             ? `${floodDesc}，需配足水利民夫筑堤防灾（仅水距加成，无额外高汛险产粮加成）`
             : '高爽近水稳产（无汛涝淹没风险）',

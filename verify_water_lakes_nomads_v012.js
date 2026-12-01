@@ -20,25 +20,23 @@ for (const file of [
 const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
 sim.initCampaign('farm', 'easy');
 
-// 1. 真实 1 起始水距（无 passable 陆地格再标为 0）
-let passableWd0 = 0;
-let riverEdgeWd1 = 0;
+// 1. 临河格 = 0 格，往外 1~4 格有效（>=5 格禁垦），且解池盐湖不计入淡水源
+let riverEdgeWd0 = 0;
 let riverEdgeTotal = 0;
 for (const p of sim.provById.values()) {
-  if (p.passable && p.water_dist === 0) passableWd0++;
   if (p.passable && p.kind !== 'salt_lake' && p.kind !== 'alkali' && p.kind !== 'wasteland' && p.kind !== 'border_exit'
     && (p.neighbors || []).some((nb) => nb.crossing === 'river' || nb.crossing === 'ford')) {
     riverEdgeTotal++;
-    if (p.water_dist === 1) riverEdgeWd1++;
+    if (p.water_dist === 0) riverEdgeWd0++;
   }
 }
-assert.equal(passableWd0, 0, '可通行陆地格不应再出现 0 起始水距');
-assert.equal(riverEdgeWd1, riverEdgeTotal, `所有淡水河岸格应严格标为水距 1 格 (${riverEdgeWd1}/${riverEdgeTotal})`);
+assert.equal(riverEdgeWd0, riverEdgeTotal, `所有淡水河岸格应严格标为水距 0 格 (${riverEdgeWd0}/${riverEdgeTotal})`);
 
-// 2. 新产粮衰减梯度（110% / 95% / 70% / 45%，>=5格禁垦）
-assert.equal(sim.getWaterYieldMultiplier(1, 'river'), 1.10);
-assert.equal(sim.getWaterYieldMultiplier(2, 'river'), 0.95);
-assert.equal(sim.getWaterYieldMultiplier(3, 'river'), 0.70);
+// 2. 新产粮衰减梯度（0格110% / 1格100% / 2格88% / 3格68% / 4格45%，>=5格禁垦）
+assert.equal(sim.getWaterYieldMultiplier(0, 'river'), 1.10);
+assert.equal(sim.getWaterYieldMultiplier(1, 'river'), 1.00);
+assert.equal(sim.getWaterYieldMultiplier(2, 'river'), 0.88);
+assert.equal(sim.getWaterYieldMultiplier(3, 'river'), 0.68);
 assert.equal(sim.getWaterYieldMultiplier(4, 'river'), 0.45);
 assert.equal(sim.getWaterTierInfo({ water_dist: 4, water_source: 'river', passable: true }).okForFounding, true);
 assert.equal(sim.getWaterTierInfo({ water_dist: 5, water_source: 'river', passable: true }).okForFounding, false);
@@ -76,7 +74,7 @@ assert.equal(sim.keyIndex.unit_nomad['单人防御'], 7);
 assert.equal(sim.keyIndex.unit_nomad['基础士气'], 68);
 
 console.log('ALL WATER DISTANCE + 7 FRESH LAKES + NOMAD STRENGTH CHECKS PASSED!', {
-  riverEdgeWd1,
+  riverEdgeWd0,
   freshLakes: sim.freshLakes.map((l) => l.name),
   lakeDist1Count: lakeDist1.length,
   lakeDist2Count: lakeDist2.length,
