@@ -2223,3 +2223,44 @@ dialog.hedong-dialog h3 {
   }
 }
 
+
+.game-shell[data-spectator="true"] {
+  --hud-top-height: 90px;
+}
+.game-shell[data-spectator="true"] :is(#hud-resources, #top-left-stack, #side-panel, #side-rail,
+  #btn-side-restore, #commander-dock, #btn-dbg-toggle, #dbg-popover),
+:is(#locator-zhou-actions, #combat-command-controls)[inert] {
+  display: none !important;
+}
+.game-shell[data-spectator="true"] .hud-top {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.spectator-controls[hidden], #btn-spectator-jump[hidden] {
+  display: none !important;
+}
+.spectator-controls {
+  display: grid;
+  gap: 4px;
+  margin: 8px 4px;
+  padding: 7px 11px;
+  max-width: min(38vw, 420px);
+  background: #160f09ee;
+  border: 1px solid #795939;
+  color: #e6cf9e;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.spectator-controls strong {
+  color: #f0ca81;
+  font-size: 14px;
+}
+#spectator-jump-status:empty {
+  display: none;
+}
+@media (max-width: 720px) {
+  .game-shell[data-spectator="true"] { --hud-top-height: 154px; }
+  .game-shell[data-spectator="true"] .hud-top { flex-wrap: wrap; }
+  .spectator-controls { max-width: calc(100vw - 24px); }
+}

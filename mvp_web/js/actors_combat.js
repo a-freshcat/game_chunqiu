@@ -6259,6 +6259,7 @@ window.HedongActors = (() => {
       };
       this.actors.push(unit);
       js.lastQuwoRaidYear = this.sim.year || 1;
+      if (this.sim.spectatorMode) this.sim.warLedger?.recordJinStrifeDeparture(unit, yi);
       if (!opts.quiet) {
         this.sim.pushEvent(`【曲沃伐翼】${unit.name}（约 ${hp} 人）自曲沃邑沿官道北上进逼翼城！`);
       }
@@ -8960,13 +8961,13 @@ window.HedongActors = (() => {
       return interceptedAny;
     }
 
-    dispatchHistoricalArmy(war, origin) {
-      const hp = Math.min(this.sim.getSettlementMaxArmyCap(origin) - this.getDeployedMenForSettlement(origin.id), 125);
+    dispatchHistoricalArmy(war, origin, { maxMen = 125, minMen = 12, name = '晋师南征军' } = {}) {
+      const hp = Math.min(this.sim.getSettlementMaxArmyCap(origin) - this.getDeployedMenForSettlement(origin.id), maxMen);
       const stock = this.sim.ensureSettlementStock(origin);
       const ration = Math.ceil(hp * 0.8);
-      if (hp < 12 || stock.grain < ration) return false;
+      if (hp < minMen || stock.grain < ration) return false;
       stock.grain -= ration;
-      this.actors.push({ id: war.armyId, historicalWarId: war.id, name: '晋师南征军', role: 'historical_army',
+      this.actors.push({ id: war.armyId, historicalWarId: war.id, name, role: 'historical_army',
         faction: war.attacker, sourceSettlementId: origin.id, provId: origin.anchor_id, hp, maxHp: hp,
         unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', morale: 88, maxMorale: 100,
         archerCount: Math.floor(hp * 0.18), facing: 1, path: [], stepProgress: 0 });
@@ -9047,7 +9048,7 @@ window.HedongActors = (() => {
 
     _stepHistoricalAllyArmies() {
       for (const a of this.actors) {
-        if (a.role !== 'historical_ally' || (a.hp || 0) <= 0 || this.isActorInCombat(a.id) || a.deployedInCombatId) continue;
+        if (a.role !== 'historical_ally' || (a.hp || 0) <= 0 || a.historicalReturnUntil || this.isActorInCombat(a.id) || a.deployedInCombatId) continue;
         const war = this.sim.warLedger?.find(a.historicalWarId);
         if (!war || war.status !== 'active') {
           this.finishHistoricalArmy(a, a.sourceSettlementId);
@@ -9056,9 +9057,11 @@ window.HedongActors = (() => {
         const targetSeat = this.sim.settlementById.get(a.historicalAllyTargetId);
         if (!targetSeat || targetSeat.is_reserved_slot) continue;
         if (a.provId === targetSeat.anchor_id) {
+          const invite = war.allianceInvites?.find((entry) => entry.armyId === a.id);
+          if (invite) invite.arrivedDay ??= this.sim.totalDays;
           const combat = this.getCombatAtProv(targetSeat.anchor_id);
-          if (combat && combat.historicalWarId === war.id) {
-            this._joinExistingCombat(combat, a, false);
+          if (combat?.historicalWarId === war.id && this._joinExistingCombat(combat, a, false, war.id) && invite) {
+            invite.engagedDay ??= this.sim.totalDays;
           }
         } else if (!a.path || a.path.length === 0) {
           a.path = this.findPathAStar(a.provId, targetSeat.anchor_id, false, { maxExpand: 900 }) || [];

@@ -26,7 +26,8 @@ window.HedongCompanionPanel = (() => {
     const log = byId('companion-log');
     const wars = byId('companion-wars');
     const debug = byId('companion-debug');
-    const normal = mode === 'solo';
+    const spectator = mode === 'spectator';
+    const normal = mode === 'solo' || spectator;
     const test = mode === 'test';
     let side = test ? 'companion' : 'player';
     let result = '';
@@ -74,10 +75,32 @@ window.HedongCompanionPanel = (() => {
       const targetStatus = { pending: '宣战目标', occupied: '已占领 · 待议和', settled: '已结算',
         repelled: '守住', changed: '目标易手', unsettled: '未取得' };
       article.dataset.warId = war.id;
-      article.append(el('h3', (war.campaignKey ? war.title : '对' + war.name + '之战') + ' · ' + (war.status === 'active' ? '交战中'
-        : war.sharedVictory ? '共同胜利' : '已停战')));
+      const statusLabel = war.status === 'cancelled' ? '出征取消'
+        : war.observationOnly ? (war.status === 'active' ? '出兵中' : '已结案')
+          : war.status === 'active' ? '交战中' : war.sharedVictory ? '共同胜利' : '已停战';
+      article.append(el('h3', (war.title || '对' + war.name + '之战') + ' · ' + statusLabel));
       article.append(el('p', war.targets.map((target) => target.name + ' · '
         + (targetStatus[target.state] || (target.held ? '已掌握' : '未取得'))).join('　')));
+      if (war.twoArmies && war.status !== 'cancelled') {
+        const dispatched = war.armyIds?.length || (war.armyId ? 1 : 0);
+        article.append(el('p', '实际出征 · ' + dispatched + ' 路'));
+      }
+      if (war.allianceInvites?.length) {
+        const diplomacy = el('details');
+        diplomacy.dataset.reportKind = 'alliance';
+        diplomacy.append(el('summary', '战时求盟 · ' + war.allianceInvites.length));
+        const invitations = el('ul');
+        for (const invite of war.allianceInvites) {
+          const outcome = invite.status === 'refused' ? '婉拒 · ' + invite.reason
+            : ['已派 ' + invite.dispatchedHp + ' 人出发',
+              invite.arrivedDay != null ? '第 ' + invite.arrivedDay + ' 日抵达' : '',
+              invite.engagedDay != null ? '第 ' + invite.engagedDay + ' 日接战' : '无接战记录'].filter(Boolean).join(' · ');
+          invitations.append(el('li', ledger.name(invite.requester) + '向' + ledger.name(invite.ally)
+            + '求援 · ' + outcome));
+        }
+        diplomacy.append(invitations);
+        article.append(diplomacy);
+      }
       const table = el('table');
       const head = el('thead');
       const header = el('tr');
@@ -97,9 +120,10 @@ window.HedongCompanionPanel = (() => {
         body.append(row);
       }
       table.append(body);
-      if (war.participants.length) article.append(table);
+      if (war.participants.length && war.status !== 'cancelled') article.append(table);
       if (war.battles.length) {
         const battles = el('details');
+        battles.dataset.reportKind = 'battles';
         battles.append(el('summary', '战报 · ' + war.battles.length));
         const list = el('ul');
         for (const battle of war.battles) {
@@ -112,7 +136,7 @@ window.HedongCompanionPanel = (() => {
       }
       const lastTalk = war.talks.at(-1);
       if (lastTalk) article.append(el('p', lastTalk.reason));
-      if (war.campaignKey && war.status === 'active' && side === 'player') {
+      if (!spectator && war.campaignKey && war.status === 'active' && side === 'player') {
         for (const target of war.targets.filter((item) => item.state === 'pending')) {
           const options = el('div', undefined, 'companion-tools');
           for (const faction of [war.attacker, target.defender]) {
@@ -123,7 +147,7 @@ window.HedongCompanionPanel = (() => {
           }
           article.append(options);
         }
-      } else if (war.status === 'active' && side === 'player') {
+      } else if (!spectator && war.status === 'active' && side === 'player') {
         const negotiate = (id) => {
           const choice = campaign?.actions('player').find((item) => item.id === id && item.target === war.id);
           const receipt = choice ? campaign.execute('player', choice) : ledger.negotiate(war.id, id === 'surrender');
@@ -172,15 +196,16 @@ window.HedongCompanionPanel = (() => {
           debug.textContent = JSON.stringify(view, null, 2);
         }
       }
-      const openedReports = new Set([...wars.querySelectorAll('article details[open]')]
-        .map((detail) => detail.closest('article').dataset.warId));
-      const ownWars = warView.filter((war) => !war.campaignKey || war.participants.some((entry) => entry.id === 'player'));
+      const reportKey = (detail) => detail.closest('article').dataset.warId + ':' + detail.dataset.reportKind;
+      const openedReports = new Set([...wars.querySelectorAll('article details[open]')].map(reportKey));
+      const ownWars = spectator ? warView
+        : warView.filter((war) => !war.campaignKey || war.participants.some((entry) => entry.id === 'player'));
       const otherWars = warView.filter((war) => !ownWars.includes(war));
       wars.replaceChildren(...ownWars.map(renderWar));
       if (otherWars.length) {
         wars.append(el('h3', '其他战争 · ' + otherWars.length), ...otherWars.map(renderWar));
       }
-      [...wars.querySelectorAll('article details')].forEach((detail) => { detail.open = openedReports.has(detail.closest('article').dataset.warId); });
+      [...wars.querySelectorAll('article details')].forEach((detail) => { detail.open = openedReports.has(reportKey(detail)); });
       if (!warView.length) wars.append(el('p', '暂无战争记录。'));
       byId('companion-cancel').disabled = !agent?.pending;
     }

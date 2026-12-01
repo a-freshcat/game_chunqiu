@@ -5946,6 +5946,11 @@ window.HedongSim = (() => {
     settleSeason() {
       this.seasonCount = (this.seasonCount || 0) + 1;
       const prevSeason = this.seasonIndex;
+      if (this.spectatorMode) {
+        this._advanceSeasonCalendar(prevSeason);
+        this._settleWorldSeason();
+        return;
+      }
       const f = this.forecastSeason();
       if (prevSeason === 1) {
         if (!this.farmSeasonWork) {
@@ -6126,21 +6131,39 @@ window.HedongSim = (() => {
       }
 
       this.wealthGiftSeasonCounts = {};
+      this._advanceSeasonCalendar(prevSeason);
+      this._settleWorldSeason();
+
+      const tribExtra = `${vassalWood > 0 ? `/+${vassalWood}木` : ''}${vassalCopper > 0 ? `/+${vassalCopper}金` : ''}`;
+      const tribTxt = (vassalGrain > 0 || vassalWealth > 0) ? `，属邑上贡 +${vassalGrain}粮/+${vassalWealth}财${tribExtra}` : '';
+      const monopolyTxt = monopolySalt > 0 ? `，解池盐利 +${monopolySalt}盐` : '';
+      const saltBoilTxt = f.saltBoilGain > 0 ? `，煎盐 +${f.saltBoilGain}盐(耗${f.saltBoilWoodCost}木)` : '';
+      const patrolGrainTxt = f.patrolGrainCost > 0 ? `，巡卫常粮 -${f.patrolGrainCost}` : '';
+      const levyGrainTxt = f.levyGrainCost > 0 ? `，征召军粮 -${f.levyGrainCost}` : '';
+      this.pushEvent(`季末结算：公仓粮 ${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}${patrolGrainTxt}${levyGrainTxt}，盐 -${f.saltNeed}${saltBoilTxt}，木石 +${f.woodGain}，科技 +${techGain}${tribTxt}${monopolyTxt}${concubineGain > 0 ? `，广嗣+${concubineGain}户` : ''}${f.floodDropPct > 0 ? `（河患减产 -${f.floodDropPct}%）` : ''}。`);
+      return f;
+    }
+
+    _advanceSeasonCalendar(prevSeason) {
       this.seasonIndex = (this.seasonIndex + 1) % 4;
       if (this.seasonIndex === 0) {
         this.year += 1;
-        this.lord.age += 1;
-        this.heir.age += 1;
-        this.generation = this.year >= 36 ? 3 : (this.year >= 18 ? 2 : 1);
+        if (!this.spectatorMode) {
+          this.lord.age += 1;
+          this.heir.age += 1;
+          this.generation = this.year >= 36 ? 3 : (this.year >= 18 ? 2 : 1);
+        }
         this._evolveNpcTechsYearly();
         this.rollAnnualPlannedFloodLevel();
-        if (prevSeason === 3) {
+        if (!this.spectatorMode && prevSeason === 3) {
           this.restoreSpringFarmLabor();
         }
-      } else if (this.seasonIndex === 3 && prevSeason === 2) {
+      } else if (!this.spectatorMode && this.seasonIndex === 3 && prevSeason === 2) {
         this.applyWinterLaborAutoSwitch();
       }
+    }
 
+    _settleWorldSeason() {
       this._stepNomadsSeason();
       this._stepNpcEconomySeason();
       this._stepAiSuzerainDiplomacySeason();
@@ -6153,7 +6176,7 @@ window.HedongSim = (() => {
           this.pushEvent(`【春秋霸主 · 九合诸侯！】我宗【${curHegemon.name}】兵甲财用冠绝诸侯，众望所归登临「T7 春秋霸主」！`);
           this.emitToast?.(`👑 我宗【${curHegemon.name}】登临「T7 春秋霸主」！`);
         } else {
-          this.pushEvent(`【霸主易位】诸侯【${curHegemon.name}】兵威财力皆居群雄之首，当世共推「T7 春秋霸主」。`);
+          this.pushEvent(`【霸主易位】${this.warLedger?.name(curHegemon.polityKey) || curHegemon.stateName}以${curHegemon.name}为都，登临「T7 春秋霸主」。`);
         }
       } else if (!curHegemon && prevHegemonKey) {
         this.flags.announcedHegemonPolityKey = null;
@@ -6162,15 +6185,7 @@ window.HedongSim = (() => {
       if (this.seasonIndex !== 1 && this.floodActive) {
         this.triggerFlood(false);
       }
-
-      const tribExtra = `${vassalWood > 0 ? `/+${vassalWood}木` : ''}${vassalCopper > 0 ? `/+${vassalCopper}金` : ''}`;
-      const tribTxt = (vassalGrain > 0 || vassalWealth > 0) ? `，属邑上贡 +${vassalGrain}粮/+${vassalWealth}财${tribExtra}` : '';
-      const monopolyTxt = monopolySalt > 0 ? `，解池盐利 +${monopolySalt}盐` : '';
-      const saltBoilTxt = f.saltBoilGain > 0 ? `，煎盐 +${f.saltBoilGain}盐(耗${f.saltBoilWoodCost}木)` : '';
-      const patrolGrainTxt = f.patrolGrainCost > 0 ? `，巡卫常粮 -${f.patrolGrainCost}` : '';
-      const levyGrainTxt = f.levyGrainCost > 0 ? `，征召军粮 -${f.levyGrainCost}` : '';
-      this.pushEvent(`季末结算：公仓粮 ${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}${patrolGrainTxt}${levyGrainTxt}，盐 -${f.saltNeed}${saltBoilTxt}，木石 +${f.woodGain}，科技 +${techGain}${tribTxt}${monopolyTxt}${concubineGain > 0 ? `，广嗣+${concubineGain}户` : ''}${f.floodDropPct > 0 ? `（河患减产 -${f.floodDropPct}%）` : ''}。`);
-      return f;
+      this.warLedger?.considerHegemonChallenge?.();
     }
 
     _stepNpcEconomySeason() {
@@ -7509,6 +7524,7 @@ window.HedongSim = (() => {
     }
 
     applyPolicy(action, opts = {}) {
+      if (this.spectatorMode) return { ok: false, msg: '观战模式只能查看列国局势。' };
       if (action === 'relief') {
         const st = this.getReliefStatus();
         if (!st.ok) return { ok: false, msg: st.label };

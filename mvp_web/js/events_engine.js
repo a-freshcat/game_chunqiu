@@ -635,28 +635,30 @@ window.HedongEvents = (() => {
       if (!origin || origin.is_reserved_slot || origin.owner === 'player') return null;
       const war = ledger.openHistorical({
         campaignKey: 'HIST_661_GENG_HUO_WEI',
-        title: '晋作二军伐耿、霍、魏',
+        title: '晋师征耿、霍、魏',
         attacker: origin.owner,
         originId: origin.id,
         objectiveIds: ['town_geng', 'town_huo', 'town_wei'],
         twoArmies: true,
         allowAllianceRequests: true,
         modeTag: '史实基线 · 晋作二军',
+        keepCancelled: true,
+        dispatch: (entry) => this.actorsMgr?.dispatchHistoricalTwoArmies
+          ? this.actorsMgr.dispatchHistoricalTwoArmies(entry, origin)
+          : this.actorsMgr?.dispatchHistoricalArmy?.(entry, origin),
       });
       if (!war) return null;
-      const dispatched = this.actorsMgr?.dispatchHistoricalTwoArmies
-        ? this.actorsMgr.dispatchHistoricalTwoArmies(war, origin)
-        : this.actorsMgr?.dispatchHistoricalArmy?.(war, origin);
-      if (!dispatched) {
-        ledger.stepHistorical();
-        return null;
+      if (war.status === 'cancelled') {
+        sim.pushEvent('【晋征耿霍魏】兵粮不足，出征取消。');
+        return war;
       }
       const invites = ledger.evaluateHistoricalAllianceRequests(war, opts);
       const accepted = invites.filter((i) => i.status === 'accepted');
       const allyText = accepted.length > 0
-        ? `；${accepted.map((i) => `${i.allyName}(${i.dispatchedHp}人·${i.basis})`).join('、')}应约驰援！`
+        ? `；${accepted.map((i) => `${i.allyName}（${i.dispatchedHp} 人·${i.basis}）`).join('、')}已派援军出发。`
         : '；周边诸侯观望或道路受阻，未有援师赴难。';
-      sim.pushEvent(`【晋作二军 · 伐耿霍魏】${origin.name}分遣上、下二军同一战役直指耿、霍、魏三邑${allyText}`);
+      const dispatch = war.armyIds.length === 2 ? '分遣上、下二军' : '派出一军';
+      sim.pushEvent(`【晋征耿霍魏】${origin.name}${dispatch}进攻耿、霍、魏${allyText}`);
       return war;
     }
 
@@ -698,10 +700,10 @@ window.HedongEvents = (() => {
       const objectiveIds = !first && !bridgehead ? ['v_maojin', target.id] : [target.id];
       const war = ledger?.openHistorical({ campaignKey: node.id, title: first ? '晋师假道攻下阳' : '晋师再借道伐虢',
         attacker: origin.owner, originId: origin.id, objectiveIds, passage,
-        passageOwner: sim.settlementById.get(passage)?.owner, followUpId: bridgehead ? 'town_yu' : null });
-      if (!war || !this.actorsMgr.dispatchHistoricalArmy(war, origin)) {
-        if (war) ledger.stepHistorical();
-        else sim.flags[resultKey] = 'altered';
+        passageOwner: sim.settlementById.get(passage)?.owner, followUpId: bridgehead ? 'town_yu' : null,
+        dispatch: (entry) => this.actorsMgr.dispatchHistoricalArmy(entry, origin), keepCancelled: true });
+      if (!war || war.status === 'cancelled') {
+        sim.flags[resultKey] = war ? 'repelled' : 'altered';
         return '晋方未能集结军队，出征取消。';
       }
       if (first) sim.flags.yubanFerryTollBoost = true;
@@ -904,18 +906,21 @@ window.HedongEvents = (() => {
             HIST_724_ZHUANGBO_SLAYS_XIAOHU: 'y724_neutral',
             HIST_718_QUWO_ATTACKS_YI: 'y718_neutral',
             HIST_705_WUGONG_KILLS_XIAOZI: 'y705_neutral',
-            HIST_679_QUWO_UNIFIES_JIN: 'y679_unify_accept',
+            HIST_679_QUWO_UNIFIES_JIN: 'y679_unify_defy',
             HIST_661_GENG_HUO_WEI: 'y661_jin_annex',
-            HIST_658_BORROW_PATH_1: 'y658_borrowed',
-            HIST_655_BORROW_PATH_2: 'y655_fall',
             HIST_660_DONGSHAN_GAOLUO: 'y660_gaoluo_trade',
             HIST_651_JIN_SUCCESSION: 'y651_guard_ferries',
           };
-          const defAction = specActionMap[node.id] || node.options?.[0]?.action || null;
-          if (defAction) {
+          const yuban = node.id === YUBAN_FIRST_ID || node.id === YUBAN_SECOND_ID;
+          const defAction = yuban ? (node.id === YUBAN_FIRST_ID ? 'y658_borrowed' : 'y655_fall')
+            : specActionMap[node.id] || null;
+          let reason = '观战模式按局势自动推演';
+          if (yuban) {
+            reason = this._beginYuban(defAction, node, false);
+          } else if (defAction) {
             this._applyChronicleAction(defAction, node);
           }
-          this._recordChronicleOutcome(node, 'resolved', 'historical', node.historySummary || '观战模式按史实自动推演', defAction || 'spectator_auto');
+          this._recordChronicleOutcome(node, 'resolved', 'historical', reason, defAction || 'spectator_auto');
           continue;
         }
         if (this.sim.warLedger && [YUBAN_FIRST_ID, YUBAN_SECOND_ID].includes(node.id) && evalRes.variant === 'historical') {

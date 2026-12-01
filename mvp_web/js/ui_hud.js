@@ -8,8 +8,12 @@ window.HedongHUD = (() => {
       : new window.HedongAudio.AudioEngine();
     if (typeof window !== 'undefined') window.__HEDONG_SHARED_AUDIO__ = audio;
     let destroyed = false;
+    const spectator = mode === 'spectator';
+    let warJump = null;
+    let lastJumpMilestone = null;
+    let observedActorId = null;
     const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
-    sim.initCampaign(route, difficulty, { spectator: mode === 'spectator' });
+    sim.initCampaign(route, difficulty, { spectator });
     const actorsMgr = new window.HedongActors.ActorsManager(sim, audio);
     const eventEngine = new window.HedongEvents.EventEngine(sim, actorsMgr, audio);
     const ledger = window.HedongWar ? new window.HedongWar.WarLedger(sim, actorsMgr) : null;
@@ -32,6 +36,17 @@ window.HedongHUD = (() => {
 
     const $ = (id) => document.getElementById(id);
     const tooltip = $('map-tooltip');
+    const shell = $('game-shell');
+    shell.dataset.spectator = String(spectator);
+    const observerControls = $('spectator-controls');
+    if (observerControls) observerControls.hidden = !spectator;
+    for (const id of ['hud-resources', 'top-left-stack', 'side-panel', 'side-rail', 'commander-dock',
+      'locator-zhou-actions', 'combat-command-controls']) {
+      const panel = $(id);
+      if (panel) panel.inert = spectator;
+    }
+    const mapHome = $('btn-minimap-home');
+    if (mapHome) mapHome.title = spectator ? '回到河东全图' : '居中主邑';
     let selectedFoundTileId = null;
     let selectedWildActorId = null;
     let inspectedProvId = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId)?.anchor_id : null;
@@ -341,7 +356,7 @@ window.HedongHUD = (() => {
       const mmCollapsed = Boolean(uiPrefs.minimapCollapsed);
       const sideCollapsed = Boolean(uiPrefs.sideCollapsed);
       const sideHidden = Boolean(uiPrefs.sideHidden);
-      const hudHidden = Boolean(uiPrefs.hudHidden);
+      const hudHidden = !spectator && Boolean(uiPrefs.hudHidden);
 
       shell?.classList?.toggle('hud-clean-hide', hudHidden);
       if (restoreHud) restoreHud.hidden = !hudHidden;
@@ -613,6 +628,12 @@ window.HedongHUD = (() => {
 
         onLeftClick(prov, hitActor) {
           audio.unlock();
+          if (spectator) {
+            observedActorId = hitActor?.id ?? null;
+            inspectedProvId = hitActor?.provId ?? prov?.id ?? null;
+            renderSpectatorSelection();
+            return;
+          }
           if (sim.phase === 'founding') {
             if (prov) {
               selectedFoundTileId = prov.id;
@@ -674,6 +695,7 @@ window.HedongHUD = (() => {
         },
 
         onRightClick(prov, hitActor = null) {
+          if (spectator) return;
           audio.unlock();
           if (sim.phase !== 'playing') return;
           if (hitActor && actorsMgr.canAttackWildActor(hitActor.id).ok) {
@@ -740,8 +762,31 @@ window.HedongHUD = (() => {
       }
     );
 
+    function renderClockAndAudio() {
+      const cal = typeof sim.getCalendarInfo === 'function' ? sim.getCalendarInfo() : null;
+      $('hud-date').textContent = cal
+        ? cal.dateText
+        : `第 ${sim.year} 年 · ${'春夏秋冬'[sim.seasonIndex]} · 第 ${sim.day} 日`;
+      if ($('hud-year-bce')) {
+        $('hud-year-bce').textContent = cal ? cal.historicalYearText : `前 ${(sim.startYearBce || 730) - (Math.max(1, sim.year || 1) - 1)} 年`;
+      }
+      $('speed-pips').dataset.speed = String(sim.speed);
+      document.querySelectorAll('.spd-btn[data-speed]').forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.speed) === sim.speed);
+      });
+      const bgmBtn = $('btn-bgm');
+      bgmBtn.classList.toggle('active', audio.bgmEnabled);
+      bgmBtn.setAttribute('aria-pressed', String(audio.bgmEnabled));
+      const sfxBtn = $('btn-sfx');
+      sfxBtn.classList.toggle('active', audio.sfxEnabled);
+      sfxBtn.setAttribute('aria-pressed', String(audio.sfxEnabled));
+      const edgeBtn = $('btn-edge-scroll');
+      edgeBtn.classList.toggle('active', renderer.edgeScrollEnabled);
+      edgeBtn.setAttribute('aria-pressed', String(renderer.edgeScrollEnabled));
+    }
+
     function renderTopAndClock() {
-      const sNames = '春夏秋冬';
+      renderClockAndAudio();
       $('hud-faction-name').textContent = `河东宗族 · ${sim.route === 'farm' ? '垦荒复宗' : '占山成王'}`;
       const hVillages = sim.settlements.filter((s) => !s.is_reserved_slot && sim.isSettlementHostile(s));
       const fmtDip = (name, st) => (st === 'hostile'
@@ -756,14 +801,6 @@ window.HedongHUD = (() => {
       const dipTag = $('hud-diplomacy-tag');
       dipTag.textContent = `${fmtDip('解邑城', sim.diplomacy.jieyi)} · ${fmtDip('曲沃邑', sim.diplomacy.quwo)}${hVillages.length > 0 ? ` · 敌村:${hVillages.length}` : ' · 诸村中立'}`;
       dipTag.classList.toggle('alert', sim.diplomacy.jieyi === 'hostile' || sim.diplomacy.quwo === 'hostile' || sim.diplomacy.jieyi === 'warned' || hVillages.length > 1);
-      const cal = typeof sim.getCalendarInfo === 'function' ? sim.getCalendarInfo() : null;
-      $('hud-date').textContent = cal
-        ? cal.dateText
-        : `第 ${sim.year} 年 · ${sNames[sim.seasonIndex]} · 第 ${sim.day} 日`;
-      if ($('hud-year-bce')) {
-        $('hud-year-bce').textContent = cal ? cal.historicalYearText : `前 ${(sim.startYearBce || 730) - (Math.max(1, sim.year || 1) - 1)} 年`;
-      }
-
       $('res-grain').textContent = Math.round(sim.resources.grain);
       $('res-salt').textContent = sim.resources.salt.toFixed(0);
       $('res-wealth').textContent = sim.resources.wealth;
@@ -803,20 +840,6 @@ window.HedongHUD = (() => {
       wd.textContent = `${f.netWoodDelta >= 0 ? '+' : ''}${f.netWoodDelta}`;
       wd.className = `res-delta ${f.netWoodDelta >= 0 ? 'pos' : 'neg'}`;
 
-      $('speed-pips').dataset.speed = String(sim.speed);
-      document.querySelectorAll('.spd-btn[data-speed]').forEach((b) => {
-        b.classList.toggle('active', Number(b.dataset.speed) === sim.speed);
-      });
-
-      const bgmBtn = $('btn-bgm');
-      bgmBtn.classList.toggle('active', audio.bgmEnabled);
-      bgmBtn.setAttribute('aria-pressed', String(audio.bgmEnabled));
-      const sfxBtn = $('btn-sfx');
-      sfxBtn.classList.toggle('active', audio.sfxEnabled);
-      sfxBtn.setAttribute('aria-pressed', String(audio.sfxEnabled));
-      const edgeBtn = $('btn-edge-scroll');
-      edgeBtn.classList.toggle('active', renderer.edgeScrollEnabled);
-      edgeBtn.setAttribute('aria-pressed', String(renderer.edgeScrollEnabled));
     }
 
     function renderMapBanner() {
@@ -3675,7 +3698,7 @@ window.HedongHUD = (() => {
         eUnitsEl.innerHTML = eu.map((u) => `• ${u.name}(原${u.contributeHp}人)`).join('<br>');
       }
 
-      const autonomous = Boolean(c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
+      const autonomous = spectator || Boolean(c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
       document.querySelectorAll('.cmd-btn[data-stance]').forEach((btn) => {
         btn.classList.toggle('active', (c.stance || 'steady') === btn.dataset.stance);
         btn.disabled = autonomous;
@@ -4099,6 +4122,7 @@ window.HedongHUD = (() => {
         if (
           !payload || typeof payload !== 'object'
           || !payload.sim || typeof payload.sim !== 'object'
+          || Boolean(payload.sim.spectatorMode) !== spectator
           || !Array.isArray(payload.sim.settlementsState) || payload.sim.settlementsState.length === 0
           || !payload.sim.resources || typeof payload.sim.resources !== 'object'
           || typeof payload.sim.resources.grain !== 'number' || !Number.isFinite(payload.sim.resources.grain)
@@ -4148,6 +4172,9 @@ window.HedongHUD = (() => {
         if (!okAct) throw new Error('actorsMgr.importActorsState returned false');
         const okEv = eventEngine.importState(payload.events);
         if (!okEv) throw new Error('eventEngine.importState returned false');
+        if (warJump) warJump.cancelled = true;
+        lastJumpMilestone = null;
+        observedActorId = null;
         ledger?.reset(payload.warLedger);
         for (const target of sim.getPlayerOffensiveWarTargets()) ledger?.open(target);
         sim.reconcileHegemonAfterLoad?.(actorsMgr);
@@ -4210,7 +4237,8 @@ window.HedongHUD = (() => {
               hasData = true;
               const sName = '春夏秋冬'[p.sim.seasonIndex || 0];
               const dt = p.sim.savedAt ? p.sim.savedAt.slice(5, 16).replace('T', ' ') : '';
-              metaText = `第${p.sim.year}年${sName} · ${p.sim.resources?.grain ?? 0}粮/${p.sim.prestige ?? 0}威望 ${dt ? `(${dt})` : ''}${hasBackup ? ' · ⚠含未同步恢复备份' : ''}`;
+              const summary = spectator ? '河东全图' : `${p.sim.resources?.grain ?? 0}粮/${p.sim.prestige ?? 0}威望`;
+              metaText = `第${p.sim.year}年${sName} · ${summary} ${dt ? `(${dt})` : ''}${hasBackup ? ' · ⚠含未同步恢复备份' : ''}`;
             }
           } else if (hasBackup) {
             metaText = '原槽空 · ⚠含未同步本地恢复备份';
@@ -4734,7 +4762,33 @@ window.HedongHUD = (() => {
       lastSideRenderMs = Number(nowMs) || getPerfNow();
     }
 
+    function renderSpectatorSelection() {
+      const actor = observedActorId ? actorsMgr.actors.find((unit) => unit.id === observedActorId && unit.hp > 0) : null;
+      const tile = sim.provById?.get(actor?.provId ?? inspectedProvId);
+      const settlement = tile?.settlement_id ? sim.settlementById.get(tile.settlement_id) : null;
+      const label = $('spectator-selection');
+      if (!label) return;
+      const owner = settlement ? sim.getPolityKeyForSettlement?.(settlement) : null;
+      const place = settlement ? `${settlement.name} · T${settlement.tier || 1} · ${settlement.households ?? 0} 户${owner ? ' · ' + ledger?.name(owner) : ''}` : tile?.name || '';
+      const force = actor ? `${actor.name} · ${actor.hp} 人` : '';
+      label.textContent = [force, place].filter(Boolean).join(' ｜ ') || '点击城邑或军队查看';
+    }
+
+    function refreshSpectator() {
+      renderClockAndAudio();
+      renderSpectatorSelection();
+      renderChronicleAndModals();
+      flushToast();
+      companionPanel?.render();
+    }
+
     function refreshAll() {
+      if (spectator) {
+        refreshSpectator();
+        syncSettingsUi();
+        applyUiLayout();
+        return;
+      }
       actorsMgr.syncPlayerReconTier(false);
       eventEngine.popNextQueuedEvent();
       renderTopAndClock();
@@ -4760,6 +4814,13 @@ window.HedongHUD = (() => {
       perf.ui.autoTicks += 1;
       perf.ui.daysAdvanced += advancedDaysCount;
       const hudT0 = getPerfNow();
+      if (spectator) {
+        refreshSpectator();
+        perf.ui.coreHudUpdates += 1;
+        const hudDomMs = Number((getPerfNow() - hudT0).toFixed(3));
+        if (perf.last) perf.last.hudDomMs = hudDomMs;
+        return hudDomMs;
+      }
       renderTopAndClock();
       renderMapBanner();
       renderCommanderDock();
@@ -5153,6 +5214,7 @@ window.HedongHUD = (() => {
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (warJump) warJump.cancelled = true;
       sim.speed = 0;
       if (forecastAutoTimer) {
         clearTimeout(forecastAutoTimer);
@@ -6524,6 +6586,7 @@ window.HedongHUD = (() => {
       btn.addEventListener('click', () => {
         audio.unlock();
         if (actorsMgr.pendingThreat || actorsMgr.pendingProtectorEvent || actorsMgr.getProtectedAttackNotice() || actorsMgr.getBanditExtortionNotice() || actorsMgr.pendingConquest || actorsMgr.pendingMajorVictory || eventEngine.pendingEvent) return;
+        if (warJump) warJump.cancelled = true;
         sim.setSpeed(Number(btn.dataset.speed));
         dayAccumMs = 0;
         audio.play(sim.speed === 0 ? 'pause' : 'click');
@@ -6560,7 +6623,7 @@ window.HedongHUD = (() => {
       actorsMgr.resetDailyPerf?.();
       sim.day += 1;
       sim.totalDays += 1;
-      sim.stepFarmAttendanceDay();
+      if (!spectator) sim.stepFarmAttendanceDay();
       let seasonSettled = false;
       let floodStarted = false;
       let needAutoSave = false;
@@ -6572,7 +6635,7 @@ window.HedongHUD = (() => {
         floodStarted = !beforeFlood && sim.floodActive;
         // 仅非洪汛大灾年或非洪季后的晋南动荡秋收季按季触发外来流民入晋；洪汛期间与退水当季不凭空刷流民
         const refugeeWindow = !beforeFlood && !sim.floodActive && (sim.flags.disaster || (sim.year >= 1 && sim.year <= 3 && sim.seasonIndex === 2));
-        if (refugeeWindow && sim.random() < 0.35) {
+        if (!spectator && refugeeWindow && sim.random() < 0.35) {
           actorsMgr.spawnRefugeeBand();
         }
         needAutoSave = true;
@@ -6617,6 +6680,7 @@ window.HedongHUD = (() => {
       companionAgent?.tick();
       _checkCombatInjuryEventHook();
       eventEngine.stepDay();
+      if (spectator) ledger?.updateJinStrifeObservations();
       eventEngine.popNextQueuedEvent();
       if (needAutoSave) {
         saveSlot('auto', true);
@@ -6655,6 +6719,7 @@ window.HedongHUD = (() => {
     }
 
     $('btn-next-season').addEventListener('click', () => {
+      if (warJump) return;
       audio.unlock();
       if (sim.pendingFloodWarning || actorsMgr.pendingThreat || actorsMgr.pendingProtectorEvent || actorsMgr.getProtectedAttackNotice() || actorsMgr.getBanditExtortionNotice() || actorsMgr.pendingConquest || actorsMgr.pendingMajorVictory || eventEngine.pendingEvent || sim.phase === 'founding') return;
       const steps = Math.max(1, (sim.daysPerSeason || 90) + 1 - (sim.day || 1));
@@ -6692,7 +6757,8 @@ window.HedongHUD = (() => {
       const [legOx, legOy] = sim.meta?.legacy_origin_px || [0, 0];
       const defZoom = typeof renderer.getDefaultZoom === 'function' ? renderer.getDefaultZoom() : 0.64;
       const jieyiPos = sim.settlementById?.get('cap_jieyi')?.pos_px;
-      if (ps) renderer.centerOn(ps.pos_px[0], ps.pos_px[1], defZoom);
+      if (spectator) renderer.centerOn(renderer.worldW / 2, renderer.worldH / 2, renderer.minZoom);
+      else if (ps) renderer.centerOn(ps.pos_px[0], ps.pos_px[1], defZoom);
       else if (['v9_true_geo', 'v92_zhou_hexi_r2'].includes(sim.meta?.geoVersion) && Array.isArray(jieyiPos)) {
         renderer.centerOn(
           jieyiPos[0] + Math.round(renderer.worldW * 0.043),
@@ -6749,6 +6815,7 @@ window.HedongHUD = (() => {
     });
     document.querySelectorAll('.cmd-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (spectator) return;
         audio.unlock();
         if (btn.dataset.stance) {
           actorsMgr.setCombatStance(btn.dataset.stance);
@@ -6801,7 +6868,7 @@ window.HedongHUD = (() => {
         if (!$('locator-modal').hidden) { openLocatorModal(false); return; }
         if ($('chronicle-drawer') && !$('chronicle-drawer').hidden) { toggleChronicleDrawer(false); return; }
         if ($('dbg-popover') && !$('dbg-popover').hidden) { $('dbg-popover').hidden = true; $('btn-dbg-toggle')?.setAttribute('aria-expanded', 'false'); return; }
-        if (!uiPrefs.sideCollapsed && !uiPrefs.sideHidden && $('settings-modal').hidden) {
+        if (!spectator && !uiPrefs.sideCollapsed && !uiPrefs.sideHidden && $('settings-modal').hidden) {
           uiPrefs.sideCollapsed = true;
           audio.setUiPref?.('sideCollapsed', true);
           applyUiLayout();
@@ -6811,7 +6878,7 @@ window.HedongHUD = (() => {
         return;
       }
       if (!$('settings-modal').hidden || !$('locator-modal').hidden || ($('help-modal') && !$('help-modal').hidden)) return;
-      if (e.key === 'Tab') {
+      if (!spectator && e.key === 'Tab') {
         if (resourceDock.contains(document.activeElement)) return;
         e.preventDefault();
         audio.unlock();
@@ -6827,7 +6894,7 @@ window.HedongHUD = (() => {
         applyUiLayout();
         return;
       }
-      if (e.code === 'KeyH' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!spectator && e.code === 'KeyH' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         audio.unlock();
         audio.play('click');
@@ -6846,24 +6913,28 @@ window.HedongHUD = (() => {
       if (e.code === 'Space' || e.key === ' ') {
         e.preventDefault();
         audio.unlock();
-        sim.togglePause();
+        if (warJump) warJump.cancelled = true;
+        else sim.togglePause();
         dayAccumMs = 0;
         audio.play('pause');
         refreshAll();
       } else if (e.key === '1') {
         audio.unlock();
+        if (warJump) warJump.cancelled = true;
         sim.setSpeed(1);
         dayAccumMs = 0;
         audio.play('click');
         refreshAll();
       } else if (e.key === '2') {
         audio.unlock();
+        if (warJump) warJump.cancelled = true;
         sim.setSpeed(2);
         dayAccumMs = 0;
         audio.play('click');
         refreshAll();
       } else if (e.key === '3') {
         audio.unlock();
+        if (warJump) warJump.cancelled = true;
         sim.setSpeed(4);
         dayAccumMs = 0;
         audio.play('click');
@@ -6882,7 +6953,7 @@ window.HedongHUD = (() => {
       try {
         renderer.render(now / 1000, dtMs / 1000);
 
-        if (sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
+        if (!warJump && sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
           const msPerDay = getMsPerDay(sim.speed);
           dayAccumMs += dtMs;
           let advancedCount = 0;
@@ -6892,8 +6963,10 @@ window.HedongHUD = (() => {
             const res = advanceOneDay();
             if (res.advanced) {
               advancedCount += 1;
-              actorsMgr.syncPlayerReconTier(false);
-              eventEngine.popNextQueuedEvent();
+              if (!spectator) {
+                actorsMgr.syncPlayerReconTier(false);
+                eventEngine.popNextQueuedEvent();
+              }
             }
             if (res.stopped) {
               dayAccumMs = 0;
@@ -6923,7 +6996,9 @@ window.HedongHUD = (() => {
       audio.startBgmIfEnabled();
       await renderer.loadAssets();
       const defZoom = typeof renderer.getDefaultZoom === 'function' ? renderer.getDefaultZoom() : 0.64;
-      if (sim.playerSettlementId) {
+      if (spectator) {
+        renderer.centerOn(renderer.worldW / 2, renderer.worldH / 2, renderer.minZoom);
+      } else if (sim.playerSettlementId) {
         const ps = sim.settlementById.get(sim.playerSettlementId);
         if (ps) renderer.centerOn(ps.pos_px[0], ps.pos_px[1], defZoom);
       } else {
@@ -7029,34 +7104,76 @@ window.HedongHUD = (() => {
       readWarLedger: () => ledger.view(),
       readTrace: () => campaign.export().log,
     }) : undefined;
-    const jumpToNextWarEvent = ({ maxDays = 1440 } = {}) => {
-      if (!sim.spectatorMode) return { ok: false, reason: '仅 AI 观战模式支持跳至下一次宣战或议和。' };
-      sim.speed = 0;
-      const startDay = sim.totalDays || 0;
-      let stoppedBy = null;
-      let steps = 0;
-      while (steps < maxDays) {
-        const res = advanceOneDay({ suppressSeasonAudio: true });
-        if (!res?.advanced) break;
-        steps += 1;
-        if (sim.flags.lastWarEventDay === sim.totalDays && (sim.flags.lastWarEventType === 'declare' || sim.flags.lastWarEventType === 'peace')) {
-          stoppedBy = sim.flags.lastWarEventType;
-          break;
-        }
-      }
-      sim.speed = 0;
-      refreshAll();
-      return { ok: Boolean(stoppedBy), stoppedBy, startDay, endDay: sim.totalDays, steps };
-    };
     const specJumpBtn = $('btn-spectator-jump');
-    if (specJumpBtn) {
-      specJumpBtn.hidden = mode !== 'spectator';
-      specJumpBtn.onclick = () => {
-        const res = jumpToNextWarEvent();
-        if (res.stoppedBy) {
-          sim.pushEvent(`【观战停点】快进 ${res.steps} 日，已精确停于「${res.stoppedBy === 'declare' ? '宣战' : '议和'}」当日（前 ${sim.getHistoricalYearBce?.(sim.year) ?? (730 - sim.year + 1)} 年）。`);
+    const jumpStatus = $('spectator-jump-status');
+    const milestoneLabels = { declare: '宣战', peace: '战争结算', mobilize: '出兵', conclude: '出兵结束' };
+    const jumpToNextWarEvent = async ({ maxDays = 1800 } = {}) => {
+      if (!spectator || !ledger) return { ok: false, reason: '仅全图观战支持战争快进。' };
+      if (warJump) {
+        warJump.cancelled = true;
+        return { ok: false, reason: '正在停止快进。' };
+      }
+      const startDay = sim.totalDays;
+      const limit = Number.isFinite(maxDays) ? Math.max(0, Math.floor(maxDays)) : 1800;
+      const token = { cancelled: false };
+      warJump = token;
+      sim.setSpeed(0);
+      dayAccumMs = 0;
+      const cursor = lastJumpMilestone?.day === startDay ? lastJumpMilestone.id : ledger.milestoneSequence;
+      let milestone = ledger.milestones.find((entry) => entry.id > cursor);
+      let blocked = false;
+      const showProgress = (message) => { if (jumpStatus) jumpStatus.textContent = message; };
+      if (specJumpBtn) specJumpBtn.textContent = '取消快进';
+      if ($('btn-next-season')) $('btn-next-season').disabled = true;
+      showProgress('正在查找下一项战事…');
+      renderClockAndAudio();
+      try {
+        while (!token.cancelled && !milestone && !blocked && sim.totalDays - startDay < limit) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (token.cancelled) break;
+          const batchStart = getPerfNow();
+          for (let n = 0; n < 24 && sim.totalDays - startDay < limit; n++) {
+            const day = advanceOneDay({ suppressSeasonAudio: true });
+            milestone = ledger.milestones.find((entry) => entry.id > cursor);
+            blocked = !day.advanced || day.stopped;
+            if (milestone || blocked || getPerfNow() - batchStart >= 12) break;
+          }
+          showProgress(`已快进 ${sim.totalDays - startDay} 日…`);
+          renderClockAndAudio();
+        }
+        const endDay = sim.totalDays;
+        const steps = endDay - startDay;
+        if (!token.cancelled && milestone) {
+          lastJumpMilestone = milestone;
+          const war = ledger.find(milestone.warId);
+          const title = war?.title || (war?.name ? `对${war.name}之战` : '战事');
+          const msg = `${title} · ${milestoneLabels[milestone.type]} · ${steps ? `快进 ${steps} 日` : '同日战事'}`;
+          showProgress(msg);
+          sim.pushEvent(`【观战停点】${msg}。`);
+        } else if (!destroyed) {
+          showProgress(token.cancelled ? `已取消快进 · 推进 ${steps} 日` : blocked
+            ? `已暂停 · 推进 ${steps} 日`
+            : `${steps} 日内暂无新战事，可再次快进`);
+        }
+        return { ok: !token.cancelled && Boolean(milestone), stoppedBy: token.cancelled ? null : milestone?.type ?? null,
+          warId: token.cancelled ? null : milestone?.warId ?? null, cancelled: token.cancelled, startDay, endDay, steps };
+      } finally {
+        warJump = null;
+        if (!destroyed) {
+          if (specJumpBtn) specJumpBtn.textContent = '下次战事';
+          if ($('btn-next-season')) $('btn-next-season').disabled = false;
           refreshAll();
         }
+      }
+    };
+    if (specJumpBtn) {
+      specJumpBtn.hidden = !spectator;
+      specJumpBtn.onclick = () => {
+        if (warJump) warJump.cancelled = true;
+        else void jumpToNextWarEvent().catch((error) => {
+          if (jumpStatus) jumpStatus.textContent = '快进中断，已保留当前进度。';
+          console.error('[HedongSpectatorJump]', error);
+        });
       };
     }
     const getUiState = () => ({

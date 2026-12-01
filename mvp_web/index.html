@@ -205,6 +205,11 @@
   <div id="game-shell" class="game-shell" hidden>
     <!-- 顶部资源与时间控制 -->
     <header class="hud-top">
+      <div class="spectator-controls" id="spectator-controls" hidden>
+        <strong>河东全图 · AI 观战</strong>
+        <span id="spectator-selection">点击城邑或军队查看</span>
+        <span id="spectator-jump-status" role="status"></span>
+      </div>
       <div class="hud-resources" id="hud-resources" aria-label="公仓国用">
         <div class="res-plaque" tabindex="0" data-tip-key="grain" aria-describedby="res-tooltip">
           <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2c2 2.5 2.5 5 0 7.5C5.5 7 6 4.5 8 2Zm-4 5c2.2 1.2 3.2 2.8 3 4.8C4.8 11.4 3.6 9.5 4 7Zm8 0c.4 2.5-.8 4.4-3 4.8-.2-2 .8-3.6 3-4.8ZM7.4 9.5h1.2V15H7.4z"/></svg>
@@ -302,7 +307,7 @@
           <button class="tool-pill active" id="btn-edge-scroll" type="button" aria-pressed="true" title="类 P 社窗口四边自动滚屏">滚屏</button>
           <button class="tool-pill" id="btn-fullscreen" type="button" title="切换全屏桌面模式 [F11]">全屏</button>
           <button class="tool-pill" id="btn-companion" type="button" aria-controls="companion-panel">战争簿</button>
-          <button class="tool-pill" id="btn-spectator-jump" type="button" hidden title="快进至下一次宣战或议和（随时可暂停）">⏭ 下次宣战/议和</button>
+          <button class="tool-pill" id="btn-spectator-jump" type="button" hidden title="快进至下次出兵、宣战或结算" aria-describedby="spectator-jump-status">下次战事</button>
           <button class="tool-pill" id="btn-settings" type="button" title="音量、滚屏与本地存档 [Esc]">⚙ 设置</button>
           <button class="tool-pill" id="btn-help-top" type="button" title="快捷键与操作指南 [F1]">？</button>
         </div>
@@ -333,7 +338,7 @@
         <button class="hud-restore-pill" id="btn-hud-restore" type="button" hidden title="恢复全部界面 [H]">👁 恢复界面 [H]</button>
 
         <!-- 左上：行动指引条 + 历史大事件兆候与备战锦囊（默认折叠成 1 行） -->
-        <div class="top-left-stack">
+        <div class="top-left-stack" id="top-left-stack">
           <div class="map-banner" id="map-banner">
             <div class="corner-ornament tl" aria-hidden="true"></div>
             <div class="corner-ornament tr" aria-hidden="true"></div>
@@ -1504,7 +1509,7 @@
           <div class="combat-units-list" id="c-e-units"></div>
         </div>
       </div>
-      <div class="combat-cmds">
+      <div class="combat-cmds" id="combat-command-controls">
         <button class="cmd-btn" data-stance="hold" type="button"><b>扼守险隘</b><small>伤亡-40% 消耗拖延</small></button>
         <button class="cmd-btn active" data-stance="steady" type="button"><b>稳阵交锋</b><small>攻守均衡 待援添油</small></button>
         <button class="cmd-btn" data-stance="assault" type="button"><b>全军突击</b><small>攻+30% 敌士气重挫</small></button>
@@ -1728,7 +1733,7 @@
       </div>
       <div class="locator-meta-bar">
         <span id="locator-stats-line">全晋格局：翼城（晋侯主都）· 解邑城 · 洛邑王城 · 梁芮与秦前哨 · 初始村落 40 · 戎狄营寨 11 处</span>
-        <div class="locator-zhou-actions" aria-label="朝贡周室">
+        <div class="locator-zhou-actions" id="locator-zhou-actions" aria-label="朝贡周室">
           <span id="locator-zhou-favor">周室好感 15</span>
           <button class="npc-btn" type="button" data-zhou-tribute="salt">贡盐 · 120 财 + 15 盐</button>
           <button class="npc-btn" type="button" data-zhou-tribute="copper">贡铜 · 120 财 + 12 铜</button>

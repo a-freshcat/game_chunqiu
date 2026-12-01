@@ -1,7 +1,8 @@
 window.HedongWar = (() => {
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const amounts = () => ({ losses: 0, inflicted: 0, grain: 0, wealth: 0, salt: 0, objectives: 0 });
-  const historicalNames = { quwo: '晋（曲沃）', jin_yi: '晋（翼城）', state_yu: '虞', state_guo: '虢' };
+  const historicalNames = { quwo: '晋（曲沃）', jin_yi: '晋（翼城）', jieyi: '解邑', state_yu: '虞', state_guo: '虢',
+    state_geng: '耿', state_huo: '霍', state_wei: '魏', state_qin: '秦', state_zhou: '东周', state_liang: '梁', state_rui: '芮' };
 
   class WarLedger {
     constructor(sim, actors) {
@@ -17,9 +18,42 @@ window.HedongWar = (() => {
     reset(saved = null) {
       this.wars = Array.isArray(saved?.wars) ? clone(saved.wars) : [];
       this.sequence = Number.isSafeInteger(saved?.sequence) ? saved.sequence : 0;
+      this.milestones = [];
+      this.milestoneSequence = 0;
     }
 
     export() { return clone({ wars: this.wars, sequence: this.sequence }); }
+
+    recordMilestone(type, war) {
+      const day = this.sim.totalDays;
+      this.milestones.push({ id: ++this.milestoneSequence, warId: war.id, day, type });
+      if (this.milestones.length > 32) this.milestones.shift();
+      this.sim.flags.lastWarEventDay = day;
+      this.sim.flags.lastWarEventType = type;
+    }
+
+    recordJinStrifeDeparture(army, yi) {
+      const war = { id: 'war_' + ++this.sequence, observationOnly: true, observedArmyId: army.id,
+        title: '曲沃伐翼', attacker: army.faction, started: this.sim.totalDays, status: 'active',
+        participants: {}, targets: [{ id: yi.id, name: yi.name, state: 'pending' }], battles: [], talks: [] };
+      this.wars.unshift(war);
+      this.recordMilestone('mobilize', war);
+    }
+
+    updateJinStrifeObservations() {
+      for (const war of this.wars) {
+        if (!war.observationOnly || war.status !== 'active') continue;
+        const army = this.actors.actors.find((a) => a.id === war.observedArmyId && a.hp > 0);
+        if (army && army.strifeState !== 'returning') continue;
+        war.status = 'closed';
+        war.ended = this.sim.totalDays;
+        const captured = this.sim.settlementById.get(war.targets[0].id)?.owner === war.attacker;
+        war.targets[0].state = captured ? 'settled' : 'unsettled';
+        war.targets[0].heldAtPeace = captured;
+        war.talks.push({ day: war.ended, reason: captured ? '曲沃攻克翼城。' : '此次出兵结束，翼城未归曲沃。' });
+        this.recordMilestone('conclude', war);
+      }
+    }
 
     name(faction) {
       if (faction === 'player') return this.sim.getPlayerStateName() || '我方宗社';
@@ -37,14 +71,13 @@ window.HedongWar = (() => {
 
     open(target, defending = null) {
       const enemy = this.opponent(target);
-      let war = this.wars.find((item) => !item.campaignKey && item.enemy === enemy && item.status === 'active');
+      let war = this.wars.find((item) => !item.campaignKey && !item.observationOnly && item.enemy === enemy && item.status === 'active');
       if (!war) {
         war = { id: 'war_' + ++this.sequence, enemy, name: this.name(enemy), status: 'active',
           started: this.sim.totalDays, participants: { player: amounts(), [enemy]: amounts() },
           targets: [], battles: [], talks: [] };
         this.wars.unshift(war);
-        this.sim.flags.lastWarEventDay = this.sim.totalDays;
-        this.sim.flags.lastWarEventType = 'declare';
+        this.recordMilestone('declare', war);
       }
       const objective = defending || target;
       if (!war.targets.some((item) => item.id === objective.id)) {
@@ -61,14 +94,15 @@ window.HedongWar = (() => {
       return this._declareHistorical(options);
     }
 
-    _declareHistorical({ campaignKey, title, attacker, originId, objectiveIds, passage, passageOwner, followUpId, previousWarId, twoArmies = false, allowAllianceRequests = false, modeTag = '史实基线' }) {
+    _declareHistorical({ campaignKey, title, attacker, originId, objectiveIds, passage, passageOwner, followUpId, previousWarId, twoArmies = false, allowAllianceRequests = false, modeTag = '史实基线', dispatch, keepCancelled = false }) {
       const origin = this.sim.settlementById.get(originId);
       const targets = [...new Set(objectiveIds)].flatMap((id) => {
         const s = this.sim.settlementById.get(id);
         if (!s || s.is_reserved_slot || s.owner === attacker || this.sim.getPolityKeyForSettlement(s) === 'player') return [];
         const dist = origin ? (this.actors.findPathAStar(origin.anchor_id, s.anchor_id, false, { maxExpand: 900 })?.length || 999) : 999;
         return [{ id, uid: s.entityUid, name: s.name, originalOwner: s.owner, dist,
-          defender: id === 'v_maojin' && s.owner === 'state_yu' ? 'state_guo' : this.opponent(s), state: 'pending' }];
+          defender: id === 'v_maojin' && s.owner === 'state_yu' && /^HIST_65[58]_/.test(campaignKey)
+            ? 'state_guo' : this.opponent(s), state: 'pending' }];
       });
       if (!targets.length) return null;
       // 局势驱动行军次序：按当前地图实际可达距离由近及远排序
@@ -80,9 +114,46 @@ window.HedongWar = (() => {
         armyId: 'historical_' + id, armyIds: [], allianceInvites: [],
         participants: { [attacker]: amounts() }, targets, battles: [], talks: [] };
       for (const target of targets) war.participants[target.defender] ||= amounts();
+      if (dispatch && !dispatch(war, origin)) {
+        if (!keepCancelled) return null;
+        war.status = 'cancelled';
+        war.phase = 'settled';
+        war.ended = this.sim.totalDays;
+        for (const target of targets) target.state = 'unsettled';
+        war.talks.push({ day: war.ended, reason: '可用兵力或出征口粮不足，未能发兵。' });
+      }
       this.wars.unshift(war);
-      this.sim.flags.lastWarEventDay = this.sim.totalDays;
-      this.sim.flags.lastWarEventType = 'declare';
+      if (war.status === 'active') this.recordMilestone('declare', war);
+      return war;
+    }
+
+    considerHegemonChallenge() {
+      const { incumbent, claimantKeys } = this.sim.ensureHegemonState();
+      const defender = incumbent?.polityKey;
+      const attacker = claimantKeys[0];
+      if (!defender || !attacker || attacker === 'player' || defender === 'player'
+        || !this.sim.hasHegemonWarClaim(attacker, defender)) return null;
+      if (this.wars.some((war) => war.status === 'active'
+        ? (war.participants[attacker] || war.participants[defender])
+        : war.campaignKey === 'HEGEMON_CHALLENGE' && war.attacker === attacker
+          && war.targets.some((target) => target.defender === defender)
+          && this.sim.totalDays - war.ended < (this.sim.daysPerSeason || 90) * 4)) return null;
+      const directSeats = (faction) => this.sim.settlements.filter((s) =>
+        s.owner === faction && !s.is_reserved_slot && s.kind !== 'bandit');
+      const origin = this.sim._selectPolityCapital(attacker, directSeats(attacker));
+      const target = directSeats(defender).find((s) => s.id === incumbent.capitalId)
+        || this.sim._selectPolityCapital(defender, directSeats(defender));
+      if (!origin || !target || this.sim.getRoyalCapitalAttackBlock(target) || this.opponent(target) !== defender) return null;
+      const route = this.actors.findPathAStar(origin.anchor_id, target.anchor_id, false);
+      if (!route?.length && origin.anchor_id !== target.anchor_id) return null;
+      const defense = this.actors._getSiegeGarrisonSpec(target).expectedHp;
+      const maxMen = Math.max(125, Math.min(300, Math.ceil(defense * 1.5)));
+      const title = `${this.name(attacker)}向${this.name(defender)}挑战霸位`;
+      const war = this._declareHistorical({ campaignKey: 'HEGEMON_CHALLENGE', title, attacker,
+        originId: origin.id, objectiveIds: [target.id], modeTag: '争霸宣称',
+        dispatch: (entry) => this.actors.dispatchHistoricalArmy(entry, origin,
+          { maxMen, minMen: Math.max(25, defense), name: `${this.name(attacker)}争霸军` }) });
+      if (war) this.sim.pushEvent(`【争霸宣战】${title}，讨伐军向${target.name}进发。`);
       return war;
     }
 
@@ -173,7 +244,7 @@ window.HedongWar = (() => {
     }
 
     knownHistoricalWars() {
-      return this.wars.filter((war) => war.campaignKey && (war.participants.player || war.targets.some((target) =>
+      return this.wars.filter((war) => (war.campaignKey || (this.sim.spectatorMode && war.observationOnly)) && (war.participants.player || war.targets.some((target) =>
         this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id))));
     }
 
@@ -312,6 +383,7 @@ window.HedongWar = (() => {
       war.status = 'closed';
       war.phase = 'settled';
       war.ended = this.sim.totalDays;
+      this.recordMilestone('peace', war);
       war.talks.push({ day: war.ended, reason });
       if (war.campaignKey === 'HIST_658_BORROW_PATH_1') {
         this.sim.flags.yubanStage1Result = war.targets.some((target) => target.heldAtPeace) ? 'xiayang_taken' : 'repelled';
@@ -349,15 +421,12 @@ window.HedongWar = (() => {
 
       // 历史战役正式结算后，检验在位霸主是否正式战败
       if (typeof this.sim.resolveHegemonWarOutcome === 'function') {
-        const hasMerit = (side) => {
-          const sc = war.participants?.[side];
-          return Boolean(sc && ((sc.inflicted || 0) > 0 || (sc.objectives || 0) > 0));
-        };
+        const hasMerit = (polity, front) => war.battles.some((battle) => (battle.merit?.[front]?.[polity] || 0) > 0);
         const heldAny = war.targets.some((t) => t.heldAtPeace);
         const heldAll = war.targets.length > 0 && war.targets.every((t) => t.heldAtPeace);
         const defenders = [...new Set(war.targets.map((t) => t.defender).filter(Boolean))];
         const alliedToAttacker = Object.keys(war.participants || {}).filter((s) =>
-          s !== war.attacker && s !== 'coalition' && !defenders.includes(s) && hasMerit(s)
+          s !== war.attacker && s !== 'coalition' && hasMerit(s, 'attack')
         );
         if (heldAll) {
           for (const def of defenders) {
@@ -370,9 +439,11 @@ window.HedongWar = (() => {
             });
           }
         } else if (!heldAny && defenders.length > 0) {
-          const meritDefenders = defenders.filter((d) => hasMerit(d));
+          const meritDefenders = defenders.filter((d) => hasMerit(d, 'defense') || war.participants[d]?.inflicted > 0);
           const defAllies = Object.keys(war.participants || {}).filter((s) =>
-            s !== war.attacker && s !== 'coalition' && !defenders.includes(s) && hasMerit(s)
+            s !== war.attacker && s !== 'coalition' && !defenders.includes(s)
+            && (hasMerit(s, 'defense') || (war.participants[s]?.inflicted > 0
+              && war.allianceInvites?.some((invite) => invite.ally === s && invite.status === 'accepted')))
           );
           if (meritDefenders.length > 0 || defAllies.length > 0) {
             this.sim.resolveHegemonWarOutcome(war, {
@@ -385,8 +456,6 @@ window.HedongWar = (() => {
           }
         }
       }
-      this.sim.flags.lastWarEventDay = this.sim.totalDays;
-      this.sim.flags.lastWarEventType = 'peace';
     }
 
     supportHistorical(warId, targetId, ally) {
@@ -405,7 +474,7 @@ window.HedongWar = (() => {
     warForCombat(combat) {
       if (combat.historicalWarId) return this.find(combat.historicalWarId);
       return this.wars.find((war) => war.status === 'active' &&
-        !war.campaignKey &&
+        !war.campaignKey && !war.observationOnly &&
         (war.targets.some((t) => t.id === combat.targetSettlement?.id)
           || (war.enemy !== 'neutral' && (war.enemy === combat.enemy?.faction
             || war.enemy === combat.enemy?.homeSettlementId))));
@@ -442,6 +511,14 @@ window.HedongWar = (() => {
       const opposingUnits = side === 'player' ? combat.enemyUnits : combat.playerUnits;
       const active = opposingUnits.filter((item) => item.warFaction && (item.liveHp ?? item.contributeHp) > 0);
       const sides = new Set(active.map((item) => item.warFaction));
+      const credit = (polity, count) => {
+        war.participants[polity] ||= amounts();
+        war.participants[polity].inflicted += count;
+        if (!war.campaignKey || polity === 'coalition' || count <= 0) return;
+        entry.merit ||= { attack: {}, defense: {} };
+        const front = entry.merit[side === 'enemy' ? 'attack' : 'defense'];
+        front[polity] = (front[polity] || 0) + count;
+      };
       if (war.campaignKey && sides.size > 1) {
         const hp = active.reduce((sum, item) => sum + (item.liveHp ?? item.contributeHp), 0);
         let cumulative = 0;
@@ -449,14 +526,13 @@ window.HedongWar = (() => {
         for (const item of active) {
           cumulative += item.liveHp ?? item.contributeHp;
           const next = Math.floor(cumulative * loss / hp);
-          war.participants[item.warFaction].inflicted += next - allocated;
+          credit(item.warFaction, next - allocated);
           allocated = next;
         }
         return;
       }
       const inflictor = sides.size === 1 ? [...sides][0] : (side === 'player' && war.enemy ? war.enemy : 'coalition');
-      war.participants[inflictor] ||= amounts();
-      war.participants[inflictor].inflicted += loss;
+      credit(inflictor, loss);
     }
 
     retreat(combat, lost) {
@@ -588,8 +664,7 @@ window.HedongWar = (() => {
           });
         }
       }
-      this.sim.flags.lastWarEventDay = this.sim.totalDays;
-      this.sim.flags.lastWarEventType = 'peace';
+      this.recordMilestone('peace', war);
       return { ok: true, ...quote, sharedVictory: war.sharedVictory, message: quote.reason };
     }
 
@@ -602,6 +677,7 @@ window.HedongWar = (() => {
 
     view() {
       return this.wars.flatMap((war) => {
+        if (war.observationOnly && !this.sim.spectatorMode) return [];
         const show = (target) => !war.campaignKey || war.participants.player
           || this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id);
         const targets = war.targets.filter(show);
@@ -609,6 +685,7 @@ window.HedongWar = (() => {
         const fullReport = !war.campaignKey || targets.length === war.targets.length;
         return [{ ...clone(war), participants: fullReport ? Object.entries(war.participants).map(([id, value]) =>
           ({ id, name: id === 'coalition' ? '联军共同战果' : this.name(id), ...value })) : [],
+        allianceInvites: (war.allianceInvites || []).filter((invite) => targets.some((target) => target.id === invite.targetId)),
         battles: war.battles.filter((battle) => !war.campaignKey || targets.some((target) => target.id === battle.target)),
         targets: targets.map((target) => ({ ...target, held: target.heldAtPeace ??
           (war.campaignKey ? target.state === 'occupied' : this.controlled(target)) })) }];

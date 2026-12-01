@@ -115,7 +115,7 @@
             savedAtMs,
             route: sim.route || 'farm',
             difficulty: sim.difficulty || 'easy',
-            mainName: ps?.name || '河东宗社',
+            mainName: mode === 'spectator' ? '河东全图' : ps?.name || '河东宗社',
             grain: Math.round(sim.resources.grain ?? 0),
             prestige: Math.round(sim.prestige ?? 0),
           });
@@ -146,7 +146,8 @@
       if (contSub) contSub.textContent = summary;
       if (metaEl) metaEl.textContent = `${latest.mainName}（${latest.modeLabel} · ${latest.slotLabel}）`;
       if (detailEl) {
-        detailEl.textContent = `第 ${latest.year} 年 ${latest.seasonName}第 ${latest.day} 日 · 公仓 ${latest.grain} 粮 · 威望 ${latest.prestige}${dt ? ` · 保存于 ${dt}` : ''}`;
+        const stock = latest.mode === 'spectator' ? '' : ` · 公仓 ${latest.grain} 粮 · 威望 ${latest.prestige}`;
+        detailEl.textContent = `第 ${latest.year} 年 ${latest.seasonName}第 ${latest.day} 日${stock}${dt ? ` · 保存于 ${dt}` : ''}`;
       }
     } else {
       if (contBtn) contBtn.disabled = true;
@@ -164,6 +165,7 @@
     const groups = [
       { mode: 'solo', label: '单人沙盘卷宗' },
       { mode: 'companion', label: 'AI 陪玩 · 临晋之盟卷宗' },
+      { mode: 'spectator', label: 'AI 观战 · 河东全图卷宗' },
     ];
     const slotDefs = [
       { key: 'auto', name: '季末自动存档' },
@@ -192,7 +194,9 @@
               const ps = p.sim.playerSettlementId
                 ? p.sim.settlementsState.find((s) => s.id === p.sim.playerSettlementId)
                 : null;
-              metaText = `${ps?.name || '未立社'} · 第${p.sim.year}年${sName}${p.sim.day || 1}日 · ${Math.round(p.sim.resources?.grain ?? 0)}粮/${Math.round(p.sim.prestige ?? 0)}威望${dt ? ` (${dt})` : ''}`;
+              const name = g.mode === 'spectator' ? '河东全图' : ps?.name || '未立社';
+              const stock = g.mode === 'spectator' ? '' : ` · ${Math.round(p.sim.resources?.grain ?? 0)}粮/${Math.round(p.sim.prestige ?? 0)}威望`;
+              metaText = `${name} · 第${p.sim.year}年${sName}${p.sim.day || 1}日${stock}${dt ? ` (${dt})` : ''}`;
             }
           }
         } catch (_err) {}
