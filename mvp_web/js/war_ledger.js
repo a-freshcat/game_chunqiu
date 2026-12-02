@@ -94,21 +94,23 @@ window.HedongWar = (() => {
       return this._declareHistorical(options);
     }
 
-    _declareHistorical({ campaignKey, title, attacker, originId, objectiveIds, passage, passageOwner, followUpId, previousWarId, twoArmies = false, allowAllianceRequests = false, modeTag = '史实基线', dispatch, keepCancelled = false }) {
+    _declareHistorical({ campaignKey, title, attacker, originId, objectiveIds, passage, passageOwner, followUpId, previousWarId, twoArmies = false, allowAllianceRequests = false, modeTag = '史实基线', dispatch, keepCancelled = false, warKind = 'historical', claimType = 'annex', contestedSubjectId = null, allowPlayerTarget = false, defenderOverride = null }) {
       const origin = this.sim.settlementById.get(originId);
       const targets = [...new Set(objectiveIds)].flatMap((id) => {
         const s = this.sim.settlementById.get(id);
-        if (!s || s.is_reserved_slot || s.owner === attacker || this.sim.getPolityKeyForSettlement(s) === 'player') return [];
+        if (!s || s.is_reserved_slot || s.owner === attacker) return [];
+        if (!allowPlayerTarget && this.sim.getPolityKeyForSettlement(s) === 'player') return [];
         const dist = origin ? (this.actors.findPathAStar(origin.anchor_id, s.anchor_id, false, { maxExpand: 900 })?.length || 999) : 999;
         return [{ id, uid: s.entityUid, name: s.name, originalOwner: s.owner, dist,
-          defender: id === 'v_maojin' && s.owner === 'state_yu' && /^HIST_65[58]_/.test(campaignKey)
-            ? 'state_guo' : this.opponent(s), state: 'pending' }];
+          claimType, contestedSubjectId, allowPlayerTarget: Boolean(allowPlayerTarget),
+          defender: defenderOverride || (id === 'v_maojin' && s.owner === 'state_yu' && /^HIST_65[58]_/.test(campaignKey)
+            ? 'state_guo' : this.opponent(s)), state: 'pending' }];
       });
       if (!targets.length) return null;
       // 局势驱动行军次序：按当前地图实际可达距离由近及远排序
       if (targets.length > 1) targets.sort((a, b) => (a.dist || 999) - (b.dist || 999));
       const id = 'war_' + ++this.sequence;
-      const war = { id, campaignKey, title, attacker, originId, passage, passageOwner, followUpId, previousWarId,
+      const war = { id, campaignKey, warKind, claimType, contestedSubjectId, title, attacker, originId, passage, passageOwner, followUpId, previousWarId,
         twoArmies: Boolean(twoArmies), modeTag, allowAllianceRequests: Boolean(allowAllianceRequests),
         status: 'active', phase: 'march', started: this.sim.totalDays, deadline: this.sim.totalDays + 220,
         armyId: 'historical_' + id, armyIds: [], allianceInvites: [],
@@ -124,6 +126,42 @@ window.HedongWar = (() => {
       }
       this.wars.unshift(war);
       if (war.status === 'active') this.recordMilestone('declare', war);
+      return war;
+    }
+
+    hasActiveOffensiveExpansionWar(polityKey) {
+      if (!polityKey) return false;
+      return this.wars.some((w) => w.status === 'active'
+        && w.attacker === polityKey
+        && (w.warKind === 'expansion' || w.campaignKey === 'HEGEMON_CHALLENGE'));
+    }
+
+    declareExpansionWar({ attacker, originId, objectiveIds, claimType = 'annex', contestedSubjectId = null, title = null, defenderOverride = null, allowPlayerTarget = false, dispatch = null, summonAllies = true }) {
+      if (!attacker || !originId || !Array.isArray(objectiveIds) || !objectiveIds.length) return null;
+      if (this.hasActiveOffensiveExpansionWar(attacker)) return null;
+      const firstSeat = this.sim.settlementById.get(objectiveIds[0]);
+      const subjectSeat = contestedSubjectId ? this.sim.settlementById.get(contestedSubjectId) : null;
+      const warTitle = title || (claimType === 'release_protection'
+        ? `${this.name(attacker)}争${subjectSeat?.name || firstSeat?.name || '边邑'}庇护`
+        : `${this.name(attacker)}伐${firstSeat?.name || '邻邑'}`);
+      const war = this._declareHistorical({
+        campaignKey: `AI_EXPANSION_${this.sequence + 1}`,
+        warKind: 'expansion',
+        claimType,
+        contestedSubjectId,
+        allowPlayerTarget,
+        defenderOverride,
+        title: warTitle,
+        attacker,
+        originId,
+        objectiveIds,
+        allowAllianceRequests: true,
+        modeTag: claimType === 'release_protection' ? '争夺庇护' : '诸侯拓土',
+        dispatch,
+      });
+      if (war && war.status === 'active' && summonAllies) {
+        this.evaluateHistoricalAllianceRequests(war);
+      }
       return war;
     }
 
@@ -165,13 +203,20 @@ window.HedongWar = (() => {
         .filter((x) => x.seat && !x.seat.is_reserved_slot);
       if (!defenderSeats.length) return [];
 
-      // 候选求盟对象：周边非参战、非天子、非攻方、非玩家控制的独立城镇
+      // 候选求盟对象：优先已有正式同盟，其次周边非参战、非天子、非攻方、非玩家控制的独立城镇
+      const isExpansionWar = war.warKind === 'expansion';
       const candidatePool = this.sim.settlements.filter((s) => (
         s && !s.is_reserved_slot && s.kind !== 'bandit'
         && (Number(s.tier) || 1) >= 4
         && s.owner !== war.attacker && s.owner !== 'state_zhou' && s.owner !== 'player'
         && !defenders.includes(s.owner)
-      ));
+        && (!isExpansionWar || defenders.some((d) => this.sim.arePolitiesAllied?.(s.owner, d))
+          || ((defenderSeats[0]?.seat?.tier || 1) >= 4 && Number(this.sim.getPolityRelation?.(s.owner, war.attacker) ?? 0) <= -10))
+      )).sort((a, b) => {
+        const aAlly = defenders.some((d) => this.sim.arePolitiesAllied?.(a.owner, d)) ? 1 : 0;
+        const bAlly = defenders.some((d) => this.sim.arePolitiesAllied?.(b.owner, d)) ? 1 : 0;
+        return bAlly - aAlly;
+      });
       const results = [];
       const forcedAllyId = opts.forceAllySettlementId || null;
 
@@ -185,26 +230,30 @@ window.HedongWar = (() => {
         const stock = this.sim.ensureSettlementStock(allySeat);
         const availMen = Math.max(0, this.sim.getSettlementMaxArmyCap(allySeat) - this.actors.getDeployedMenForSettlement(allySeat.id));
         const busyInWar = this.wars.some((w) => w.id !== war.id && w.status === 'active' && w.participants?.[allyPolity]);
-        const relWithAttacker = Number(this.sim.diplomacyScores?.[allySeat.id] ?? 0);
-        const hostileToDefender = Boolean(allySeat.hostileTo?.includes?.(targetSeat.owner));
+        const isFormalAlly = Boolean(this.sim.arePolitiesAllied?.(allyPolity, targetEntry.target.defender));
+        const relWithAttacker = Number(this.sim.getPolityRelation?.(allyPolity, war.attacker) ?? 0);
+        const relWithDefender = Number(this.sim.getPolityRelation?.(allyPolity, targetEntry.target.defender) ?? 0);
+        const hostileToDefender = !isFormalAlly && relWithDefender <= -35;
         const sameJiClan = ['state_guo', 'state_yu', 'state_huo', 'state_wei', 'state_geng', 'state_rui', 'jieyi'].includes(allyPolity);
-        const basis = (war.campaignKey === 'HIST_661_GENG_HUO_WEI' && sameJiClan) ? '沙盘推演 · 姬姓唇齿求盟' : '沙盘推演 · 局势邀约';
+        const basis = isFormalAlly
+          ? '履约援盟 · 同盟互助'
+          : ((war.campaignKey === 'HIST_661_GENG_HUO_WEI' && sameJiClan) ? '沙盘推演 · 姬姓唇齿求盟' : '沙盘推演 · 局势邀约');
 
         let accepted = false;
         let reason = '';
         if (!reachable) {
           reason = '道路受阻或路途过远，无法派兵驰援。';
-        } else if (busyInWar) {
+        } else if (busyInWar && !isFormalAlly) {
           reason = '自身正卷入战事，无暇分兵。';
         } else if (hostileToDefender) {
           reason = '与求援方素有嫌隙，拒绝出兵。';
         } else if (availMen < 25 || (stock.grain || 0) < 40) {
           reason = '兵力或存粮不足，婉拒出兵。';
-        } else if (relWithAttacker > 45 && allySeat.id !== forcedAllyId) {
-          reason = '与晋交好，不愿开罪强邻。';
+        } else if (!isFormalAlly && relWithAttacker > 45 && allySeat.id !== forcedAllyId) {
+          reason = '与攻方交好，不愿开罪强邻。';
         } else {
           accepted = true;
-          reason = '唇亡齿寒且兵粮尚足，应约发兵驰援！';
+          reason = isFormalAlly ? '既结盟约，义当发兵驰援！' : '唇亡齿寒且兵粮尚足，应约发兵驰援！';
         }
 
         const invite = {
@@ -239,8 +288,9 @@ window.HedongWar = (() => {
 
     historicalTarget(target) {
       const s = this.sim.settlementById.get(target.id);
-      return s && !s.is_reserved_slot && s.entityUid === target.uid && s.owner === target.originalOwner
-        && this.sim.getPolityKeyForSettlement(s) !== 'player' ? s : null;
+      if (!s || s.is_reserved_slot || s.entityUid !== target.uid || s.owner !== target.originalOwner) return null;
+      if (!target.allowPlayerTarget && this.sim.getPolityKeyForSettlement(s) === 'player') return null;
+      return s;
     }
 
     knownHistoricalWars() {
@@ -324,7 +374,7 @@ window.HedongWar = (() => {
       if (target.state === 'occupied') {
         const battle = war.battles.find((entry) => entry.id === combat.id);
         if (battle) battle.disposition = '占领';
-        if (war.targets.length === 1) this._settleHistoricalTarget(war, target);
+        if (war.targets.length === 1 && war.warKind !== 'expansion') this._settleHistoricalTarget(war, target);
       }
       const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
       const remainingArmies = armyIds.filter((aid) => this.actors.actors.some((a) => a.id === aid && (a.hp || 0) > 0));
@@ -345,6 +395,34 @@ window.HedongWar = (() => {
       const origin = this.sim.settlementById.get(war.originId);
       if (!origin || origin.is_reserved_slot || origin.owner !== war.attacker) {
         target.state = 'changed';
+        return;
+      }
+      if (target.claimType === 'release_protection') {
+        const subj = this.sim.settlementById.get(target.contestedSubjectId || target.id);
+        if (subj && !subj.is_reserved_slot) {
+          subj.protectorId = null;
+          subj.suzerainId = null;
+          subj.suzerainSettlementId = null;
+          subj.suzerainEntityUid = null;
+          subj.isVassal = false;
+          subj.tributeToPlayer = false;
+          if (subj.owner !== 'neutral' && subj.tier <= 3) {
+            subj.owner = 'neutral';
+          }
+          subj.subType = 'neutral';
+          subj.affiliation = 'neutral';
+          if ((origin.tier || 1) >= 4 && subj.owner === 'neutral' && (subj.tier || 1) <= 3) {
+            subj.protectorId = origin.id;
+            subj.subType = 'nominal';
+            subj.affiliation = origin.owner;
+          }
+          target.releasedProtection = true;
+        }
+        const score = war.participants[war.attacker];
+        if (score) score.objectives++;
+        target.state = 'settled';
+        target.heldAtPeace = true;
+        this.sim.dirtyTerritory = true;
         return;
       }
       s.owner = war.attacker;
@@ -371,6 +449,7 @@ window.HedongWar = (() => {
       score.objectives++;
       target.state = 'settled';
       target.heldAtPeace = true;
+      this.sim.recordPolityConquest?.(war.attacker, s.id);
       this.sim.dirtyTerritory = true;
     }
 
@@ -383,6 +462,18 @@ window.HedongWar = (() => {
       war.status = 'closed';
       war.phase = 'settled';
       war.ended = this.sim.totalDays;
+      if (war.warKind === 'expansion') {
+        const dps = this.sim.daysPerSeason || 90;
+        const baseSeasons = this.sim.aiExpansionConfig?.postWarCooldownSeasons ?? 4;
+        for (const t of (war.targets || [])) {
+          const outcome = t.heldAtPeace ? 'won' : 'repelled';
+          if (typeof this.sim.recordExpansionWarOutcome === 'function') {
+            this.sim.recordExpansionWarOutcome(war.attacker, t.defender, t.id, outcome);
+          } else if (t.defender) {
+            this.sim.setPolityTruce?.(war.attacker, t.defender, dps * baseSeasons);
+          }
+        }
+      }
       this.recordMilestone('peace', war);
       war.talks.push({ day: war.ended, reason });
       if (war.campaignKey === 'HIST_658_BORROW_PATH_1') {

@@ -153,7 +153,7 @@ function makeBanditCamp(sim, actors, garrison = 10, households = 5) {
     banditTruces: {},
     banditRaidCooldowns: {},
   };
-  const camp = sim.foundBanditCamp(hill.id, band);
+  const camp = sim.foundTempBanditCamp(hill.id, band);
   assert.ok(camp, 'bandit camp founded');
   return camp;
 }

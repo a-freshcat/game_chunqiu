@@ -887,29 +887,41 @@ window.HedongHUD = (() => {
         const tbExtra = `${tb.wood > 0 ? `+${tb.wood}木` : ''}${tb.copper > 0 ? `+${tb.copper}金` : ''}`;
         const grainNote = tb.grainReduced ? `${tb.grain}/${tb.nominalGrain}粮` : `${tb.grain}粮`;
         return `
-          <button type="button" class="vassal-ov-row" data-jump-sid="${ms.id}">
-            <span class="vassal-ov-left">
-              <i class="vassal-dot" style="background:${det.color}"></i>
-              <b>${sim.getPlayerSettlementLabel(ms)}</b>
-              <small style="color:#a99f89">${det.isKin ? '宗支分邑' : '外姓附庸'}·${ms.households ?? 24}户·实贡+${grainNote}/+${tb.wealth}财${tbExtra ? `/${tbExtra}` : ''} · 辖附 ${children.length}/${cap}</small>
-            </span>
-            <span>
-              <b style="color:${det.color}">${det.loyalty}</b>
-              <small style="color:#bba87a">(${det.actualDeltaStr})·${tribLbl[ms.tributeLevel || 'normal']}</small>
-            </span>
-          </button>
-          ${upgrade.next ? `<div class="npc-card">
-            <p class="hint-text">${upgradeVassalLabel(upgrade)}</p>
-            <button class="npc-btn gold" data-vassal-upgrade="${ms.id}" type="button" ${upgrade.ok ? '' : 'disabled'}>🏗 赐资代升（升至 T${upgrade.next.tier}）</button>
-          </div>` : ''}
-          ${children.map((child) => {
-            const cTb = sim.computeVassalSeasonalTribute(child);
-            return `<button type="button" class="vassal-ov-row vassal-ov-child" data-jump-sid="${child.id}"><span>↳ ${sim.getPlayerSettlementLabel(child)} · 实贡领主 +${cTb.grain}/${cTb.nominalGrain}粮</span><b>忠心 ${sim.getVassalLoyaltyDetail(child).loyalty}</b></button>`;
-          }).join('')}
+          <div class="vassal-ov-item">
+            <div class="vassal-ov-row-wrap">
+              <button type="button" class="vassal-ov-row" data-jump-sid="${ms.id}">
+                <span class="vassal-ov-left">
+                  <i class="vassal-dot" style="background:${det.color}"></i>
+                  <b>${sim.getPlayerSettlementLabel(ms)}</b>
+                  <small style="color:#a99f89">${det.isKin ? '宗支分邑' : '外姓附庸'}·${ms.households ?? 24}户·实贡+${grainNote}/+${tb.wealth}财${tbExtra ? `/${tbExtra}` : ''} · 辖附 ${children.length}/${cap}</small>
+                </span>
+                <span>
+                  <b style="color:${det.color}">${det.loyalty}</b>
+                  <small style="color:#bba87a">(${det.actualDeltaStr})·${tribLbl[ms.tributeLevel || 'normal']}</small>
+                </span>
+              </button>
+              ${!det.isKin ? `<button type="button" class="vassal-release-mini" data-vassal-release="${ms.id}" title="主动解除外姓附庸并释放 1 席名额">解除附庸</button>` : ''}
+            </div>
+            ${upgrade.next ? `<div class="npc-card">
+              <p class="hint-text">${upgradeVassalLabel(upgrade)}</p>
+              <button class="npc-btn gold" data-vassal-upgrade="${ms.id}" type="button" ${upgrade.ok ? '' : 'disabled'}>🏗 赐资代升（升至 T${upgrade.next.tier}）</button>
+            </div>` : ''}
+            ${children.map((child) => {
+              const cTb = sim.computeVassalSeasonalTribute(child);
+              return `<button type="button" class="vassal-ov-row vassal-ov-child" data-jump-sid="${child.id}"><span>↳ ${sim.getPlayerSettlementLabel(child)} · 实贡领主 +${cTb.grain}/${cTb.nominalGrain}粮</span><b>忠心 ${sim.getVassalLoyaltyDetail(child).loyalty}</b></button>`;
+            }).join('')}
+          </div>
         `;
       }).join('') + protectedAll.map((village) =>
         `<button type="button" class="vassal-ov-row" data-jump-sid="${village.id}"><span>${sim.getPlayerSettlementLabel(village)}</span><b>好感 ${sim.getSettlementRelScore(village.id)}</b></button>`
       ).join('');
+      container.querySelectorAll('[data-vassal-release]').forEach((btn) => btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        audio.unlock();
+        audio.play('click');
+        $('vassals-overview-popover').hidden = true;
+        openVassalConfirmModal('release', btn.dataset.vassalRelease);
+      }));
       container.querySelectorAll('[data-vassal-upgrade]').forEach((btn) => btn.addEventListener('click', () => {
         const result = sim.upgradeVassalSettlement(btn.dataset.vassalUpgrade);
         showBriefToast(result.msg);
@@ -1208,11 +1220,20 @@ window.HedongHUD = (() => {
       document.querySelectorAll('.tax-btn').forEach((b) => {
         b.classList.toggle('active', Math.abs(Number(b.dataset.tax) - sim.taxRate) < 0.01);
       });
+      const sp = f.spoilagePreview;
+      const spoilLine = sp?.enabled
+        ? (sp.nextExpireSeasons != null
+          ? `<div><span>陈粮折损/过期</span><b style="color:#e2a45a">${sp.nextDecaySeasons != null ? `${sp.nextDecaySeasons}季后折损~${sp.nextDecayAmount} · ` : ''}${sp.nextExpireSeasons}季后到期~${sp.nextExpireAmount}</b></div>`
+          : (sp.nextDecaySeasons != null ? `<div><span>陈粮折损</span><b style="color:#e2a45a">${sp.nextDecaySeasons}季后折损 ~${sp.nextDecayAmount} 粮</b></div>` : `<div><span>陈粮状态</span><b style="color:#7fc087">两年内新粮免损</b></div>`))
+        : '';
+      const runwayLabel = (f.granarySeasonsLeft >= 99) ? '盈余充裕' : `约 ${f.granarySeasonsLeft} 季`;
       $('season-forecast').innerHTML = `
-        <div><span>驻地地貌倍率</span><b>${f.locName} (×${f.mult})</b></div>
+        <div><span>驻地地貌 / 耕地上限</span><b>${f.locName} (×${f.mult}) · 耕户上限 ${f.arableCap} 户${f.overflowNonFarmHh > 0 ? `（非农 ${f.overflowNonFarmHh} 户）` : ''}</b></div>
         <div><span>夏汛抗涝评价</span><b style="color:${f.floodDropPct > 0 ? '#e2a45a' : '#7fc087'}">${f.floodImmune ? '高爽免涝' : (f.floodDropPct > 0 ? `受淹减产 -${f.floodDropPct}%` : '低洼平安')}</b></div>
-        <div><span>本季预计公仓粮</span><b style="color:${f.netPublicGrain >= 0 ? '#7fc087' : '#d96b58'}">${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}</b></div>
-        <div><span>食盐消耗 / 采伐木石</span><b>-${f.saltNeed} 盐 / +${f.woodGain} 木石</b></div>
+        <div><span>粮仓来源（自产/贡粮/买粮）</span><b>+${Math.round(f.selfGrainProd || 0)} / +${f.expectedTributeGrain || 0} / +${f.expectedTradeBuyGrain || 0}${f.inTransitGrain > 0 ? `（在途 ${f.inTransitGrain}）` : ''}</b></div>
+        <div><span>粮仓支出（民食/军粮）</span><b>-${f.civilianGrainNeed || 0} / -${f.militaryGrainNeed || 0} · 存粮可撑 ${runwayLabel}</b></div>
+        ${spoilLine}
+        <div><span>本季公仓净收支 / 盐木</span><b style="color:${f.netPublicGrain >= 0 ? '#7fc087' : '#d96b58'}">${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain} 粮 · -${f.saltNeed} 盐 / +${f.woodGain} 木石</b></div>
       `;
       }
 
@@ -1788,6 +1809,32 @@ window.HedongHUD = (() => {
           const hasMainLevy = curLevyMen > 0 && Boolean(actorsMgr.getMainSettlementArmy());
           disbandLevyBtn.hidden = curLevyMen <= 0;
           disbandLevyBtn.disabled = sim.phase !== 'playing' || !hasMainLevy;
+        }
+
+        // V0.1.2 游骑（T5 · ≤10%）与战车（T6+车战科技 · ≤5% · 整乘 · 校车马）征召面板
+        if ($('special-branch-draft-box') && psPol) {
+          const availHorses = sim.getAvailableHorses(psPol.id);
+          if ($('special-horse-badge')) $('special-horse-badge').textContent = `车马 ${availHorses} 匹`;
+          const cavInput = $('draft-cavalry-input');
+          const reqCav = Math.max(1, Math.round(Number(cavInput?.value) || 5));
+          const cavQ = actorsMgr.getCavalryRecruitment(psPol.id, reqCav);
+          const cavBtn = $('btn-recruit-cavalry');
+          if (cavBtn) cavBtn.disabled = sim.phase !== 'playing' || !cavQ.ok;
+          if ($('draft-cavalry-hint')) {
+            $('draft-cavalry-hint').textContent = cavQ.ok
+              ? `可征名额 ${cavQ.maxRecruitable} 人（在编 ${cavQ.cavalryMen}/${cavQ.totalMen} · 上限 10%）· 本次占 ${cavQ.count} 兵员，耗 ${cavQ.grainCost} 粮 / ${cavQ.wealthCost} 财（季耗 ${cavQ.seasonGrainUpkeep} 粮）。`
+              : `${cavQ.msg}（可征名额 ${cavQ.maxRecruitable ?? 0} 人）`;
+          }
+          const chInput = $('draft-chariot-input');
+          const reqCh = Math.max(1, Math.round(Number(chInput?.value) || 1));
+          const chQ = actorsMgr.getChariotRecruitment(psPol.id, reqCh);
+          const chBtn = $('btn-recruit-chariot');
+          if (chBtn) chBtn.disabled = sim.phase !== 'playing' || !chQ.ok;
+          if ($('draft-chariot-hint')) {
+            $('draft-chariot-hint').textContent = chQ.ok
+              ? `可征 ${chQ.maxChariotsRecruitable} 乘（在编 ${chQ.chariotCount} 乘 / ${chQ.chariotMen} 人 · 上限 5%）· 本次 ${chQ.chariots} 乘占 ${chQ.men} 兵员、${chQ.needHorses} 匹战马、${chQ.grainCost} 粮（季耗 ${chQ.seasonGrainUpkeep} 粮）。`
+              : `${chQ.msg}（可征 ${chQ.maxChariotsRecruitable ?? 0} 乘 · 车马 ${chQ.availHorses ?? availHorses} 匹）`;
+          }
         }
 
         const amb = sim.getAmbushStatus(pArmy);
@@ -3088,6 +3135,19 @@ window.HedongHUD = (() => {
             ? `遣散【${s.name}】未交战在外协军（共 ${idleVassalMen} 人），释还该邑兵额`
             : '交战中协军须待战局结束后方可遣散';
         }
+        const vReleaseBtn = $('btn-vassal-release');
+        if (vReleaseBtn) {
+          const isForeignV = typeof sim.isDirectForeignVassal === 'function' ? sim.isDirectForeignVassal(s) : (!det.isKin);
+          vReleaseBtn.hidden = !isForeignV;
+          vReleaseBtn.dataset.sid = s.id;
+          if (isForeignV) {
+            const relPrev = sim.previewReleaseForeignVassal?.(s.id, actorsMgr);
+            vReleaseBtn.disabled = false;
+            vReleaseBtn.title = relPrev?.ok
+              ? `和平解除【${s.name}】附庸关系，释放 1 席名额并享一季停战`
+              : (relPrev?.msg || '点击查看解除附庸前置条件');
+          }
+        }
 
         const kinTrWrap = $('kin-transfer-wrap');
         if (kinTrWrap) {
@@ -3172,11 +3232,27 @@ window.HedongHUD = (() => {
           pushBtn.disabled = !pushChk.ok;
           pushBtn.title = pushChk.ok ? `自本邑实拨 ${pushCountDisp} 户${kindTxt}援建【${s.name}】（当次上限 ${pushChk.count} 户）` : pushChk.msg;
           pushBtn.textContent = pushChk.ok ? `➡ 拨户援${targetRoleTxt} (+${pushCountDisp}户)` : `➡ 拨户援${targetRoleTxt} (不可用)`;
-          const bp = sim.ensureKinBranchPop(s);
+          const bp = typeof sim._peekKinBranchPop === 'function' ? sim._peekKinBranchPop(s) : sim.ensureKinBranchPop(s);
           const cdTr = (s.transferCooldownSeasons || 0) > 0;
           const mainPopCap = psMain ? sim.getSettlementPopCap(psMain) : 50;
           const subPopCap = sim.getSettlementPopCap(s);
           $('kin-transfer-note').textContent = `主邑 ${sim.totalHouseholds()}/${mainPopCap} 户 ↔ 【${s.name}】${s.households ?? 5}/${subPopCap} 户[宗${bp.core}/姻${bp.inlaw}/外${bp.external || 0}/隶${bp.serf}]${cdTr ? `（调拨冷却余 ${s.transferCooldownSeasons} 季）` : (det.isKin ? '（强干弱枝 · 耗10粮）' : '（互济民口 · 留底≥5户 · 耗10粮）')}`;
+          const clearBtn = $('btn-vassal-clear-abandon');
+          if (clearBtn) {
+            const isForeignV = typeof sim.isDirectForeignVassal === 'function' ? sim.isDirectForeignVassal(s) : (!det.isKin);
+            clearBtn.hidden = !isForeignV;
+            clearBtn.dataset.sid = s.id;
+            if (isForeignV) {
+              const caPrev = sim.previewClearAndAbandonVassal?.(s.id, actorsMgr);
+              clearBtn.disabled = false;
+              clearBtn.textContent = caPrev?.ok
+                ? `🏚 迁清并撤邑（迁走全部 ${caPrev.totalHh} 户 · 释放 1 席）`
+                : `🏚 迁清并撤邑（余 ${caPrev?.totalHh ?? (s.households || 0)} 户 · 点击查条件）`;
+              clearBtn.title = caPrev?.ok
+                ? `一次迁走自由户 ${caPrev.freeCount} + 隶农 ${caPrev.serfCount} 户，废弃旧址并释放 1 席名额`
+                : (caPrev?.msg || '查看迁清并撤邑条件');
+            }
+          }
         }
       }
 
@@ -3792,11 +3868,15 @@ window.HedongHUD = (() => {
       const reconAutoOk = scoutCount && autoScoutOn;
       const winterOk = tutWinterTouched || Boolean(sim.winterLaborTarget && sim.winterLaborTarget !== 'craft');
 
-      const tradeOk = founded && (sim.labor?.trade || 0) >= 2;
+      const saltGuide = typeof sim.getSaltGuidanceStatus === 'function'
+        ? sim.getSaltGuidanceStatus(actorsMgr.actors.find((a) => a.faction === 'player' && a.role === 'player_scout') || null)
+        : null;
+      const tradeOk = founded && (
+        Boolean(saltGuide?.tradeDelivered)
+        || Boolean(sim.flags?.saltMonopolyBroken)
+      );
       const saltExpOk = founded && (
-        Boolean(sim.bitterSaltUnlocked)
-        || Boolean(sim.activeExpedition && sim.activeExpedition.type === 'salt')
-        || tutSaltExpTriggered
+        Boolean(sim.bitterSaltUnlocked) && (sim.labor?.salt || 0) >= 1
       );
 
       const ap = ps && ps.anchor_id ? sim.provById.get(ps.anchor_id) : null;
@@ -3849,21 +3929,29 @@ window.HedongHUD = (() => {
         },
         {
           id: 'salt_supply',
-          title: '第 3 步 · 通商购盐或荒滩寻盐',
-          desc: '于「治邑·人力」调配 2 户行商护卫购盐，或于「方舆·军政」遣猎户执行「荒滩寻盐」（解锁煎熬苦盐槽）。',
+          title: '第 3 步 · 寻盐开炉或购盐入库',
+          desc: sim.bitterSaltUnlocked && (sim.labor?.salt || 0) < 1
+            ? '已发现盐碱滩！请赴「治邑·人力」为「煎熬苦盐」分配至少 1 户开炉产盐。'
+            : (sim.scoutExpedition?.type === 'salt'
+              ? `民夫正在荒滩寻盐途中（余 ${Math.max(1, sim.scoutExpedition.finishDay - sim.totalDays)} 日），期间可安排行商购盐周转。`
+              : '盐是必需物资。请于「方舆·军政」遣民夫「荒滩寻盐」并在解锁后分配煎盐人力，或安排行商实际购盐入库。'),
           done: tradeOk || saltExpOk,
           chips: [
-            { text: '行商护卫 ≥2户（或）', done: tradeOk },
-            { text: '遣猎户荒滩寻盐', done: saltExpOk },
+            { text: sim.bitterSaltUnlocked ? '分配煎盐 ≥1 户' : '寻盐解锁并开炉煎盐（或）', done: saltExpOk },
+            { text: '行商实际购盐入库', done: tradeOk },
           ],
-          highlights: [
-            currentTab !== 'govern' ? '#tab-btn-govern' : '#lb-trade',
-            currentTab === 'inspect' ? '#btn-exp-salt' : '#tab-btn-inspect',
-          ],
-          actions: [
-            { id: 'tut-go-trade', label: '治邑加派行商', primary: true, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' },
-            { id: 'tut-go-salt-exp', label: '方舆荒滩寻盐', primary: false, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' },
-          ],
+          highlights: sim.bitterSaltUnlocked && (sim.labor?.salt || 0) < 1
+            ? [currentTab !== 'govern' ? '#tab-btn-govern' : '#labor-row-salt']
+            : [
+                currentTab === 'inspect' ? '#btn-exp-salt' : '#tab-btn-inspect',
+                currentTab !== 'govern' ? '#tab-btn-govern' : '#lb-trade',
+              ],
+          actions: sim.bitterSaltUnlocked && (sim.labor?.salt || 0) < 1
+            ? [{ id: 'tut-go-salt-labor', label: '治邑配煎盐人力', primary: true, tab: 'govern', subtab: 'labor', targetId: 'labor-row-salt' }]
+            : [
+                { id: 'tut-go-salt-exp', label: '方舆荒滩寻盐', primary: true, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' },
+                { id: 'tut-go-trade', label: '治邑加派行商购盐', primary: false, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' },
+              ],
         },
         {
           id: 'flood_prep',
@@ -3931,6 +4019,62 @@ window.HedongHUD = (() => {
       }
       return { steps, step };
     };
+
+    function renderSaltGuideCard() {
+      const card = $('salt-guide-card');
+      if (!card || typeof sim.getSaltGuidanceStatus !== 'function') return;
+      if (spectator || sim.phase !== 'playing') {
+        card.hidden = true;
+        return;
+      }
+      const pScout = actorsMgr.actors.find((a) => a.faction === 'player' && a.role === 'player_scout') || null;
+      const sg = sim.getSaltGuidanceStatus(pScout);
+      if (!sg.showBanner) {
+        card.hidden = true;
+        return;
+      }
+      card.hidden = false;
+      const titleEl = $('salt-guide-title');
+      const descEl = $('salt-guide-desc');
+      const actEl = $('salt-guide-actions');
+      if (titleEl) titleEl.textContent = sg.title || '食盐引导';
+      if (descEl) descEl.textContent = sg.desc || '';
+      if (!actEl) return;
+
+      const btns = [];
+      if (sg.stage === 'found_need_labor') {
+        btns.push({ label: '去治邑配煎盐人力', primary: true, tab: 'govern', subtab: 'labor', targetId: 'labor-row-salt' });
+      } else if (sg.stage === 'in_progress') {
+        btns.push({ label: '查看寻盐进度', primary: false, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
+        btns.push({ label: '安排行商购盐周转', primary: true, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' });
+      } else if (sg.stage === 'result_followup') {
+        if (sg.lastResult?.choiceMade !== 'gift_jieyi') {
+          btns.push({ label: sg.cooldownSeasons > 0 ? `荒滩寻盐(冷却${sg.cooldownSeasons}季)` : '再次荒滩寻盐', primary: sg.cooldownSeasons <= 0 && Boolean(sg.expStatus?.ok), tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
+        }
+        btns.push({ label: '行商购盐周转', primary: sg.lastResult?.choiceMade === 'gift_jieyi' || sg.cooldownSeasons > 0, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' });
+      } else if (sg.stage === 'unmet') {
+        if (sg.unmetKind === 'labor' || sg.unmetKind === 'grain') {
+          btns.push({ label: sg.unmetKind === 'grain' ? '去治邑看口粮/农耕' : '去治邑调配民夫', primary: true, tab: 'govern', subtab: 'labor', targetId: 'lb-farm' });
+        }
+        btns.push({ label: '查看荒滩寻盐', primary: false, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
+        btns.push({ label: '购盐周转', primary: false, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' });
+      } else {
+        btns.push({ label: '去荒滩寻盐', primary: true, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
+        btns.push({ label: '行商购盐周转', primary: false, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' });
+      }
+
+      actEl.innerHTML = btns.map((b, i) => (
+        `<button type="button" class="npc-btn ${b.primary ? 'gold' : ''}" data-sg-idx="${i}">${b.label}</button>`
+      )).join('');
+      actEl.querySelectorAll('[data-sg-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = btns[Number(btn.dataset.sgIdx)];
+          if (!item) return;
+          audio.unlock();
+          navigateTo({ tab: item.tab, subtab: item.subtab, targetId: item.targetId, withSound: true });
+        });
+      });
+    }
 
     function renderTutorialDock() {
       const dock = $('tutorial-dock');
@@ -4798,9 +4942,16 @@ window.HedongHUD = (() => {
       renderTechTab();
       renderInspectTab();
       renderVassalsOverviewPopover();
+      if ($('batch-transfer-modal') && !$('batch-transfer-modal').hidden) {
+        renderBatchTransferModal();
+      }
+      if ($('vassal-action-confirm-modal') && !$('vassal-action-confirm-modal').hidden) {
+        renderVassalConfirmModal();
+      }
       renderCommanderDock();
       renderForecast();
       renderTutorialDock();
+      renderSaltGuideCard();
       renderChronicleAndModals();
       flushToast();
       syncSettingsUi();
@@ -4826,10 +4977,17 @@ window.HedongHUD = (() => {
       renderCommanderDock();
       renderForecast();
       renderTutorialDock();
+      renderSaltGuideCard();
       renderChronicleAndModals();
       flushToast();
       if ($('vassals-overview-popover') && !$('vassals-overview-popover').hidden) {
         renderVassalsOverviewPopover();
+      if ($('batch-transfer-modal') && !$('batch-transfer-modal').hidden) {
+        renderBatchTransferModal();
+      }
+      if ($('vassal-action-confirm-modal') && !$('vassal-action-confirm-modal').hidden) {
+        renderVassalConfirmModal();
+      }
       }
       if ($('locator-modal') && !$('locator-modal').hidden) {
         renderZhouPolicies();
@@ -5022,6 +5180,25 @@ window.HedongHUD = (() => {
           setSubTab(btn.dataset.parentTab, btn.dataset.subtab, { withSound: true, render: true });
         });
       });
+      $('res-salt-plaque')?.addEventListener('click', () => {
+        audio.unlock();
+        setResourceMenuOpen(false);
+        if (sim.phase !== 'playing') return;
+        if (sim.bitterSaltUnlocked) {
+          navigateTo({ tab: 'govern', subtab: 'labor', targetId: 'labor-row-salt', withSound: true });
+        } else {
+          navigateTo({ tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt', withSound: true });
+        }
+      });
+
+      $('btn-salt-guide-dismiss')?.addEventListener('click', () => {
+        audio.unlock();
+        audio.play('click');
+        sim.setSaltGuideDismissed?.(true);
+        renderSaltGuideCard();
+        showBriefToast('已关闭食盐引导（后续仍可点击顶栏盐牌直达寻盐或煎盐）。');
+      });
+
       document.querySelectorAll('.res-plaque-jump[data-jump-tab]').forEach((btn) => {
         btn.addEventListener('click', () => {
           audio.unlock();
@@ -5529,8 +5706,14 @@ window.HedongHUD = (() => {
       const f = sim.forecastSeason();
       const totalHh = sim.totalHouseholds();
       switch (key) {
-        case 'grain':
-          return `<b>公仓存粮</b><div class="rt-line"><span>当前结余</span><strong>${Math.round(sim.resources.grain)}</strong></div><div class="rt-line"><span>季预计产入</span><strong>+${Math.round(f.grossPublic || 0)}</strong></div>${f.patrolGrainCost > 0 ? `<div class="rt-line"><span>常驻巡卫粮耗</span><strong>-${f.patrolGrainCost}/季</strong></div>` : ''}${f.levyGrainCost > 0 ? `<div class="rt-line"><span>现役征召军粮</span><strong>-${f.levyGrainCost}/季</strong></div>` : ''}<div class="rt-line"><span>公仓净收支</span><strong>${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}/季</strong></div>`;
+        case 'grain': {
+          const spTip = f.spoilagePreview;
+          const runwayTip = (f.granarySeasonsLeft >= 99) ? '盈余充裕' : `约 ${f.granarySeasonsLeft} 季`;
+          const spHtml = spTip?.enabled
+            ? `<div class="rt-line"><span>下一次陈粮折损</span><strong>${spTip.nextDecaySeasons != null ? `${spTip.nextDecaySeasons}季后 -${spTip.nextDecayAmount}` : '暂无'}${spTip.nextExpireSeasons != null ? ` · ${spTip.nextExpireSeasons}季后到期 -${spTip.nextExpireAmount}` : ''}</strong></div>`
+            : '';
+          return `<b>公仓存粮（可耕上限 ${f.arableCap} 户）</b><div class="rt-line"><span>当前结余 / 可支撑</span><strong>${Math.round(sim.resources.grain)}（${runwayTip}）</strong></div><div class="rt-line"><span>直属郊田预计自产</span><strong>+${Math.round(f.selfGrainProd || 0)}</strong></div><div class="rt-line"><span>属村预计贡粮 / 买粮</span><strong>+${f.expectedTributeGrain || 0} / +${f.expectedTradeBuyGrain || 0}${f.inTransitGrain > 0 ? `（在途 ${f.inTransitGrain}）` : ''}</strong></div><div class="rt-line"><span>民食支出（隶农+非农）</span><strong>-${f.civilianGrainNeed || 0}/季</strong></div><div class="rt-line"><span>军粮支出（巡卫+征召+弓手）</span><strong>-${f.militaryGrainNeed || 0}/季</strong></div>${spHtml}<div class="rt-line"><span>公仓净收支</span><strong>${f.netPublicGrain >= 0 ? '+' : ''}${f.netPublicGrain}/季</strong></div>`;
+        }
         case 'army': {
           const psArmy = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId) : null;
           const isT4Tip = Boolean(psArmy && (psArmy.tier || 1) >= 4);
@@ -5542,8 +5725,15 @@ window.HedongHUD = (() => {
           const effP = Math.round((sim.getWorkEfficiency ? sim.getWorkEfficiency() : 1) * 100);
           return `<b>宗族兵力（脱产与征召分离）</b>${isT4Tip ? `<div class="rt-line"><span>常驻巡卫</span><strong>${pCnt}/${pCapTip} 人（巡防${pRadTip}格 · 季耗 ${f.patrolGrainCost || 0} 粮 · 不折减劳作）</strong></div>` : '<div class="rt-line"><span>常驻巡卫</span><strong>T4「邑」开启</strong></div>'}<div class="rt-line"><span>征召乡勇</span><strong>${lCnt} / ${lCap} 人${f.levyGrainCost > 0 ? `（季耗 ${f.levyGrainCost} 粮）` : ''}</strong></div><div class="rt-line"><span>全邑劳作效率</span><strong>${effP}%</strong></div>`;
         }
-        case 'salt':
-          return `<b>食盐储备</b><div class="rt-line"><span>当前结余</span><strong>${sim.resources.salt.toFixed(1)}</strong></div><div class="rt-line"><span>全村季耗与产</span><strong>${f.netSaltDelta >= 0 ? '+' : ''}${f.netSaltDelta.toFixed(1)}/季</strong></div><div class="rt-line"><span>断盐风险</span><strong>${sim.resources.salt < 20 ? '偏紧（注意补盐）' : '充足'}</strong></div>`;
+        case 'salt': {
+          const pScoutTip = actorsMgr.actors.find((a) => a.faction === 'player' && a.role === 'player_scout') || null;
+          const sg = typeof sim.getSaltGuidanceStatus === 'function' ? sim.getSaltGuidanceStatus(pScoutTip) : null;
+          const runway = sg?.runwayText || (sim.resources.salt < 20 ? '偏紧（注意补盐）' : '充足');
+          const supplyRow = sg?.supplied && sg?.desc
+            ? `<div class="rt-line"><span>供给来源</span><strong>${sg.desc}</strong></div>`
+            : `<div class="rt-line"><span>快捷入口</span><strong>点击直达「${sim.bitterSaltUnlocked ? '治邑·煎盐' : '方舆·荒滩寻盐'}」</strong></div>`;
+          return `<b>食盐储备</b><div class="rt-line"><span>当前结余</span><strong>${sim.resources.salt.toFixed(1)}</strong></div><div class="rt-line"><span>全村季耗与产</span><strong>${f.netSaltDelta >= 0 ? '+' : ''}${f.netSaltDelta.toFixed(1)}/季</strong></div><div class="rt-line"><span>预计余量</span><strong>${runway}</strong></div>${supplyRow}`;
+        }
         case 'wealth':
           return `<b>财货（贝币/布帛）</b><div class="rt-line"><span>当前结余</span><strong>${sim.resources.wealth}</strong></div><div class="rt-line"><span>用途</span><strong>行商通兑·架桥·犒赏</strong></div>`;
         case 'wood':
@@ -5886,6 +6076,24 @@ window.HedongHUD = (() => {
       audio.play(r.ok ? 'policy' : 'click');
       refreshAll();
     });
+    $('btn-recruit-cavalry')?.addEventListener('click', () => {
+      audio.unlock();
+      const req = Math.max(1, Math.round(Number($('draft-cavalry-input')?.value) || 1));
+      const r = actorsMgr.recruitCavalry(sim.playerSettlementId, req);
+      if (r.msg) showBriefToast(r.msg);
+      audio.play(r.ok ? 'march' : 'click');
+      refreshAll();
+    });
+    $('btn-recruit-chariot')?.addEventListener('click', () => {
+      audio.unlock();
+      const req = Math.max(1, Math.round(Number($('draft-chariot-input')?.value) || 1));
+      const r = actorsMgr.recruitChariots(sim.playerSettlementId, req);
+      if (r.msg) showBriefToast(r.msg);
+      audio.play(r.ok ? 'march' : 'click');
+      refreshAll();
+    });
+    $('draft-cavalry-input')?.addEventListener('input', () => refreshAll());
+    $('draft-chariot-input')?.addEventListener('input', () => refreshAll());
     $('act-ambush').addEventListener('click', () => {
       audio.unlock();
       const r = actorsMgr.activateAmbush();
@@ -6130,6 +6338,273 @@ window.HedongHUD = (() => {
     $('vassal-batch-open').addEventListener('click', () => {
       vassalsOverview.hidden = true;
       navigateTo({ tab: 'policy', subtab: 'draft', targetId: 'vassal-batch-wrap', expandIds: ['vassal-batch-wrap'], withSound: true });
+    });
+
+    // ======================== 批量迁户弹窗 ========================
+    let batchTransferState = {
+      popKind: 'free',
+      totalTarget: null,
+      selectedMap: {},
+      rowCountMap: {},
+      submitting: false,
+    };
+
+    function _buildBatchTransferPlanFromState() {
+      const subjects = [...sim.getExternalVassals(), ...sim.getKinBranches()];
+      const items = subjects.map((s) => {
+        const hasSel = Object.prototype.hasOwnProperty.call(batchTransferState.selectedMap, s.id);
+        const hasCnt = Object.prototype.hasOwnProperty.call(batchTransferState.rowCountMap, s.id);
+        return {
+          settlementId: s.id,
+          selected: hasSel ? Boolean(batchTransferState.selectedMap[s.id]) : true,
+          requestedCount: hasCnt ? batchTransferState.rowCountMap[s.id] : null,
+        };
+      });
+      return {
+        popKind: batchTransferState.popKind,
+        totalTarget: batchTransferState.totalTarget,
+        items,
+      };
+    }
+
+    function openBatchTransferModal() {
+      const modal = $('batch-transfer-modal');
+      if (!modal || sim.phase !== 'playing') return;
+      batchTransferState = {
+        popKind: 'free',
+        totalTarget: null,
+        selectedMap: {},
+        rowCountMap: {},
+        submitting: false,
+      };
+      if ($('batch-transfer-kind')) $('batch-transfer-kind').value = 'free';
+      modal.hidden = false;
+      renderBatchTransferModal();
+    }
+
+    function closeBatchTransferModal() {
+      const modal = $('batch-transfer-modal');
+      if (modal) modal.hidden = true;
+      batchTransferState.submitting = false;
+    }
+
+    function renderBatchTransferModal() {
+      const modal = $('batch-transfer-modal');
+      if (!modal || modal.hidden || typeof sim.previewBatchTransferToMain !== 'function') return;
+      const plan = _buildBatchTransferPlanFromState();
+      const prev = sim.previewBatchTransferToMain(plan);
+      const totalInput = $('batch-transfer-total');
+      if (totalInput) {
+        totalInput.max = String(prev.maxPossibleAcrossSelected);
+        if (typeof document === 'undefined' || document.activeElement !== totalInput) {
+          totalInput.value = String(prev.totalAssigned);
+        }
+      }
+      const listEl = $('batch-transfer-list');
+      if (listEl) {
+        if (prev.rows.length === 0) {
+          listEl.innerHTML = '<p class="hint-text">当前尚无直属外姓附庸或宗支分邑可供迁入。</p>';
+        } else {
+          listEl.innerHTML = prev.rows.map((r) => `
+            <div class="batch-transfer-row ${r.eligible ? '' : 'is-disabled'}">
+              <input type="checkbox" data-bt-chk="${r.settlementId}" ${r.selected ? 'checked' : ''} ${r.eligible ? '' : 'disabled'} aria-label="选择${r.name}" />
+              <div>
+                <b>${r.name}</b> <small style="color:#a99f89">(${r.isKin ? '宗支' : '外姓'} · ${r.beforeHh}户 → ${r.afterHh}户)</small>
+                ${r.eligible
+                  ? `<div style="font-size:11px;color:#b8ae96;">本季可迁 ≤${r.perMax} 户 · 冷却 1 季 · 路粮 ${r.grainCost} 粮</div>`
+                  : `<div style="font-size:11px;color:#e5a58d;">不可参加：${r.ineligibleReason}</div>`}
+              </div>
+              <input type="number" data-bt-cnt="${r.settlementId}" min="0" max="${r.perMax}" value="${r.assigned}" ${r.eligible && r.selected ? '' : 'disabled'} aria-label="${r.name}迁入户数" />
+            </div>
+          `).join('');
+          listEl.querySelectorAll('[data-bt-chk]').forEach((el) => {
+            el.addEventListener('change', () => {
+              batchTransferState.selectedMap[el.dataset.btChk] = el.checked;
+              if (!el.checked) delete batchTransferState.rowCountMap[el.dataset.btChk];
+              renderBatchTransferModal();
+            });
+          });
+          listEl.querySelectorAll('[data-bt-cnt]').forEach((el) => {
+            el.addEventListener('change', () => {
+              const sid = el.dataset.btCnt;
+              const v = Math.max(0, Math.round(Number(el.value) || 0));
+              batchTransferState.rowCountMap[sid] = v;
+              batchTransferState.totalTarget = null;
+              renderBatchTransferModal();
+            });
+          });
+        }
+      }
+      const sumEl = $('batch-transfer-summary');
+      if (sumEl) {
+        const kindTxt = prev.popKind === 'serf' ? '隶农' : '自由户';
+        sumEl.innerHTML = `
+          <p>本次合计迁入：<b>${prev.totalAssigned}</b> 户${kindTxt}（涉及 ${prev.activeSources} 座属邑，各进 1 季迁户冷却）</p>
+          <p>主邑人口变化：${prev.mainBefore} → <b>${prev.mainAfter}</b> / ${prev.mainCap} 户（迁后余容 ${prev.mainRoomAfter} 户）</p>
+          <p>总路粮消耗：<b>${prev.totalGrainCost}</b> 粮（公仓现存 ${prev.grainAvailable} 粮）</p>
+          ${prev.msg ? `<p class="confirm-preview-warn">${prev.msg}</p>` : ''}
+        `;
+      }
+      const subBtn = $('btn-batch-transfer-submit');
+      if (subBtn) {
+        subBtn.disabled = !prev.ok || batchTransferState.submitting;
+      }
+    }
+
+    $('vassal-batch-transfer-open')?.addEventListener('click', () => {
+      audio.unlock();
+      audio.play('click');
+      vassalsOverview.hidden = true;
+      openBatchTransferModal();
+    });
+    $('btn-batch-transfer-close')?.addEventListener('click', closeBatchTransferModal);
+    $('btn-batch-transfer-cancel')?.addEventListener('click', closeBatchTransferModal);
+    $('batch-transfer-kind')?.addEventListener('change', (ev) => {
+      batchTransferState.popKind = ev.target.value === 'serf' ? 'serf' : 'free';
+      batchTransferState.rowCountMap = {};
+      batchTransferState.totalTarget = null;
+      renderBatchTransferModal();
+    });
+    $('batch-transfer-total')?.addEventListener('change', (ev) => {
+      batchTransferState.rowCountMap = {};
+      batchTransferState.totalTarget = Math.max(0, Math.round(Number(ev.target.value) || 0));
+      renderBatchTransferModal();
+    });
+    $('btn-batch-transfer-submit')?.addEventListener('click', () => {
+      if (batchTransferState.submitting) return;
+      batchTransferState.submitting = true;
+      const btn = $('btn-batch-transfer-submit');
+      if (btn) btn.disabled = true;
+      try {
+        audio.unlock();
+        const plan = _buildBatchTransferPlanFromState();
+        const r = sim.executeBatchTransferToMain(plan);
+        audio.play(r.ok ? 'policy' : 'click');
+        showBriefToast(r.msg || (r.ok ? '批量迁户完成' : '批量迁户失败'));
+        if (r.ok) {
+          closeBatchTransferModal();
+        } else {
+          batchTransferState.submitting = false;
+          renderBatchTransferModal();
+        }
+        refreshAll();
+      } finally {
+        batchTransferState.submitting = false;
+      }
+    });
+
+    // ======================== 解除附庸 / 迁清撤邑 确认弹窗 ========================
+    let vassalConfirmState = { mode: null, sid: null, submitting: false };
+
+    function openVassalConfirmModal(mode, sid) {
+      const modal = $('vassal-action-confirm-modal');
+      if (!modal || !sid) return;
+      vassalConfirmState = { mode, sid, submitting: false };
+      modal.hidden = false;
+      renderVassalConfirmModal();
+    }
+
+    function closeVassalConfirmModal() {
+      const modal = $('vassal-action-confirm-modal');
+      if (modal) modal.hidden = true;
+      vassalConfirmState = { mode: null, sid: null, submitting: false };
+    }
+
+    function renderVassalConfirmModal() {
+      const modal = $('vassal-action-confirm-modal');
+      if (!modal || modal.hidden || !vassalConfirmState.sid) return;
+      const { mode, sid } = vassalConfirmState;
+      const kickerEl = $('vassal-confirm-kicker');
+      const titleEl = $('vassal-confirm-title');
+      const bodyEl = $('vassal-confirm-body');
+      const submitBtn = $('btn-vassal-confirm-submit');
+
+      if (mode === 'release') {
+        const prev = sim.previewReleaseForeignVassal?.(sid, actorsMgr);
+        if (kickerEl) kickerEl.textContent = '外姓附庸 · 和平解约确认';
+        if (titleEl) titleEl.textContent = `解除【${prev?.settlementName || sid}】附庸之约`;
+        if (bodyEl && prev) {
+          const tb = prev.tribute || { grain: 0, wealth: 0, wood: 0, copper: 0 };
+          const childHtml = prev.children?.length > 0
+            ? `<p class="confirm-preview-warn">一并脱离的下辖子属邑（保持隶属原母城）：${prev.children.map((c) => `${c.name}(${c.households}户)`).join('、')}</p>`
+            : '<p>下辖子属邑：无</p>';
+          bodyEl.innerHTML = `
+            <p>附庸名额变化：${prev.curVassals}/${prev.cap} → <b>${prev.afterVassals}/${prev.cap}</b>（立即释放 1 席，可按原条件招安新城镇）</p>
+            <p>失去现有岁贡：每季 -${tb.grain} 粮、-${tb.wealth} 财${tb.wood > 0 ? `、-${tb.wood} 木` : ''}${tb.copper > 0 ? `、-${tb.copper} 金` : ''}；同步失去迁户与征调协军权限</p>
+            <p>解约后归属：保留户口（${prev.households}户）、库存与城阶，转为<b>${prev.nextOwnerLabel}</b></p>
+            ${childHtml}
+            <p>外交与冷却：不改变稳定、威望与当前好感（${prev.currentRel}）；享一季双向停战（${prev.truceDays}日），同邑 ${prev.reattachCooldownDays} 日内不可重附</p>
+            ${!prev.ok ? `<p class="confirm-preview-warn">拦截原因：${prev.msg}</p>` : ''}
+          `;
+        }
+        if (submitBtn) {
+          submitBtn.textContent = '确认解除附庸';
+          submitBtn.disabled = !prev?.ok || vassalConfirmState.submitting;
+        }
+      } else if (mode === 'clear_abandon') {
+        const prev = sim.previewClearAndAbandonVassal?.(sid, actorsMgr);
+        if (kickerEl) kickerEl.textContent = '外姓附庸 · 迁清并撤邑确认';
+        if (titleEl) titleEl.textContent = `迁清【${prev?.settlementName || sid}】并撤销旧邑`;
+        if (bodyEl && prev) {
+          const childHtml = prev.children?.length > 0
+            ? `<p class="confirm-preview-warn">撤邑后恢复自主的下辖子属邑：${prev.children.map((c) => `${c.name}(${c.households}户)`).join('、')}</p>`
+            : '<p>下辖子属邑：无</p>';
+          bodyEl.innerHTML = `
+            <p>迁走人口（保留原户类）：自由户 <b>${prev.freeCount}</b> 户 + 隶农 <b>${prev.serfCount}</b> 户 = 共 <b>${prev.totalHh}</b> 户（本季迁户上限 ${prev.transferCap} 户）</p>
+            <p>主邑容量变化：${prev.mainBefore} → <b>${prev.mainAfter}</b> / ${prev.mainCap} 户（迁后余容 ${prev.mainRoomAfter} 户）</p>
+            <p>路粮与冷却：耗 <b>${prev.grainCost}</b> 粮（现存 ${prev.grainAvailable} 粮），记为一次迁户</p>
+            <p>旧邑与名额：旧邑归 0 户并转为可重新开拓的废弃旧址，立即释放 1 席附庸名额（${prev.curVassals}/${prev.cap} → <b>${prev.afterVassals}/${prev.cap}</b>）</p>
+            ${childHtml}
+            <p>资源说明：只办理迁户，不获旧邑库存、战利品、俘口或额外威望，不产生流民。</p>
+            ${!prev.ok ? `<p class="confirm-preview-warn">拦截原因：${prev.msg}</p>` : ''}
+          `;
+        }
+        if (submitBtn) {
+          submitBtn.textContent = '确认迁清并撤邑';
+          submitBtn.disabled = !prev?.ok || vassalConfirmState.submitting;
+        }
+      }
+    }
+
+    $('btn-vassal-release')?.addEventListener('click', (e) => {
+      const sid = e.currentTarget.dataset.sid;
+      if (!sid) return;
+      audio.unlock();
+      audio.play('click');
+      openVassalConfirmModal('release', sid);
+    });
+    $('btn-vassal-clear-abandon')?.addEventListener('click', (e) => {
+      const sid = e.currentTarget.dataset.sid;
+      if (!sid) return;
+      audio.unlock();
+      audio.play('click');
+      openVassalConfirmModal('clear_abandon', sid);
+    });
+    $('btn-vassal-confirm-close')?.addEventListener('click', closeVassalConfirmModal);
+    $('btn-vassal-confirm-cancel')?.addEventListener('click', closeVassalConfirmModal);
+    $('btn-vassal-confirm-submit')?.addEventListener('click', () => {
+      if (vassalConfirmState.submitting || !vassalConfirmState.sid) return;
+      vassalConfirmState.submitting = true;
+      const btn = $('btn-vassal-confirm-submit');
+      if (btn) btn.disabled = true;
+      try {
+        audio.unlock();
+        const { mode, sid } = vassalConfirmState;
+        const r = mode === 'release'
+          ? sim.releaseForeignVassalPeacefully(sid, actorsMgr)
+          : sim.clearAndAbandonVassal(sid, actorsMgr);
+        audio.play(r.ok ? 'policy' : 'click');
+        showBriefToast(r.msg || (r.ok ? '操作已完成' : '操作失败'));
+        if (r.ok) {
+          closeVassalConfirmModal();
+        } else {
+          vassalConfirmState.submitting = false;
+          renderVassalConfirmModal();
+        }
+        refreshAll();
+      } finally {
+        vassalConfirmState.submitting = false;
+      }
     });
     $('vassal-batch-wrap').addEventListener('toggle', renderVassalBatch);
     $('vassal-batch-list').addEventListener('change', (event) => {
@@ -6858,6 +7333,8 @@ window.HedongHUD = (() => {
         return;
       }
       if (e.key === 'Escape') {
+        if ($('vassal-action-confirm-modal') && !$('vassal-action-confirm-modal').hidden) { $('vassal-action-confirm-modal').hidden = true; return; }
+        if ($('batch-transfer-modal') && !$('batch-transfer-modal').hidden) { $('batch-transfer-modal').hidden = true; return; }
         if ($('help-modal') && !$('help-modal').hidden) { openHelpModal(false); return; }
         if (!vassalsOverview.hidden) {
           vassalsOverview.hidden = true;
@@ -6953,7 +7430,7 @@ window.HedongHUD = (() => {
       try {
         renderer.render(now / 1000, dtMs / 1000);
 
-        if (!warJump && sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
+        if (!warJump && sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && ($('batch-transfer-modal')?.hidden !== false) && ($('vassal-action-confirm-modal')?.hidden !== false) && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
           const msPerDay = getMsPerDay(sim.speed);
           dayAccumMs += dtMs;
           let advancedCount = 0;

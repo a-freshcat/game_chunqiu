@@ -368,6 +368,7 @@ Math.random = () => {
   ctrl.sim.setWinterLaborTarget('water');
   ctrl.sim.adjustLabor('farm', -2);
   ctrl.sim.adjustLabor('trade', 2);
+  ctrl.sim.recordSaltTradeDelivery?.(10, '解邑城');
   ctrl.refreshAll();
   ctrl.tutorial.confirmWaterSafe();
   if (ctrl.tutorial.getState().step === 3) {

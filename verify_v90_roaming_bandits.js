@@ -251,24 +251,26 @@ console.log('[PASS] target-only three-tile demand, dynamic quote, modal persiste
   band.path = [];
   band.banditTruces.player = sim.totalDays + 30;
   const before = sim.activeVillageCount();
-  assert.equal(sim.foundBanditCamp(hill.id, { ...band, successfulRaids: 0 }), null);
-  assert.equal(sim.foundBanditCamp(hill.id, { ...band, role: 'refugee' }), null);
-  assert.equal(sim.foundBanditCamp(hill.id, { ...band, carryingLoot: { wealth: 79, grain: 188 } }), null);
+  assert.equal(sim.foundTempBanditCamp(hill.id, { ...band, role: 'refugee' }), null);
+  assert.equal(sim.foundTempBanditCamp(hill.id, { ...band, hp: 5 }), null);
+  assert.equal(sim.foundTempBanditCamp(hill.id, { ...band, carryingLoot: { wealth: 44, grain: 23 } }), null);
   const cap = sim.scaleV5.max_villages_total;
   sim.scaleV5.max_villages_total = before;
-  assert.equal(sim.foundBanditCamp(hill.id, band), null);
+  assert.equal(sim.foundTempBanditCamp(hill.id, band), null);
   sim.scaleV5.max_villages_total = cap;
   actors._finishRoamingBanditDay(band);
   const camp = sim.settlements.find((s) => s.anchor_id === hill.id && s.kind === 'bandit' && !s.is_reserved_slot);
   assert.ok(camp);
   assert.equal(camp.hierarchy, 'bandit');
+  assert.equal(camp.banditStage, 'temp_camp');
   assert.equal(camp.banditGarrison, band.hp);
-  assert.deepEqual(camp.stock, { grain: 68, wealth: 40, salt: 0, wood: 0, copper: 0 });
+  assert.deepEqual(camp.stock, { grain: 178, wealth: 120, salt: 0, wood: 0, copper: 0 });
   assert.equal(sim.activeVillageCount(), before + 1);
   assert.equal(actors.actors.includes(band), false);
   const savedCamp = restore(snapshot(w)).sim.settlementById.get(camp.id);
   assert.equal(savedCamp.banditGarrison, band.hp);
   assert.equal(savedCamp.kind, 'bandit');
+  assert.equal(savedCamp.banditStage, 'temp_camp');
   assert.deepEqual(savedCamp.territoryReserve, [hill.id]);
   assert.equal(savedCamp.banditTruces.player, sim.totalDays + 30);
   assert.equal(actors._banditKeepsPeaceWithPlayer({ banditHomeId: camp.id }), true);
@@ -293,7 +295,9 @@ console.log('[PASS] NPC ransom, successful/failed raid, capped loot, actual garr
   actors._stepAiVsAiCombats();
   assert.ok(band.hp < before);
   sim.ensureSettlementStock(town).grain = 400;
-  actors._removeActor(patrol.id);
+  for (const guard of actors.actors.filter((a) => a.role === 'patrol' && a.sourceSettlementId === town.id)) {
+    actors._removeActor(guard.id);
+  }
   actors._stepBanditTownPurge();
   const purge = actors.actors.find((a) => a.banditPurge && a.sourceSettlementId === town.id);
   assert.ok(purge);
@@ -350,7 +354,7 @@ for (const [unitKey, size, morale, maxSurvivors] of [
   const w = world();
   const { sim, actors, main } = w;
   actors.actors = [];
-  Object.assign(sim.households, { core: 50, inlaw: 0, external: 0, serf: 0 });
+  Object.assign(sim.households, { core: 64, inlaw: 0, external: 0, serf: 0 });
   sim.reconcileHouseholdsAndLabor();
   assert.ok(sim.getMainLevyCap() >= size, 'the detachment fits the actual levy cap');
   const tile = [...sim.provById.values()].find((p) => p.passable && p.combat_terrain_key === terrain);
@@ -382,7 +386,7 @@ for (const [unitKey, size, morale, maxSurvivors] of [
   console.log(`[PASS] ${size} ${unitKey} vs 30 bandits on ${terrain}, ${days} combat days, ${regular.hp} remain`);
 }
 
-for (const [households, defenders, wins] of [[50, 25, true], [48, 24, false], [40, 20, false]]) {
+for (const [households, defenders, wins] of [[56, 25, true], [54, 24, false], [45, 20, false]]) {
   const w = world();
   const { sim, actors } = w;
   const village = sim.settlements.find((s) => s.owner === 'neutral' && s.tier === 1 && !s.is_reserved_slot && s.kind !== 'bandit');

@@ -10,9 +10,10 @@ const performance = { ...check('flood_perf'), serial: true };
 const groups = {
   quick: [
     check('historical_campaigns'), check('ui_sidebar_v96'), check('vassal_warfare'),
-    check('v96_capitals_t6_t7_markets'), check('recon_rules'),
+    check('claim_cooldowns'), check('v97_town_garrison_and_ranks'), check('recon_rules'),
   ],
   patrol: [
+    check('patrol_rework'), check('v97_town_garrison_and_ranks'),
     check('v71', 'town-patrol', 'patrol-in-combat'), check('v72'), check('v73'),
   ],
   recon: [check('recon_rules'), check('v70', 'recon'), check('v71', 'scout-casualties')],
@@ -32,7 +33,7 @@ const groups = {
     check('v95_vassal_disband_bandit_camp'), check('vassal_warfare'), check('historical_campaigns'),
   ],
   diplomacy: [
-    check('money_recruit_auto'), check('v74d'),
+    check('claim_cooldowns'), check('money_recruit_auto'), check('v74d'),
     check('v90_statecraft'), check('v92_zhou_hexi_quanrong'),
   ],
   saves: [

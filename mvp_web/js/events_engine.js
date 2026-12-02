@@ -551,7 +551,13 @@ window.HedongEvents = (() => {
           this.sim.deductPlayerHouseholds(1, `${label}民夫遇险失踪`);
         }
         this.sim.pushEvent(`【差遣折损】无斥候护卫，出差${type === 'salt' ? '寻盐' : '勘矿'}的民夫途遇野兽失踪，净损 1 户。`);
-        return { ok: true, outcome: 'casualty', hhLoss: 1, roll: rawRoll };
+        const res = { ok: true, outcome: 'casualty', hhLoss: 1, roll: rawRoll };
+        if (type === 'salt') {
+          this.sim.recordSaltExpeditionResult?.(res, { escorted });
+          const cd = Math.max(0, Number(this.sim.expeditionCooldownSeasons?.salt) || 0);
+          this.sim.emitToast?.(`寻盐归报：无护送遇险损 1 户，未找到盐源；${cd > 0 ? `冷却 ${cd} 季后可再遣` : '可派猎户护送再试'}。`);
+        }
+        return res;
       }
       const roll = escorted ? Math.max(0, rawRoll - 0.15) : rawRoll;
       const teamLabel = escorted ? '斥候率民夫' : '出差民夫';
@@ -559,20 +565,34 @@ window.HedongEvents = (() => {
         if (roll < 0.30) {
           const ev = this.events.find((e) => e.id === 'EVT_AGR_01');
           if (ev && !this.firedOnce.has(ev.id)) {
+            const res = { ok: true, outcome: 'event', eventId: ev.id, roll };
+            this.sim.recordSaltExpeditionResult?.(res, { escorted });
             this.presentEvent(ev, null, { isExpedition: true });
-            return { ok: true, outcome: 'event', eventId: ev.id, roll };
+            return res;
           }
           this.sim.resources.salt = Number((this.sim.resources.salt + 4).toFixed(1));
           this.sim.pushEvent(`【荒滩寻盐收获】${teamLabel}循旧碱滩痕再刮得粗盐 +4！`);
-          return { ok: true, outcome: 'coarse_salt', saltGain: 4, roll };
+          const res = { ok: true, outcome: 'coarse_salt', saltGain: 4, roll };
+          this.sim.recordSaltExpeditionResult?.(res, { escorted });
+          const cd = Math.max(0, Number(this.sim.expeditionCooldownSeasons?.salt) || 0);
+          this.sim.emitToast?.(`寻盐归报：带回粗盐 +4，未发现新可煎盐源；${cd > 0 ? `冷却 ${cd} 季后可再遣` : '可再遣寻盐'}。`);
+          return res;
         }
         if (roll < 0.50) {
           this.sim.resources.salt = Number((this.sim.resources.salt + 3).toFixed(1));
           this.sim.pushEvent(`【荒滩寻盐微获】${teamLabel}在盐泽边缘刮回少许粗盐（+3 盐），未寻见大型碱滩。`);
-          return { ok: true, outcome: 'coarse_salt', saltGain: 3, roll };
+          const res = { ok: true, outcome: 'coarse_salt', saltGain: 3, roll };
+          this.sim.recordSaltExpeditionResult?.(res, { escorted });
+          const cd = Math.max(0, Number(this.sim.expeditionCooldownSeasons?.salt) || 0);
+          this.sim.emitToast?.(`寻盐归报：带回粗盐 +3，未找到可煎盐源；${cd > 0 ? `冷却 ${cd} 季后可再遣` : '可再遣寻盐'}。`);
+          return res;
         }
         this.sim.pushEvent(`【荒滩寻盐无果】${teamLabel}跋涉荒滩十五日未能觅得盐脉，空耗干粮而归。`);
-        return { ok: true, outcome: 'nothing', roll };
+        const res = { ok: true, outcome: 'nothing', roll };
+        this.sim.recordSaltExpeditionResult?.(res, { escorted });
+        const cd = Math.max(0, Number(this.sim.expeditionCooldownSeasons?.salt) || 0);
+        this.sim.emitToast?.(`寻盐归报：此行无果，未找到可煎盐源；${cd > 0 ? `冷却 ${cd} 季后可再遣` : '可再遣寻盐'}，缺盐可先通商周转。`);
+        return res;
       }
       if (type === 'mine') {
         if (roll < 0.30) {
@@ -1766,6 +1786,9 @@ window.HedongEvents = (() => {
 
       // 人力六槽硬守恒 + 主邑户籍同步 + 隶农最低守备抽补
       this.sim.reconcileHouseholdsAndLabor();
+      if (ev.id === 'EVT_AGR_01') {
+        this.sim.recordSaltEventChoice?.(ev.id, choice);
+      }
 
       if (ev.chronicleScheduled) {
         this.chronicleState[ev.id] = {

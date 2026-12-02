@@ -217,12 +217,12 @@
           <b id="res-grain">500</b>
           <em class="res-delta" id="res-grain-delta">+0</em>
         </div>
-        <div class="res-plaque" tabindex="0" data-tip-key="salt" aria-describedby="res-tooltip">
+        <button type="button" class="res-plaque res-btn" id="res-salt-plaque" data-tip-key="salt" aria-describedby="res-tooltip" title="点击直达荒滩寻盐 / 煎盐供给">
           <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 13 6.5 11 13H5L3 6.5 8 2Zm0 2.2L5.2 6.8 6.3 11h3.4l1.1-4.2L8 4.2Z"/></svg>
           <span class="res-k">盐</span>
           <b id="res-salt">60</b>
           <em class="res-delta neg" id="res-salt-delta">-7</em>
-        </div>
+        </button>
         <div class="res-plaque" tabindex="0" data-tip-key="wealth" aria-describedby="res-tooltip">
           <svg class="res-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="6.4" y="6.4" width="3.2" height="3.2"/></svg>
           <span class="res-k">财</span>
@@ -293,7 +293,10 @@
             <button class="npc-btn warn" type="button" data-campaign-cancel>撤回征讨令</button>
             <button class="npc-btn gold" type="button" data-campaign-continue hidden>在地图选续征目标</button>
           </div>
-          <button class="npc-btn gold" id="vassal-batch-open" type="button">批量征召</button>
+          <div class="vassal-ov-actions">
+            <button class="npc-btn gold" id="vassal-batch-open" type="button">批量征召</button>
+            <button class="npc-btn gold" id="vassal-batch-transfer-open" type="button">批量迁户</button>
+          </div>
           <div id="vassals-overview-list" class="vassals-ov-list"></div>
         </div>
       </div>
@@ -452,6 +455,15 @@
             <button class="insp-tab" type="button" role="tab" id="tab-btn-policy" data-tab="policy" aria-selected="false" tabindex="-1"><span>礼政</span><i class="tab-dot" id="tab-dot-policy" hidden></i></button>
             <button class="insp-tab" type="button" role="tab" id="tab-btn-tech" data-tab="tech" aria-selected="false" tabindex="-1"><span>格物</span><i class="tab-dot" id="tab-dot-tech" hidden></i></button>
             <button class="insp-tab" type="button" role="tab" id="tab-btn-inspect" data-tab="inspect" aria-selected="false" tabindex="-1"><span>方舆</span><i class="tab-dot" id="tab-dot-inspect" hidden></i></button>
+          </div>
+
+          <div class="salt-guide-card" id="salt-guide-card" hidden>
+            <div class="salt-guide-head">
+              <strong id="salt-guide-title">食盐必需 · 建议及早寻找盐源</strong>
+              <button type="button" class="tool-pill salt-guide-close" id="btn-salt-guide-dismiss" title="关闭食盐引导（仍可点击顶栏盐牌直达）">✕</button>
+            </div>
+            <p class="salt-guide-desc" id="salt-guide-desc"></p>
+            <div class="salt-guide-actions" id="salt-guide-actions"></div>
           </div>
 
           <!-- 页签一：治邑（立社期独立 / 已立社分 人力·营建·民户 三子页） -->
@@ -932,6 +944,21 @@
                     <span class="act-head"><b>🌾 解甲归农（遣散全部征召兵）</b><span class="badge-tag" id="act-disband-badge">稳+2</span></span>
                     <small id="act-disband-desc">解散当前主邑全部在野征召兵，立即恢复 100% 劳作效率并稳定度 +2（不影响常驻巡卫）</small>
                   </button>
+                  <div class="npc-card" id="special-branch-draft-box">
+                    <div class="act-head"><b>🐎 游骑与战车征召</b><span class="badge-tag" id="special-horse-badge">车马 0 匹</span></div>
+                    <div class="npc-inline-row campaign-amounts">
+                      <label for="draft-cavalry-input">游骑（≤10%）</label>
+                      <input type="number" id="draft-cavalry-input" min="1" max="50" value="5" aria-label="征召游骑人数" />
+                      <button class="npc-btn" id="btn-recruit-cavalry" type="button">征游骑</button>
+                    </div>
+                    <p class="hint-text" id="draft-cavalry-hint">征召地达到 T5 大城解锁；游骑最多占势力在编兵力 10%。</p>
+                    <div class="npc-inline-row campaign-amounts">
+                      <label for="draft-chariot-input">战车（≤5% 整乘）</label>
+                      <input type="number" id="draft-chariot-input" min="1" max="20" value="1" aria-label="征发战车乘数" />
+                      <button class="npc-btn gold" id="btn-recruit-chariot" type="button">征战车</button>
+                    </div>
+                    <p class="hint-text" id="draft-chariot-hint">征召地达到 T6 且完成「车战礼制与夯土城防」解锁；1 乘 = 10 人（需 4 匹战马）。</p>
+                  </div>
                 </div>
 
                 <details class="sub-block" id="vassal-batch-wrap">
@@ -1236,6 +1263,7 @@
                     </div>
                     <button class="npc-btn primary-cta" id="btn-vassal-levy" type="button">⚔ 征召独立属邑协军（本邑出兵 · 每年 1 次）</button>
                     <button class="npc-btn" id="btn-vassal-disband" type="button" hidden>🌾 遣散本邑在外协军</button>
+                    <button class="npc-btn warn" id="btn-vassal-release" type="button" hidden>🕊 解除外姓附庸（释放 1 席）</button>
                     <p class="hint-text" id="vassal-manage-note">外姓附庸计入名额上限；宗亲分封不占附庸名额，且岁贡与协军独立成军。</p>
                   </div>
 
@@ -1284,6 +1312,7 @@
                         <button class="npc-btn" id="btn-kin-pull" type="button">⬅ 迁民实主邑</button>
                         <button class="npc-btn" id="btn-kin-push" type="button">➡ 拨户援属邑</button>
                       </div>
+                      <button class="npc-btn warn" id="btn-vassal-clear-abandon" type="button" hidden style="margin-top:6px;">🏚 迁清并撤邑（迁净全部居民并释放名额）</button>
                       <p class="hint-text" id="kin-transfer-note"></p>
                     </div>
                   </details>
@@ -1949,6 +1978,56 @@
       <details id="companion-debug-wrap" hidden><summary>查看结构化局势</summary><pre id="companion-debug"></pre></details>
     </div>
   </section>
+
+  <!-- ======================== 批量迁户弹窗 ======================== -->
+  <div class="event-modal" id="batch-transfer-modal" hidden role="dialog" aria-modal="true" aria-labelledby="batch-transfer-title">
+    <div class="event-card confirm-modal-box">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker">附庸调度 · 批量迁民实主邑</p>
+          <h3 id="batch-transfer-title">批量迁户（直属属邑 → 主邑）</h3>
+        </div>
+        <button class="tool-pill" id="btn-batch-transfer-close" type="button" aria-label="关闭批量迁户">✕</button>
+      </div>
+      <div class="npc-inline-row" style="margin-bottom:8px;gap:8px;align-items:center;">
+        <label for="batch-transfer-kind">户类</label>
+        <select id="batch-transfer-kind" aria-label="批量迁户类型">
+          <option value="free">自由户（外姓/姻亲/宗亲）</option>
+          <option value="serf">私属隶农</option>
+        </select>
+        <label for="batch-transfer-total">总迁入</label>
+        <input type="number" id="batch-transfer-total" min="0" step="1" value="0" style="width:72px;" aria-label="批量总迁入户数" />
+      </div>
+      <div id="batch-transfer-list" style="max-height:240px;overflow-y:auto;margin-bottom:8px;"></div>
+      <div class="confirm-preview-list" id="batch-transfer-summary"></div>
+      <div class="exp-action-row" style="margin-top:8px;">
+        <button class="npc-btn" id="btn-batch-transfer-cancel" type="button">取消</button>
+        <button class="npc-btn gold" id="btn-batch-transfer-submit" type="button">确认批量迁入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 附庸解约 / 迁清撤邑 确认弹窗 ======================== -->
+  <div class="event-modal" id="vassal-action-confirm-modal" hidden role="dialog" aria-modal="true" aria-labelledby="vassal-confirm-title">
+    <div class="event-card confirm-modal-box">
+      <div class="corner-ornament tl" aria-hidden="true"></div>
+      <div class="corner-ornament tr" aria-hidden="true"></div>
+      <div class="event-head">
+        <div>
+          <p class="kicker" id="vassal-confirm-kicker">属邑处置确认</p>
+          <h3 id="vassal-confirm-title">确认操作</h3>
+        </div>
+        <button class="tool-pill" id="btn-vassal-confirm-close" type="button" aria-label="关闭确认">✕</button>
+      </div>
+      <div class="confirm-preview-list" id="vassal-confirm-body"></div>
+      <div class="exp-action-row" style="margin-top:8px;">
+        <button class="npc-btn" id="btn-vassal-confirm-cancel" type="button">取消</button>
+        <button class="npc-btn warn" id="btn-vassal-confirm-submit" type="button">确认执行</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ======================== 初始界面读档原生弹窗 ======================== -->
   <dialog id="title-load-dialog" class="hedong-dialog title-load-dialog" aria-labelledby="title-load-title" closedby="any">
