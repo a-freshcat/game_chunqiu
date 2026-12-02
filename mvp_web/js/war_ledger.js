@@ -133,10 +133,10 @@ window.HedongWar = (() => {
       if (!polityKey) return false;
       return this.wars.some((w) => w.status === 'active'
         && w.attacker === polityKey
-        && (w.warKind === 'expansion' || w.campaignKey === 'HEGEMON_CHALLENGE'));
+        && (w.warKind === 'expansion' || w.warKind === 'vassal_dispute' || w.campaignKey === 'HEGEMON_CHALLENGE'));
     }
 
-    declareExpansionWar({ attacker, originId, objectiveIds, claimType = 'annex', contestedSubjectId = null, title = null, defenderOverride = null, allowPlayerTarget = false, dispatch = null, summonAllies = true }) {
+    declareExpansionWar({ attacker, originId, objectiveIds, claimType = 'annex', contestedSubjectId = null, title = null, defenderOverride = null, allowPlayerTarget = false, dispatch = null, summonAllies = true, warKind = 'expansion' }) {
       if (!attacker || !originId || !Array.isArray(objectiveIds) || !objectiveIds.length) return null;
       if (this.hasActiveOffensiveExpansionWar(attacker)) return null;
       const firstSeat = this.sim.settlementById.get(objectiveIds[0]);
@@ -146,7 +146,7 @@ window.HedongWar = (() => {
         : `${this.name(attacker)}伐${firstSeat?.name || '邻邑'}`);
       const war = this._declareHistorical({
         campaignKey: `AI_EXPANSION_${this.sequence + 1}`,
-        warKind: 'expansion',
+        warKind,
         claimType,
         contestedSubjectId,
         allowPlayerTarget,
@@ -155,8 +155,8 @@ window.HedongWar = (() => {
         attacker,
         originId,
         objectiveIds,
-        allowAllianceRequests: true,
-        modeTag: claimType === 'release_protection' ? '争夺庇护' : '诸侯拓土',
+        allowAllianceRequests: warKind !== 'vassal_dispute',
+        modeTag: warKind === 'vassal_dispute' ? '附庸争端' : (claimType === 'release_protection' ? '争夺庇护' : '诸侯拓土'),
         dispatch,
       });
       if (war && war.status === 'active' && summonAllies) {
@@ -308,6 +308,9 @@ window.HedongWar = (() => {
           .map((aid) => this.actors.actors.find((a) => a.id === aid && (a.hp || 0) > 0))
           .filter(Boolean);
         const activeSieges = this.actors.combats.filter((c) => c.historicalWarId === war.id);
+        if (war.warKind === 'vassal_dispute') {
+          for (const combat of activeSieges) this.actors.joinVassalDisputeDefenders(combat);
+        }
 
         if (liveArmies.length === 0 && activeSieges.length === 0) {
           this._endHistorical(war, '军势已衰，按实际占领结算宣战目标。');
@@ -358,7 +361,7 @@ window.HedongWar = (() => {
             continue;
           }
           if (this.actors.getCombatAtProv(goal)) continue;
-          if (this.actors.beginHistoricalSiege(army, settlement, war.id, target.defender)) {
+          if (this.actors.beginHistoricalSiege(army, settlement, war.id, target.defender, war.warKind === 'vassal_dispute')) {
             war.phase = 'siege';
           }
         }
@@ -374,7 +377,7 @@ window.HedongWar = (() => {
       if (target.state === 'occupied') {
         const battle = war.battles.find((entry) => entry.id === combat.id);
         if (battle) battle.disposition = '占领';
-        if (war.targets.length === 1 && war.warKind !== 'expansion') this._settleHistoricalTarget(war, target);
+        if (war.targets.length === 1 && !['expansion', 'vassal_dispute'].includes(war.warKind)) this._settleHistoricalTarget(war, target);
       }
       const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
       const remainingArmies = armyIds.filter((aid) => this.actors.actors.some((a) => a.id === aid && (a.hp || 0) > 0));
@@ -455,6 +458,10 @@ window.HedongWar = (() => {
 
     _endHistorical(war, reason, survivors = null) {
       if (war.status !== 'active') return;
+      if (war.warKind === 'vassal_dispute') {
+        this.endVassalDisputeWar(war, reason);
+        return;
+      }
       for (const target of war.targets) {
         if (target.state === 'occupied') this._settleHistoricalTarget(war, target);
         if (target.state === 'pending') target.state = 'unsettled';
@@ -547,6 +554,30 @@ window.HedongWar = (() => {
           }
         }
       }
+    }
+
+    endVassalDisputeWar(war, reason) {
+      if (war.status !== 'active' || war.warKind !== 'vassal_dispute') return;
+      const target = war.targets[0];
+      const dispute = this.sim.vassalDisputes[target.id];
+      const restored = target.state === 'occupied' && dispute && this.sim.restoreDisputedProtection(dispute);
+      if (restored) {
+        target.state = 'settled';
+        target.heldAtPeace = true;
+        war.participants[war.attacker].objectives++;
+        reason = `${target.name}失守，恢复旧宗主庇护。`;
+      } else if (target.state === 'pending') {
+        target.state = 'unsettled';
+      }
+      war.status = 'closed';
+      war.phase = 'settled';
+      war.ended = this.sim.totalDays;
+      war.talks.push({ day: war.ended, reason });
+      this.recordMilestone('peace', war);
+      for (const army of this.actors.actors.filter((a) => war.armyIds.includes(a.id))) {
+        this.actors.finishHistoricalArmy(army, war.originId);
+      }
+      if (dispute) this.sim.closeVassalDispute(dispute, reason);
     }
 
     supportHistorical(warId, targetId, ally) {

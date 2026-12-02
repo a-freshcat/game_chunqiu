@@ -886,6 +886,23 @@ window.HedongHUD = (() => {
         const upgrade = sim.canUpgradeVassal(ms);
         const tbExtra = `${tb.wood > 0 ? `+${tb.wood}木` : ''}${tb.copper > 0 ? `+${tb.copper}金` : ''}`;
         const grainNote = tb.grainReduced ? `${tb.grain}/${tb.nominalGrain}粮` : `${tb.grain}粮`;
+        const dispute = sim.vassalDisputes[ms.id];
+        let disputeCard = '';
+        if (dispute) {
+          const origin = sim.settlementById.get(dispute.originId);
+          const terms = sim.getVassalDisputeTerms(dispute);
+          const status = dispute.phase === 'war'
+            ? `已发兵争还本邑 · ${sim.totalDays < dispute.arrivalDay ? `预计 ${dispute.arrivalDay - sim.totalDays} 日抵达` : '查看战报或增援'}`
+            : (dispute.phase === 'deferred' ? `发兵暂缓 · ${dispute.reason} · ${dispute.retryDay - sim.totalDays} 日后再议`
+              : `索还本邑 · 余 ${Math.max(0, dispute.replyBy - sim.totalDays)} 日答复`);
+          const payment = terms.accepts ? `赔礼 ${terms.wealth} 财 / ${terms.grain} 粮` : '旧宗主只接受交还';
+          disputeCard = `<div class="npc-card">
+            <b>附庸争端 · ${origin?.name || '旧宗主'}</b><p class="hint-text">${status}</p>
+            <button type="button" class="npc-btn" data-dispute="return" data-sid="${ms.id}">交还属邑</button>
+            <button type="button" class="npc-btn" data-dispute="pay" data-sid="${ms.id}" ${terms.accepts && terms.affordable ? '' : 'disabled'}>${payment}</button>
+            ${dispute.phase === 'reply' ? `<button type="button" class="npc-btn" data-dispute="refuse" data-sid="${ms.id}">拒绝交还</button>` : ''}
+          </div>`;
+        }
         return `
           <div class="vassal-ov-item">
             <div class="vassal-ov-row-wrap">
@@ -902,6 +919,7 @@ window.HedongHUD = (() => {
               </button>
               ${!det.isKin ? `<button type="button" class="vassal-release-mini" data-vassal-release="${ms.id}" title="主动解除外姓附庸并释放 1 席名额">解除附庸</button>` : ''}
             </div>
+            ${disputeCard}
             ${upgrade.next ? `<div class="npc-card">
               <p class="hint-text">${upgradeVassalLabel(upgrade)}</p>
               <button class="npc-btn gold" data-vassal-upgrade="${ms.id}" type="button" ${upgrade.ok ? '' : 'disabled'}>🏗 赐资代升（升至 T${upgrade.next.tier}）</button>
@@ -915,6 +933,11 @@ window.HedongHUD = (() => {
       }).join('') + protectedAll.map((village) =>
         `<button type="button" class="vassal-ov-row" data-jump-sid="${village.id}"><span>${sim.getPlayerSettlementLabel(village)}</span><b>好感 ${sim.getSettlementRelScore(village.id)}</b></button>`
       ).join('');
+      container.querySelectorAll('[data-dispute]').forEach((btn) => btn.addEventListener('click', () => {
+        const result = sim.answerVassalDispute(btn.dataset.sid, btn.dataset.dispute);
+        showBriefToast(result.msg);
+        refreshAll();
+      }));
       container.querySelectorAll('[data-vassal-release]').forEach((btn) => btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         audio.unlock();
@@ -2944,7 +2967,7 @@ window.HedongHUD = (() => {
           vassalizeBtn.textContent = (presReq > 0 && presReq < 9999)
             ? `🕊 挖角招安(≥${presReq}望)`
             : '🕊 挖角招安庇护村';
-          const warnTxt = vassalChk.nominalWarning || `⚠ 挖角【${vassalChk.suzerainName || '宗主'}】庇护之邑：招安后宗主好感 -75，若其强于我方将罗织罪名兴师讨伐！`;
+          const warnTxt = vassalChk.nominalWarning || '⚠ 此邑受别国庇护，招安后可能发生归属争端。';
           vassalizeBtn.title = vassalChk.ok ? `${warnTxt}（${vassalChk.curVassals + 1}/${vassalChk.cap}）` : `${vassalChk.msg} ｜ ${warnTxt}`;
           if (vassalHintEl) {
             vassalHintEl.hidden = false;
@@ -3654,6 +3677,27 @@ window.HedongHUD = (() => {
           $('flood-warn-desc').textContent = pw.exposed
             ? `主邑水距 ${pw.waterDist} 格（易泛区），今夏预计来袭 ${pw.plannedFloodLevel} 级洪峰！当前抗洪 Lv.${pw.curDefLv}，须达 Lv.${pw.needDefLv}（调拨水利民夫 ≥ ${pw.needWaterHh} 户${pw.needTech ? ` · 且须点亮${pw.needTech}` : ''}）方可周全护田保口；若缺口 ≥ 2 级恐致当季颗粒无收、民户损散六成！`
             : `主邑水距 ${pw.waterDist} 格，今夏河谷预计出现 ${pw.plannedFloodLevel} 级洪峰；虽非近河首冲，仍须防备低洼漫溢及夏汛中后期河谷道路断航。`;
+          const affected = pw.caravans || [];
+          const caravanPanel = $('flood-warn-caravans');
+          caravanPanel.replaceChildren?.();
+          for (const caravan of affected) {
+            const row = document.createElement('div');
+            row.textContent = `${caravan.name} · 途经${caravan.location || '预计漫水路段'}`;
+            if (caravan.canRecall) {
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.className = 'npc-btn';
+              button.textContent = '召回商队';
+              button.addEventListener('click', () => {
+                const ok = actorsMgr.recallFloodExposedCaravan(caravan.id);
+                showBriefToast(ok ? '商队已折返。' : '商队当前无法折返。');
+                caravan.canRecall = false;
+                refreshAll();
+              });
+              row.appendChild(button);
+            }
+            caravanPanel.appendChild(row);
+          }
         } else {
           fwModal.hidden = true;
         }
@@ -4034,6 +4078,8 @@ window.HedongHUD = (() => {
         return;
       }
       card.hidden = false;
+      const dismissButton = $('btn-salt-guide-dismiss');
+      if (dismissButton) dismissButton.hidden = sg.stage === 'shortage';
       const titleEl = $('salt-guide-title');
       const descEl = $('salt-guide-desc');
       const actEl = $('salt-guide-actions');
@@ -4042,7 +4088,12 @@ window.HedongHUD = (() => {
       if (!actEl) return;
 
       const btns = [];
-      if (sg.stage === 'found_need_labor') {
+      if (sg.stage === 'shortage') {
+        btns.push({ label: '安排行商购盐周转', primary: true, tab: 'govern', subtab: 'labor', targetId: 'lb-trade' });
+        btns.push(sg.boilUnlocked
+          ? { label: '调配煎盐人力', tab: 'govern', subtab: 'labor', targetId: 'labor-row-salt' }
+          : { label: '查看荒滩寻盐', tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
+      } else if (sg.stage === 'found_need_labor') {
         btns.push({ label: '去治邑配煎盐人力', primary: true, tab: 'govern', subtab: 'labor', targetId: 'labor-row-salt' });
       } else if (sg.stage === 'in_progress') {
         btns.push({ label: '查看寻盐进度', primary: false, tab: 'inspect', subtab: 'military', targetId: 'btn-exp-salt' });
@@ -7150,6 +7201,7 @@ window.HedongHUD = (() => {
       }
       const rr = sim.stepRoadProjectDay();
       if (rr.builtTile) audio.play('found');
+      sim.stepVassalDisputes();
       actorsMgr.stepDay();
       campaign?.step();
       companionAgent?.tick();

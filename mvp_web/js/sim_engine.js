@@ -542,6 +542,7 @@ window.HedongSim = (() => {
       this.giftGrainCooldowns = {};
       this.aiSuzerainState = {};
       this.pendingAiWarDispatches = [];
+      this.vassalDisputes = {};
       this.cachedTroopCounts = null;
       this.hegemonStatus = null;
       this.hegemonState = this._createDefaultHegemonState();
@@ -5153,6 +5154,7 @@ window.HedongSim = (() => {
       const affectedSettlements = [s, ...this.getIndirectVassals(s)];
       const affectedById = new Map(affectedSettlements.map((site) => [site.id, site]));
       const reasons = [];
+      if (this.vassalDisputes[settlementId]) reasons.push('附庸归属争端尚未了结');
       if (mgr) {
         const camps = [mgr.campaign, mgr.autonomousCampaign].filter(Boolean);
         for (const c of camps) {
@@ -5214,6 +5216,9 @@ window.HedongSim = (() => {
       const s = this.settlementById.get(settlementId);
       if (this.phase !== 'playing' || !this.isDirectForeignVassal(s)) {
         return { ok: false, msg: '仅限主动解除直属外姓附庸（宗支分邑、名义庇护与直接领地不适用）。', busyReasons: [] };
+      }
+      if (this.vassalDisputes[s.id]) {
+        return { ok: false, msg: '此邑仍有归属争端，请在附庸总览中议和。', busyReasons: ['附庸归属争端'] };
       }
       const busyReasons = this.getVassalMilitaryBusyReasons(s.id, actorsMgr);
       const curVassals = this.getExternalVassals().length;
@@ -7924,7 +7929,6 @@ window.HedongSim = (() => {
     checkSpringFloodWarning() {
       if (
         this.phase !== 'playing'
-        || this.year > 3
         || this.seasonIndex !== 0
         || this.day < 45 || this.day > 65
         || (this.floodWarningShownYear || 0) >= this.year
@@ -7936,7 +7940,8 @@ window.HedongSim = (() => {
       this.floodWarningShownYear = this.year;
       const ap = this.provById.get(ps.anchor_id);
       const wd = this.getProvWaterDist(ap);
-      const expLv = this.plannedFloodLevel > 0 ? this.plannedFloodLevel : 1;
+      const expLv = this.plannedFloodLevel;
+      if (expLv < 1) return null;
       const curDefLv = this.getSettlementFloodDefenseLv(ps);
       const localStage = this.getTileFloodStage(ap, expLv);
       const exposed = localStage > 0;
@@ -7960,9 +7965,11 @@ window.HedongSim = (() => {
         needWaterHh,
         needTech,
       };
-      this.pendingFloodWarning = warnObj;
-      this.pushEvent(`【🌊 河患汛期预警（第${this.year}年春）】今夏预计将临 ${expLv} 级洪峰！主邑水距 ${wd} 格（${this.getTileFloodRiskLabel(ap)}），当前抗洪 Lv.${curDefLv}（需 Lv.${needDefLv} · 水利约 ${needWaterHh} 户${needTech ? `，高阶防洪需点亮${needTech}` : ''}）。`);
-      return warnObj;
+      warnObj.caravans = this._actorsMgr?.getFloodExposedCaravans?.(expLv) || [];
+      const needsAction = localStage > curDefLv || warnObj.caravans.some((c) => c.canRecall);
+      this.pushEvent(`【春汛预报】今夏预计 ${expLv} 级洪峰。主邑防洪 ${curDefLv}/${needDefLv} 级。${warnObj.caravans.length ? `商路可能受影响：${warnObj.caravans.map((c) => c.name).join('、')}。` : ''}`);
+      this.pendingFloodWarning = needsAction ? warnObj : null;
+      return this.pendingFloodWarning;
     }
 
     bridgeEdgeKey(idA, idB) {
@@ -10624,6 +10631,16 @@ window.HedongSim = (() => {
         ? `已实收购盐累计 +${st.tradeSaltTotal} 盐（最近 +${st.lastTradeSaltGain} 盐${st.lastTradeSaltSource ? `·自${st.lastTradeSaltSource}` : ''}）`
         : '';
 
+      if (stock === 0 || (netDelta < 0 && stock < -netDelta)) {
+        return {
+          stage: 'shortage', showBanner: true, stock, netDelta, seasonsLeft, daysLeft,
+          runwayText, supplied: false, boilActive, tradeDelivered, expStatus: expSt,
+          boilUnlocked: Boolean(this.bitterSaltUnlocked),
+          title: stock === 0 ? '存盐已罄' : '存盐预计撑不到一季',
+          desc: [runwayText, boilSummary, tradeSummary].filter(Boolean).join('；'),
+        };
+      }
+
       if (supplied) {
         return {
           stage: 'supplied',
@@ -10929,6 +10946,8 @@ window.HedongSim = (() => {
         const isMajorSuzerain = s.id === 'cap_jieyi' || s.id === 'town_quwo' || s.hierarchy === 'city' || s.hierarchy === 'town';
         if (!isMajorSuzerain) continue;
         const factionKey = s.id === 'cap_jieyi' ? 'jieyi' : (s.id === 'town_quwo' ? 'quwo' : s.owner);
+        if (Object.values(this.vassalDisputes).some((d) => d.polity === factionKey)
+            || this.getPolityTruceDays(factionKey, 'player') > 0) continue;
         const fDip = factionKey ? this.diplomacy[factionKey] : null;
         const alreadyHostile = Boolean(
           this.isSettlementHostile(s)
@@ -11624,6 +11643,7 @@ window.HedongSim = (() => {
 
         // 玩家势力纳入同一套目标评估
         if (targetPolity === 'player') {
+          if (Object.values(this.vassalDisputes).some((d) => d.polity === pKey)) continue;
           const playerMain = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
           const playerTier = Number(playerMain?.tier || 1);
           const explicitConflict = this.hasExplicitPlayerConflict(pKey);
@@ -11836,7 +11856,7 @@ window.HedongSim = (() => {
       const suzerainId = nomSuzerain ? nomSuzerain.id : null;
       const suzerainName = nomSuzerain ? nomSuzerain.name : '';
       const nominalWarning = nomSuzerain
-        ? `⚠ 挖角【${suzerainName}】庇护之邑：招安后宗主好感 -75，若其强于我方将罗织罪名兴师讨伐！`
+        ? `⚠ 此邑受【${suzerainName}】庇护。招安将使旧宗主好感 -75，并收到限 30 日答复的索还要求。`
         : '';
       const rel = this.getSettlementRelScore(s.id);
       const targetHh = s.households ?? 25;
@@ -11910,6 +11930,7 @@ window.HedongSim = (() => {
       s.campaignDeclared = false;
       s.suzerainId = null;
       const poachedSuzerain = (track === 'nominal' && suzerainId) ? this.settlementById.get(suzerainId) : null;
+      const formerProtection = poachedSuzerain && { owner: s.owner, relation: s.relation, affiliation: s.affiliation };
       s.suzerainSettlementId = null;
       s.suzerainEntityUid = null;
 
@@ -11949,19 +11970,147 @@ window.HedongSim = (() => {
       let suzerainRelAfter = null;
       if (poachedSuzerain) {
         suzerainRelAfter = this.adjustSettlementRelScore(poachedSuzerain.id, -75);
-        const st = this.ensureAiSuzerainState(poachedSuzerain.id);
-        st.poachedVassalGrudge = true;
-        st.poachedCount = (st.poachedCount || 0) + 1;
-        st.lastPoachedDay = this.totalDays || 1;
-        poachedSuzerain.poachedVassalGrudge = true;
+        this.vassalDisputes[s.id] = {
+          villageId: s.id, villageUid: s.entityUid, originId: poachedSuzerain.id,
+          originUid: poachedSuzerain.entityUid, polity: this.getPolityKeyForSettlement(poachedSuzerain),
+          formerProtection, phase: 'reply', replyBy: this.totalDays + 30,
+        };
         this.pushEvent(`【挖角结怨】我宗挖角招安原属【${poachedSuzerain.name}】口头庇护之【${s.name}】，${poachedSuzerain.name}闻讯暴怒，好感 -75（当前 ${suzerainRelAfter}）！`);
-        this.emitToast(`⚠ 挖角【${poachedSuzerain.name}】庇护之【${s.name}】！宗主好感 -75（现 ${suzerainRelAfter}），恐招兴师讨伐！`);
+        this.emitToast(`【${poachedSuzerain.name}】要求归还【${s.name}】，请在 30 日内打开附庸总览答复。`);
       }
       return { ok: true, prestigeNet: presNet, track, poachedSuzerainId: poachedSuzerain?.id || null, suzerainRelAfter };
     }
 
     vassalizeVillagePeacefully(settlementOrId) {
       return this.vassalizePeacefully(settlementOrId);
+    }
+
+    getVassalDisputeTerms(dispute) {
+      const origin = this.settlementById.get(dispute.originId);
+      const village = this.settlementById.get(dispute.villageId);
+      const households = village?.households || 1;
+      const grain = Math.min(240, Math.max(40, households * 2));
+      const wealth = Math.min(120, Math.max(20, households));
+      const accepts = Boolean(origin && (this.getSettlementRelScore(origin.id) >= -55
+        || !this.getFactionPowerComparison(origin.id).aiStronger));
+      return { grain, wealth, accepts, affordable: this.resources.grain >= grain && this.resources.wealth >= wealth };
+    }
+
+    closeVassalDispute(dispute, reason, truceDays = 90) {
+      delete this.vassalDisputes[dispute.villageId];
+      this.setPolityTruce(dispute.polity, 'player', truceDays);
+      this.pushEvent(`【附庸争端了结】${reason}`);
+    }
+
+    restoreDisputedProtection(dispute) {
+      const village = this.settlementById.get(dispute.villageId);
+      const origin = this.settlementById.get(dispute.originId);
+      if (!this.isDirectForeignVassal(village) || village.entityUid !== dispute.villageUid
+          || origin?.entityUid !== dispute.originUid || this.getPolityKeyForSettlement(origin) !== dispute.polity) return false;
+      const { owner, relation, affiliation } = dispute.formerProtection;
+      Object.assign(village, {
+        owner, relation, affiliation, subType: 'nominal', protectorId: origin.id,
+        suzerainId: null, suzerainSettlementId: null, suzerainEntityUid: null,
+        formerSuzerainId: null, isVassal: false, tributeToPlayer: false, campaignDeclared: false,
+      });
+      for (const id of village.tiles || []) {
+        const tile = this.provById.get(id);
+        if (tile) tile.owner = owner;
+      }
+      for (const child of this.getIndirectVassals(village)) {
+        this._setIndirectAffiliation(child, origin.owner, false);
+        this._onSettlementSubjectReleased?.(child.id);
+      }
+      this._onSettlementSubjectReleased?.(village.id);
+      this.vassalReleaseCooldowns[village.id] = {
+        uid: village.entityUid || village.id, releasedDay: this.totalDays,
+        truceUntilDay: this.totalDays + 90, reattachUntilDay: this.totalDays + 90,
+      };
+      this._actorsMgr?.reassignTransferredPatrols([village.id], origin.owner);
+      this.hostileSettlementIds.delete(village.id);
+      this.dirtyTerritory = true;
+      return true;
+    }
+
+    answerVassalDispute(villageId, choice) {
+      const dispute = this.vassalDisputes[villageId];
+      if (!dispute) return { ok: false, msg: '这项争端已了结。' };
+      const village = this.settlementById.get(villageId);
+      const origin = this.settlementById.get(dispute.originId);
+      if (!this.isDirectForeignVassal(village) || village.entityUid !== dispute.villageUid
+          || origin?.entityUid !== dispute.originUid || this.getPolityKeyForSettlement(origin) !== dispute.polity) {
+        return { ok: false, msg: '交涉对象已变，无法履约。' };
+      }
+      const war = dispute.warId ? this.warLedger?.find(dispute.warId) : null;
+      if (war?.status === 'active' && this._actorsMgr?.combats.some((c) => c.historicalWarId === war.id)) {
+        return { ok: false, msg: '当地正在交战，战斗结束后方可议和。' };
+      }
+      let msg;
+      if (choice === 'return') {
+        if (!this.restoreDisputedProtection(dispute)) return { ok: false, msg: '原庇护关系已无法恢复。' };
+        msg = `【${village.name}】重归【${origin.name}】庇护。`;
+      } else if (choice === 'pay') {
+        const terms = this.getVassalDisputeTerms(dispute);
+        if (!terms.accepts || !terms.affordable) return { ok: false, msg: '对方不肯收礼，或钱粮不足。' };
+        const stock = this.ensureSettlementStock(origin);
+        for (const key of ['grain', 'wealth']) {
+          this.resources[key] -= terms[key];
+          stock[key] += terms[key];
+        }
+        msg = `【${origin.name}】收下赔礼，承认【${village.name}】归附我方。`;
+      } else if (choice === 'refuse' && dispute.phase === 'reply') {
+        dispute.replyBy = this.totalDays;
+        this.stepVassalDisputes();
+        return { ok: true, msg: '已拒绝交还，请查看旧宗主的动向。' };
+      } else {
+        return { ok: false, msg: '当前无法选择这项答复。' };
+      }
+      if (war?.status === 'active') this.warLedger.endVassalDisputeWar(war, msg);
+      else this.closeVassalDispute(dispute, msg);
+      return { ok: true, msg };
+    }
+
+    stepVassalDisputes() {
+      for (const dispute of Object.values(this.vassalDisputes)) {
+        const village = this.settlementById.get(dispute.villageId);
+        const origin = this.settlementById.get(dispute.originId);
+        if (dispute.phase === 'war') continue;
+        if (!this.isDirectForeignVassal(village) || village.entityUid !== dispute.villageUid
+            || origin?.entityUid !== dispute.originUid || this.getPolityKeyForSettlement(origin) !== dispute.polity) {
+          this.closeVassalDispute(dispute, '原属邑或旧宗主已易手。');
+          continue;
+        }
+        if (this.totalDays === dispute.replyBy - 5 && dispute.phase === 'reply') {
+          this.emitToast(`【${origin.name}】索还【${village.name}】的答复期限剩 5 日。`);
+        }
+        if (this.totalDays < (dispute.retryDay ?? dispute.replyBy)) continue;
+        const ready = this.checkExpansionWarReadiness(dispute.polity, origin, village);
+        const war = ready.ok && this.warLedger?.declareExpansionWar({
+          attacker: dispute.polity, originId: origin.id, objectiveIds: [village.id],
+          title: `${origin.name}争还${village.name}`, warKind: 'vassal_dispute',
+          allowPlayerTarget: true, summonAllies: false,
+          dispatch: (entry, seat) => this._actorsMgr.dispatchHistoricalArmy(entry, seat, {
+            maxMen: ready.dispatchMen, minMen: ready.dispatchMen, rationOverride: ready.roundTripGrain,
+            name: `${origin.name}争邑军`,
+          }),
+        });
+        if (war) {
+          dispute.phase = 'war';
+          dispute.warId = war.id;
+          const army = this._actorsMgr.actors.find((a) => a.id === war.armyId);
+          army.path = this._actorsMgr.findPathAStar(origin.anchor_id, village.anchor_id, false, { maxExpand: 1200 });
+          dispute.arrivalDay = this.totalDays + this._actorsMgr._estimateActorEtaDays(army);
+          this.pushEvent(`【争邑出兵】${origin.name}向${village.name}进军，预计 ${dispute.arrivalDay - this.totalDays} 日抵达。`);
+          this.emitToast(`【${origin.name}】已发兵讨还【${village.name}】，可派兵增援。`);
+        } else if (dispute.phase === 'reply') {
+          dispute.phase = 'deferred';
+          dispute.retryDay = this.totalDays + 30;
+          dispute.reason = ready.reasons?.join('；') || '军队未能成行';
+          this.pushEvent(`【争邑暂缓】${origin.name}暂缓发兵：${dispute.reason}。30 日后再议。`);
+        } else {
+          this.closeVassalDispute(dispute, `${origin.name}未能调兵，撤回对${village.name}的索还要求。`);
+        }
+      }
     }
 
     stepDailyTimers() {
@@ -13067,6 +13216,7 @@ window.HedongSim = (() => {
         giftGrainCooldowns: { ...this.giftGrainCooldowns },
         aiSuzerainState: JSON.parse(JSON.stringify(this.aiSuzerainState || {})),
         pendingAiWarDispatches: JSON.parse(JSON.stringify(this.pendingAiWarDispatches || [])),
+        vassalDisputes: JSON.parse(JSON.stringify(this.vassalDisputes)),
         cachedTroopCounts: this.cachedTroopCounts ? { ...this.cachedTroopCounts } : null,
         hegemonStatus: this.hegemonStatus ? { ...this.hegemonStatus } : null,
         hegemonState: JSON.parse(JSON.stringify(this.ensureHegemonState())),
@@ -13559,6 +13709,8 @@ window.HedongSim = (() => {
       this.pendingAiWarDispatches = Array.isArray(saved.pendingAiWarDispatches)
         ? JSON.parse(JSON.stringify(saved.pendingAiWarDispatches))
         : [];
+      this.vassalDisputes = saved.vassalDisputes && typeof saved.vassalDisputes === 'object'
+        ? JSON.parse(JSON.stringify(saved.vassalDisputes)) : {};
       this.cachedTroopCounts = saved.cachedTroopCounts && typeof saved.cachedTroopCounts === 'object'
         ? { ...saved.cachedTroopCounts }
         : null;

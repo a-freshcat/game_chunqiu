@@ -9895,8 +9895,17 @@ window.HedongActors = (() => {
       }
     }
 
-    beginHistoricalSiege(attacker, target, warId, defender) {
-      return this._beginVillageSiege(attacker, target, null, { warId, defender });
+    beginHistoricalSiege(attacker, target, warId, defender, vassalDispute = false) {
+      return this._beginVillageSiege(attacker, target, null, { warId, defender, vassalDispute });
+    }
+
+    joinVassalDisputeDefenders(combat) {
+      for (const unit of this.actors) {
+        if (unit.role !== 'player_army' || unit.faction !== 'player' || unit.provId !== combat.prov.id
+            || unit.deployedInCombatId || this.isActorInCombat(unit.id)) continue;
+        combat.enemy.maxMorale = Math.max(combat.enemy.maxMorale || 0, unit.maxMorale || unit.morale || 0);
+        this._joinExistingCombat(combat, unit, false, combat.historicalWarId);
+      }
     }
 
     _beginVillageSiege(attacker, targetSettlement, campaignId = attacker?.campaignId || null, historical = null) {
@@ -9909,7 +9918,7 @@ window.HedongActors = (() => {
       attacker.targetAttackSettlementId = null;
       const surpriseAttack = Boolean(attacker.surpriseAttack);
       attacker.surpriseAttack = false;
-      if (!targetSettlement || targetSettlement.is_reserved_slot || targetSettlement.owner === 'player') {
+      if (!targetSettlement || targetSettlement.is_reserved_slot || (targetSettlement.owner === 'player' && !historical?.vassalDispute)) {
         attacker.path = [];
         return false;
       }
@@ -9957,6 +9966,7 @@ window.HedongActors = (() => {
         campaignId,
         surpriseAttack,
         historicalWarId: historical?.warId,
+        _fromStep: Boolean(historical?.vassalDispute),
       });
       if (started && attachedPatrols.length > 0) {
         const cb = this.getCombatAtProv(targetSettlement.anchor_id);
@@ -9965,6 +9975,11 @@ window.HedongActors = (() => {
             this._joinExistingCombat(cb, pa, false, historical?.warId || null);
           }
         }
+      }
+      if (started && historical?.vassalDispute) {
+        const combat = this.getCombatAtProv(targetSettlement.anchor_id);
+        if (combat) this.joinVassalDisputeDefenders(combat);
+        this.newCombatStartedToday = true;
       }
       return started;
     }
@@ -11071,6 +11086,41 @@ window.HedongActors = (() => {
         this._refreshAutoTradeStatus();
       }
       this.sim.pushEvent(`【商队断路撤散】${a.name} 因${reasonText}，就地撤散解除编组${note ? `（${note}）` : ''}！`);
+      return true;
+    }
+
+    getFloodExposedCaravans(level) {
+      return this.actors.filter((a) => a.role === 'player_caravan' && !a._settled).flatMap((a) => {
+        const riskyId = [a.provId, ...(a.path || [])].find((id) =>
+          this.sim.getTileFloodStage(this.sim.provById.get(id), level) > 0);
+        if (riskyId == null) return [];
+        return [{ id: a.id, name: a.name, location: this.sim.provById.get(riskyId)?.name,
+          canRecall: a.caravanState === 'outbound' && this.getCaravanRecallPath(a) !== null }];
+      });
+    }
+
+    getCaravanRecallPath(caravan) {
+      const home = this.sim.settlementById.get(this.sim.playerSettlementId);
+      if (!home) return null;
+      const route = this._findPackCaravanPath(caravan.provId, home.anchor_id, this._getHostileRedZoneTiles(), {
+        strictAvoid: Boolean(caravan.isAutoCaravan),
+      });
+      return route.length || caravan.provId === home.anchor_id ? route : null;
+    }
+
+    recallFloodExposedCaravan(id) {
+      const caravan = this.actors.find((a) => a.id === id && a.role === 'player_caravan'
+        && a.caravanState === 'outbound' && !a._settled);
+      if (!caravan) return false;
+      const route = this.getCaravanRecallPath(caravan);
+      if (!route) return false;
+      caravan.abortedRefund = true;
+      caravan.caravanState = 'returning';
+      caravan.path = route;
+      caravan.stepProgress = 0;
+      caravan.blockedDays = 0;
+      this._updateActorFacing(caravan);
+      this.sim.pushEvent(`【避汛折返】${caravan.name}携货返乡。`);
       return true;
     }
 
