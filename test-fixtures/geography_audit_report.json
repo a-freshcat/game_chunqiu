@@ -1,0 +1,101 @@
+{
+  "geoVersion": "v92_zhou_hexi_r2",
+  "bounds_wsen": [
+    109.55,
+    34.29,
+    114.55,
+    38.16
+  ],
+  "ref_lat_deg": 36.4,
+  "aspect_cos": 0.804894,
+  "logical_grid": [
+    260,
+    250
+  ],
+  "sim_size": [
+    1040,
+    1000
+  ],
+  "grid_size": [
+    3120,
+    3000
+  ],
+  "output_px": [
+    6240,
+    6000
+  ],
+  "sections": [
+    {
+      "name": "霍州段",
+      "lat_deg": 36.55,
+      "y_log": 104.0,
+      "y_px": 2496.1,
+      "yellow_x_log": 47.75,
+      "fen_x_log": 112.62,
+      "taihang_x_log": 215.62,
+      "yellow_lon": 110.468,
+      "fen_lon": 111.716,
+      "taihang_lon": 113.697,
+      "A_px_sim": 259.5,
+      "B_px_sim": 671.5,
+      "B_over_A": 2.5877
+    },
+    {
+      "name": "临汾段",
+      "lat_deg": 36.08,
+      "y_log": 134.37,
+      "y_px": 3224.8,
+      "yellow_x_log": 46.12,
+      "fen_x_log": 101.38,
+      "taihang_x_log": 208.38,
+      "yellow_lon": 110.437,
+      "fen_lon": 111.5,
+      "taihang_lon": 113.557,
+      "A_px_sim": 221.0,
+      "B_px_sim": 649.0,
+      "B_over_A": 2.9367
+    },
+    {
+      "name": "襄汾段",
+      "lat_deg": 35.88,
+      "y_log": 147.29,
+      "y_px": 3534.9,
+      "yellow_x_log": 45.62,
+      "fen_x_log": 98.38,
+      "taihang_x_log": 203.75,
+      "yellow_lon": 110.427,
+      "fen_lon": 111.442,
+      "taihang_lon": 113.468,
+      "A_px_sim": 211.0,
+      "B_px_sim": 632.5,
+      "B_over_A": 2.9976
+    }
+  ],
+  "camp_distances_to_core": {
+    "camp_24": 32,
+    "camp_23": 44,
+    "camp_21": 40,
+    "camp_22": 43,
+    "camp_605": 38,
+    "camp_exp_north_w": 40,
+    "camp_exp_north_e": 29,
+    "camp_exp_gaoluo": 26,
+    "camp_rong_weinan": 25,
+    "camp_rong_luochuan": 27,
+    "camp_rong_dali": 22
+  },
+  "fenkou_junction_log": [
+    49.49,
+    169.239
+  ],
+  "n_junction_shared_nodes": {
+    "zhongtiao_wangwu": [
+      122.2,
+      195.736
+    ],
+    "taihang_wangwu": [
+      157.04,
+      192.506
+    ]
+  }
+}

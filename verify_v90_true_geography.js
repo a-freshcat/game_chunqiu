@@ -137,7 +137,7 @@ function main() {
   const ratioDiff = Math.abs((meta.projection.aspect_cos * (114.55 - 109.55)) / (38.16 - 34.29) - (260 / 250));
   assert.ok(ratioDiff < 0.01, `Projection equal-aspect drift ${ratioDiff}`);
 
-  const audit = JSON.parse(fs.readFileSync(path.join(ROOT, 'output_v9', 'geography_audit_report.json'), 'utf8'));
+  const audit = JSON.parse(fs.readFileSync(path.join(ROOT, 'test-fixtures', 'geography_audit_report.json'), 'utf8'));
   assert.strictEqual(audit.sections.length, 3);
   for (const sec of audit.sections) {
     assert.ok(['霍州段', '临汾段', '襄汾段'].includes(sec.name), `Unexpected section ${sec.name}`);
