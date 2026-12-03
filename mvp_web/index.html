@@ -339,6 +339,21 @@
         <canvas id="world-canvas"></canvas>
         <div class="game-toast" id="game-toast" hidden></div>
         <button class="hud-restore-pill" id="btn-hud-restore" type="button" hidden title="恢复全部界面 [H]">👁 恢复界面 [H]</button>
+        <div class="founding-map-card" id="founding-map-card" hidden aria-live="polite">
+          <div class="founding-map-hint" id="founding-map-hint">点击地图勘察地块，选好后确认建立。</div>
+          <div class="founding-map-detail" id="founding-map-detail" hidden>
+            <div class="founding-map-head">
+              <strong id="founding-map-title">待勘地块</strong>
+              <span class="founding-map-status" id="founding-map-status"></span>
+            </div>
+            <p class="founding-map-reason" id="founding-map-reason"></p>
+            <button class="primary-btn founding-map-confirm" id="btn-map-confirm-found" type="button" disabled>在此立桩建村</button>
+          </div>
+          <div class="founding-map-shortcuts" id="founding-map-shortcuts">
+            <button class="ghost-btn founding-map-shortcut" id="btn-auto-found" type="button">寻一处无人良地</button>
+            <button class="ghost-btn founding-map-shortcut" id="btn-found-zhongzuo" type="button" hidden>⛰ 中左匪谷</button>
+          </div>
+        </div>
 
         <!-- 左上：行动指引条 + 历史大事件兆候与备战锦囊（默认折叠成 1 行） -->
         <div class="top-left-stack" id="top-left-stack">
@@ -466,19 +481,8 @@
             <div class="salt-guide-actions" id="salt-guide-actions"></div>
           </div>
 
-          <!-- 页签一：治邑（立社期独立 / 已立社分 人力·营建·民户 三子页） -->
+          <!-- 页签一：治邑（立社后分 人力·营建·民户 三子页） -->
           <section class="insp-tabpanel" id="tabpanel-govern" role="tabpanel" aria-labelledby="tab-btn-govern">
-            <div class="tab-panel-body tab-scroll-area" id="panel-founding">
-              <p class="kicker" id="found-panel-kicker">第一步 · 盲图踏勘（未识全貌）</p>
-              <h3 id="found-prov-name">点击素图任意地块勘察人烟</h3>
-              <div class="kv-list" id="found-prov-stats"></div>
-              <p class="validation-msg" id="found-validation">尚未遣斥探图，图面仅可辨识「此地有人」或「此地无人」。请择一无人且近水处立桩建村，余境须立社后遣斥候逐片探明。</p>
-              <button class="primary-btn" id="btn-confirm-found" type="button" disabled>在此立桩建村</button>
-              <button class="ghost-btn" id="btn-auto-found" type="button">寻一处无人良地</button>
-              <button class="ghost-btn" id="btn-found-zhongzuo" type="button" hidden>⛰ 选中中左匪谷（经典开局）</button>
-              <button class="ghost-btn" id="btn-locator-found" type="button">🌏 晋国、王畿与河西方舆</button>
-            </div>
-
             <div class="settled-panel-shell" id="panel-settlement" hidden>
               <header class="panel-sticky-head">
                 <div class="panel-head">

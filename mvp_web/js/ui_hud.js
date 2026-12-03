@@ -352,10 +352,11 @@ window.HedongHUD = (() => {
       const chrDrawer = $('chronicle-drawer');
       const chrToggle = $('btn-chronicle-toggle');
 
+      const foundingPhase = !spectator && sim.phase === 'founding';
       const w = Math.max(300, Math.min(480, Number(uiPrefs.sideWidth) || 356));
       const mmCollapsed = Boolean(uiPrefs.minimapCollapsed);
       const sideCollapsed = Boolean(uiPrefs.sideCollapsed);
-      const sideHidden = Boolean(uiPrefs.sideHidden);
+      const sideHidden = Boolean(uiPrefs.sideHidden) || foundingPhase;
       const hudHidden = !spectator && Boolean(uiPrefs.hudHidden);
 
       shell?.classList?.toggle('hud-clean-hide', hudHidden);
@@ -368,7 +369,7 @@ window.HedongHUD = (() => {
         sp.hidden = sideHidden;
       }
       if (rail) rail.hidden = sideHidden;
-      if (restoreSide) restoreSide.hidden = !sideHidden || hudHidden;
+      if (restoreSide) restoreSide.hidden = !Boolean(uiPrefs.sideHidden) || hudHidden || foundingPhase;
       const collapseBtn = $('btn-side-collapse');
       if (collapseBtn) {
         collapseBtn.textContent = sideCollapsed ? '◂' : '▸';
@@ -627,6 +628,7 @@ window.HedongHUD = (() => {
         },
 
         onLeftClick(prov, hitActor) {
+          if (destroyed) return;
           audio.unlock();
           if (spectator) {
             observedActorId = hitActor?.id ?? null;
@@ -971,62 +973,78 @@ window.HedongHUD = (() => {
       buildVassalOverviewRows($('vassals-overview-list'));
     }
 
-    function renderGovernTab(onlySubtab = null) {
-      const foundingPanel = $('panel-founding');
-      const settlePanel = $('panel-settlement');
-
-      if (sim.phase === 'founding') {
-        foundingPanel.hidden = false;
-        settlePanel.hidden = true;
-        renderMapBanner();
-
-        const isBanditFound = sim.route === 'bandit';
-        if ($('found-panel-kicker')) {
-          $('found-panel-kicker').textContent = isBanditFound
-            ? '第一步 · 择山立寨（丘陵 / 密林 / 溪谷 / 深山）'
-            : '第一步 · 盲图踏勘（未识全貌）';
+    function renderFoundingMapCard() {
+      if (destroyed) return;
+      const card = $('founding-map-card');
+      if (!card) return;
+      if (spectator || sim.phase !== 'founding') {
+        card.hidden = true;
+        return;
+      }
+      card.hidden = false;
+      const isBanditFound = sim.route === 'bandit';
+      const hintEl = $('founding-map-hint');
+      const detailEl = $('founding-map-detail');
+      const titleEl = $('founding-map-title');
+      const statusEl = $('founding-map-status');
+      const reasonEl = $('founding-map-reason');
+      const confirmBtn = $('btn-map-confirm-found');
+      const autoBtn = $('btn-auto-found');
+      const zzBtn = $('btn-found-zhongzuo');
+      if (autoBtn) {
+        autoBtn.textContent = isBanditFound ? '寻一处无人山险' : '寻一处无人良地';
+        autoBtn.title = isBanditFound ? '寻一处无人山险（可连点换山）' : '寻一处无人良地（可连点换地）';
+      }
+      if (zzBtn) {
+        const classicTileId = isBanditFound && typeof sim.getClassicBanditStartTileId === 'function'
+          ? sim.getClassicBanditStartTileId()
+          : null;
+        zzBtn.hidden = !classicTileId;
+      }
+      if (!selectedFoundTileId) {
+        if (hintEl) {
+          hintEl.hidden = false;
+          hintEl.textContent = '点击地图勘察地块，选好后确认建立。';
         }
-        $('btn-confirm-found').textContent = isBanditFound ? '在此占山立寨（T2 山寨木砦）' : '在此立桩建村';
-        $('btn-auto-found').textContent = isBanditFound ? '寻一处无人山险（可连点换山）' : '寻一处无人良地';
-        const zzBtn = $('btn-found-zhongzuo');
-        if (zzBtn) {
-          const classicTileId = isBanditFound && typeof sim.getClassicBanditStartTileId === 'function'
-            ? sim.getClassicBanditStartTileId()
-            : null;
-          zzBtn.hidden = !classicTileId;
-        }
-
-        if (!selectedFoundTileId) {
-          $('found-prov-name').textContent = isBanditFound
-            ? '点击素图任意山地/林丘勘察寨址'
-            : '点击素图任意地块勘察人烟';
-          $('found-prov-stats').innerHTML = '';
-          $('found-validation').textContent = isBanditFound
-            ? '占山成王须择近水之丘陵、密林、山麓溪谷或深山险隘无人处立 T2 山寨（距河 ≤ 4 格、距湖 ≤ 2 格或山泉）；也可点下方按钮选中经典「中左匪谷」旧址。'
-            : '各中立村落每局随机迁徙，尚未遣斥前地形与村名不明；请择一无人且宜垦处立桩。';
-          $('found-validation').className = 'validation-msg';
-          $('btn-confirm-found').disabled = true;
-        } else {
-          const occ = sim.inspectFoundingOccupancy(selectedFoundTileId);
-          $('found-prov-name').textContent = isBanditFound && occ.isClassicZhongzuo
-            ? `中左匪谷旧址（地块 #${selectedFoundTileId}）`
-            : `待勘地块 #${selectedFoundTileId}`;
-          $('found-prov-stats').innerHTML = isBanditFound ? `
-            <div><span>人烟 / 山势</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
-            <div><span>地形勘察</span><b>${occ.terrainName || '未知'}${occ.ok ? '（符合占山立寨地势）' : ''}</b></div>
-          ` : `
-            <div><span>人烟侦察</span><b style="color:${occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366')}">${occ.label}</b></div>
-            <div><span>舆图细节</span><b>迷雾未开（立社遣斥后方显地形与道路）</b></div>
-          `;
-          $('found-validation').textContent = occ.reason;
-          $('found-validation').className = `validation-msg ${occ.ok ? 'ok' : 'bad'}`;
-          $('btn-confirm-found').disabled = !occ.ok;
+        if (detailEl) detailEl.hidden = true;
+        if (confirmBtn) {
+          confirmBtn.textContent = isBanditFound ? '在此占山立寨' : '在此立桩建村';
+          confirmBtn.disabled = true;
         }
         return;
       }
+      const occ = sim.inspectFoundingOccupancy(selectedFoundTileId);
+      if (hintEl) hintEl.hidden = true;
+      if (detailEl) detailEl.hidden = false;
+      if (titleEl) {
+        titleEl.textContent = isBanditFound && occ.isClassicZhongzuo
+          ? `中左匪谷旧址（地块 #${selectedFoundTileId}）`
+          : `待勘地块 #${selectedFoundTileId}`;
+      }
+      if (statusEl) {
+        statusEl.textContent = occ.label || '';
+        statusEl.style.color = occ.status === 'occupied' ? '#ff6b57' : (occ.ok ? '#7fc087' : '#e6c366');
+      }
+      if (reasonEl) {
+        reasonEl.textContent = occ.reason || '';
+        reasonEl.className = `founding-map-reason ${occ.ok ? 'ok' : 'bad'}`;
+      }
+      if (confirmBtn) {
+        confirmBtn.textContent = isBanditFound ? '在此占山立寨' : '在此立桩建村';
+        confirmBtn.disabled = !occ.ok;
+      }
+    }
 
-      foundingPanel.hidden = true;
-      settlePanel.hidden = false;
+    function renderGovernTab(onlySubtab = null) {
+      const settlePanel = $('panel-settlement');
+
+      if (sim.phase === 'founding') {
+        if (settlePanel) settlePanel.hidden = true;
+        renderMapBanner();
+        return;
+      }
+
+      if (settlePanel) settlePanel.hidden = false;
       const ps = sim.settlementById.get(sim.playerSettlementId);
       if (ps) {
         const zName = ['内圈', '中圈', '外圈'][ps.zone] || '河东';
@@ -4997,6 +5015,7 @@ window.HedongHUD = (() => {
       eventEngine.popNextQueuedEvent();
       renderTopAndClock();
       renderMapBanner();
+      renderFoundingMapCard();
       renderGovernTab();
       renderPolicyTab();
       renderTechTab();
@@ -5034,6 +5053,7 @@ window.HedongHUD = (() => {
       }
       renderTopAndClock();
       renderMapBanner();
+      renderFoundingMapCard();
       renderCommanderDock();
       renderForecast();
       renderTutorialDock();
@@ -5451,6 +5471,7 @@ window.HedongHUD = (() => {
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      if ($('founding-map-card')) $('founding-map-card').hidden = true;
       document.removeEventListener?.('visibilitychange', resetActorMotionOnVisibilityChange);
       if (warJump) warJump.cancelled = true;
       sim.speed = 0;
@@ -5877,11 +5898,16 @@ window.HedongHUD = (() => {
       resTipEl.addEventListener('mouseleave', scheduleHideResTooltip);
     }
 
-    $('btn-confirm-found').addEventListener('click', () => {
+    function confirmSelectedFounding() {
+      if (destroyed) return false;
       audio.unlock();
-      if (!selectedFoundTileId) return;
-      const created = sim.foundSettlement(selectedFoundTileId, 'player');
+      if (sim.phase !== 'founding' || !selectedFoundTileId) return false;
+      const occ = sim.inspectFoundingOccupancy(selectedFoundTileId);
+      if (!occ?.ok) return false;
+      const targetTileId = selectedFoundTileId;
+      const created = sim.foundSettlement(targetTileId, 'player');
       if (created) {
+        selectedFoundTileId = null;
         actorsMgr.syncPlayerReconUnits({ quiet: true });
         renderer.foundPreviewProvId = null;
         inspectedProvId = created.anchor_id;
@@ -5889,10 +5915,15 @@ window.HedongHUD = (() => {
         renderer.centerOn(created.pos_px[0], created.pos_px[1], defZoom);
         audio.play('found');
         refreshAll();
+        return true;
       }
-    });
+      return false;
+    }
 
-    $('btn-auto-found').addEventListener('click', () => {
+    $('btn-map-confirm-found')?.addEventListener('click', confirmSelectedFounding);
+
+    $('btn-auto-found')?.addEventListener('click', () => {
+      if (destroyed || sim.phase !== 'founding') return;
       audio.unlock();
       const bestId = sim.findBestFoundingCandidate({ excludeTileId: selectedFoundTileId });
       if (bestId) {
@@ -5906,21 +5937,20 @@ window.HedongHUD = (() => {
       }
     });
 
-    if ($('btn-found-zhongzuo')) {
-      $('btn-found-zhongzuo').addEventListener('click', () => {
-        audio.unlock();
-        const zzTileId = typeof sim.getClassicBanditStartTileId === 'function' ? sim.getClassicBanditStartTileId() : null;
-        if (zzTileId) {
-          selectedFoundTileId = zzTileId;
-          renderer.foundPreviewProvId = zzTileId;
-          const p = sim.provById.get(zzTileId);
-          const defZoom = typeof renderer.getDefaultZoom === 'function' ? renderer.getDefaultZoom() : 0.68;
-          if (p) renderer.centerOn(p.centroid_px[0], p.centroid_px[1], defZoom);
-          audio.play('click');
-          refreshAll();
-        }
-      });
-    }
+    $('btn-found-zhongzuo')?.addEventListener('click', () => {
+      if (destroyed || sim.phase !== 'founding') return;
+      audio.unlock();
+      const zzTileId = typeof sim.getClassicBanditStartTileId === 'function' ? sim.getClassicBanditStartTileId() : null;
+      if (zzTileId) {
+        selectedFoundTileId = zzTileId;
+        renderer.foundPreviewProvId = zzTileId;
+        const p = sim.provById.get(zzTileId);
+        const defZoom = typeof renderer.getDefaultZoom === 'function' ? renderer.getDefaultZoom() : 0.68;
+        if (p) renderer.centerOn(p.centroid_px[0], p.centroid_px[1], defZoom);
+        audio.play('click');
+        refreshAll();
+      }
+    });
 
     document.querySelectorAll('.stepper button').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -6823,7 +6853,6 @@ window.HedongHUD = (() => {
       }
     };
     $('btn-locator-top').addEventListener('click', () => { audio.unlock(); audio.play('click'); openLocatorModal(true); });
-    $('btn-locator-found').addEventListener('click', () => { audio.unlock(); audio.play('click'); openLocatorModal(true); });
     $('btn-locator-mini').addEventListener('click', () => { audio.unlock(); audio.play('click'); openLocatorModal(true); });
     $('locator-close').addEventListener('click', () => { audio.play('click'); openLocatorModal(false); });
     $('locator-close-x').addEventListener('click', () => { audio.play('click'); openLocatorModal(false); });

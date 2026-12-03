@@ -10,13 +10,23 @@ window.HedongCompanion = (() => {
   const MILITARY = new Set(['player_army', 'companion_army', 'historical_army', 'historical_ally',
     'patrol', 'hostile', 'war_reinforcement', 'town_purge']);
 
+  const ASYNC_ORDERS = new Set(['scout', 'envoy', 'siege', 'intercept']);
+
   class CompanionBriefing {
-    constructor(campaign) { this.campaign = campaign; }
+    constructor(campaign, seat = ALLY) {
+      this.campaign = campaign;
+      this.seat = seat;
+    }
 
     get state() {
-      return this.campaign.state.intelligence ??= {
+      const key = this.seat === ALLY ? 'intelligence' : 'playerIntelligence';
+      return this.campaign.state[key] ??= {
         sequence: 0, alert: 0, acknowledged: 0, events: [], units: {}, targets: {}, battles: {}, receipts: [], intentions: [],
       };
+    }
+
+    seatVisible() {
+      return this.seat === ALLY ? this.campaign.visible : this.campaign.sim.visibleProvIds;
     }
 
     record(type, detail, alert = true) {
@@ -27,19 +37,69 @@ window.HedongCompanion = (() => {
       if (alert) state.alert = event.seq;
     }
 
+    acknowledgeThrough(seq = null) {
+      const state = this.state;
+      const target = seq == null ? state.sequence : Number(seq) || 0;
+      if (target > state.acknowledged) state.acknowledged = target;
+    }
+
     ownOrAllied(unit) {
-      return unit.faction === ALLY || (this.campaign.state.alliance && unit.faction === 'player');
+      if (unit.faction === this.seat) return true;
+      const partner = this.seat === ALLY ? 'player' : ALLY;
+      return Boolean(this.campaign.state.alliance && unit.faction === partner);
+    }
+
+    estimateEta(unit) {
+      if (!unit || !unit.path?.length) return { etaDays: null, etaText: null };
+      const fn = this.campaign.actors?._estimateActorEtaDays;
+      const raw = typeof fn === 'function' ? fn.call(this.campaign.actors, unit) : null;
+      if (Number.isFinite(raw) && raw > 0) {
+        const days = Math.max(1, Math.round(raw));
+        return { etaDays: days, etaText: `预计 ${days} 日抵达` };
+      }
+      return { etaDays: null, etaText: '预计到达未知' };
+    }
+
+    waitReason(unit, order = null) {
+      const c = this.campaign;
+      if (!unit) return null;
+      if (unit.deployedInCombatId) return '正在交战';
+      if (unit.path?.length) {
+        const nextProv = c.sim.provById.get(unit.path[0]);
+        if (nextProv?.isFloodedNow) return '前路漫水受阻，暂缓行进';
+        if (c.actors.getCombatAtProv?.(unit.path[0])) return '前路交战受阻';
+        const prev = Object.hasOwn(this.state.units, unit.id) ? this.state.units[unit.id] : null;
+        if (prev?.provId === unit.provId && (c.sim.totalDays - (prev.movedDay ?? c.sim.totalDays)) >= 2) {
+          return '地形行进中，尚未跨格';
+        }
+        return null;
+      }
+      if (order) {
+        const target = c.unit(order.target);
+        const seen = target && this.seatVisible().has(target.provId);
+        if (!seen) return '目标失联，停驻等待新线索或新命令';
+      }
+      if (unit.role === 'companion_scout' && c.state.offer === 'delivered' && !c.state.alliance) {
+        return '盟书已递交，等待宗社答复';
+      }
+      if (this.seat === ALLY && c.state.warOffer?.status === 'pending') {
+        return '收到参战邀约，等待答复';
+      }
+      if (c.sim.provById.get(unit.provId)?.isFloodedNow) return '当地漫水受阻';
+      return '无当前行军或作战任务，待命';
     }
 
     watch(war) {
       const c = this.campaign;
       const state = this.state;
+      const seen = this.seatVisible();
+      const canTrackWar = Boolean(war && (this.seat === 'player' || c.state.alliance));
       const current = Object.create(null);
       for (const unit of c.actors.actors) {
-        const own = unit.faction === ALLY;
+        const own = unit.faction === this.seat;
         const friendly = this.ownOrAllied(unit);
-        const enemy = Boolean(war && c.state.alliance && unit.faction === war.enemy);
-        if (unit.hp <= 0 || (!own && !c.visible.has(unit.provId))
+        const enemy = Boolean(canTrackWar && unit.faction === war.enemy);
+        if (unit.hp <= 0 || (!own && !seen.has(unit.provId))
             || (!own && !((friendly || enemy) && MILITARY.has(unit.role)))) continue;
         const id = unit.id;
         const place = c.sim.provById.get(unit.provId)?.name;
@@ -47,36 +107,52 @@ window.HedongCompanion = (() => {
         const detail = { unitId: id, ...info, place };
         const previous = Object.hasOwn(state.units, id) ? state.units[id] : null;
         const goal = unit.path?.at(-1);
-        const knownGoal = friendly && (own || c.visible.has(goal)) ? goal : undefined;
+        const knownGoal = friendly && (own || seen.has(goal)) ? goal : undefined;
         const retreating = friendly && Boolean(unit.retreatingToAnchor || unit.deployment?.returning);
-        current[id] = { ...info, goal: knownGoal ?? null, retreating };
+        const movedDay = previous?.provId === unit.provId ? (previous.movedDay ?? c.sim.totalDays) : c.sim.totalDays;
+        const eta = own && unit.path?.length ? this.estimateEta(unit) : { etaDays: null, etaText: null };
+        current[id] = { ...info, provId: unit.provId, movedDay, goal: knownGoal ?? null, retreating };
         if (enemy && previous?.faction !== unit.faction) this.record('enemy_seen', detail);
-        if (friendly && knownGoal != null && previous?.goal == null) this.record('march_started', detail, false);
+        if (friendly && knownGoal != null && previous?.goal == null) {
+          this.record('march_started', { ...detail, ...(eta.etaText ? { etaDays: eta.etaDays, etaText: eta.etaText } : {}) }, false);
+        }
         if (friendly && previous?.goal != null && previous.goal === unit.provId && goal == null) {
           this.record('arrived', detail);
         }
         if (retreating && !previous?.retreating) this.record('retreating', detail);
       }
       for (const [id, previous] of Object.entries(state.units)) {
-        if (!Object.hasOwn(current, id) && previous.faction === war?.enemy && c.state.alliance) {
+        if (!Object.hasOwn(current, id) && previous.faction === war?.enemy && canTrackWar) {
+          // 失联后仅记录部队名称与阵营，不泄露敌军实时位置
           this.record('lost_contact', { unitId: id, name: previous.name, faction: previous.faction });
         }
       }
       state.units = current;
-      if (c.state.alliance && c.state.warOffer?.status === 'pending' && state.invitation !== c.state.warOffer.id) {
-        state.invitation = c.state.warOffer.id;
-        this.record('war_invitation', { warId: state.invitation, side: 'player' });
+      if (this.seat === ALLY) {
+        if (c.state.alliance && c.state.warOffer?.status === 'pending' && state.invitation !== c.state.warOffer.id) {
+          state.invitation = c.state.warOffer.id;
+          this.record('war_invitation', { warId: state.invitation, side: 'player' });
+        }
+        if (c.state.warOffer?.status !== 'pending') state.invitation = null;
+      } else {
+        if (c.state.offer === 'delivered' && !c.state.alliance && state.invitation !== 'alliance_offer') {
+          state.invitation = 'alliance_offer';
+          this.record('alliance_invitation', { side: ALLY });
+        }
+        if (c.state.offer !== 'delivered' || c.state.alliance) state.invitation = null;
       }
-      if (c.state.warOffer?.status !== 'pending') state.invitation = null;
-      if (c.state.alliance && state.war && state.war !== war?.id) {
+      if (canTrackWar && state.war && state.war !== war?.id) {
+        const ended = c.ledger.find(state.war);
+        if (ended?.status === 'closed') this.record('war_closed', { warId: ended.id, result: ended.talks.at(-1)?.reason });
+      } else if (!war && state.war) {
         const ended = c.ledger.find(state.war);
         if (ended?.status === 'closed') this.record('war_closed', { warId: ended.id, result: ended.talks.at(-1)?.reason });
       }
-      state.war = c.state.alliance ? (war?.id ?? null) : null;
-      if (!war || !c.state.alliance) return;
+      state.war = canTrackWar ? (war?.id ?? null) : null;
+      if (!canTrackWar) return;
       for (const target of war.targets) {
         const site = c.sim.settlementById.get(target.id);
-        if (!site || !c.visible.has(site.anchor_id)) continue;
+        if (!site || !seen.has(site.anchor_id)) continue;
         const owner = site.is_reserved_slot ? null : site.owner;
         const key = war.id + ':' + target.id;
         const last = state.targets[key];
@@ -92,7 +168,7 @@ window.HedongCompanion = (() => {
       const site = this.campaign.sim.settlementById.get(target.id);
       const known = this.state.targets[war.id + ':' + target.id];
       return { name: target.name, held: known?.held ?? null, owner: known?.owner ?? null,
-        observedDay: known?.day ?? null, visible: Boolean(site && this.campaign.visible.has(site.anchor_id)) };
+        observedDay: known?.day ?? null, visible: Boolean(site && this.seatVisible().has(site.anchor_id)) };
     }
 
     battle(combat, result, sightCurrent = false) {
@@ -100,13 +176,14 @@ window.HedongCompanion = (() => {
       const members = [combat.player, combat.enemy].filter(Boolean);
       const sides = [...(combat.playerUnits || []), ...(combat.enemyUnits || [])].map((u) => u.warFaction);
       const participant = (side) => sides.includes(side) || members.some((u) => u.faction === side);
-      const own = participant(ALLY);
-      if (!own && !(c.state.alliance && participant('player'))) return;
+      const partner = this.seat === ALLY ? 'player' : ALLY;
+      const own = participant(this.seat);
+      if (!own && !(c.state.alliance && participant(partner))) return;
       const key = combat.id;
       const known = this.state.battles[key];
       if (known?.result === result) return;
-      if (!sightCurrent) c.updateSight(false);
-      if (!own && !c.visible.has(combat.prov?.id)) return;
+      if (!sightCurrent && this.seat === ALLY) c.updateSight(false);
+      if (!own && !this.seatVisible().has(combat.prov?.id)) return;
       const type = result === '交锋中' ? 'battle_started' : ['撤退', '败退'].includes(result) ? 'battle_retreat' : 'battle_ended';
       this.state.battles[key] = { result, day: c.sim.totalDays };
       const ids = Object.keys(this.state.battles);
@@ -116,17 +193,68 @@ window.HedongCompanion = (() => {
     }
 
     receipt(request, result, alert = false) {
-      const { id, target, unitId } = request;
-      const receipt = { day: this.campaign.sim.totalDays, action: id, target, unitId, ok: result.ok, message: result.message };
+      const { id, label, target, unitId } = request;
+      const isAsync = ASYNC_ORDERS.has(id);
+      const stage = result.ok ? (isAsync ? 'received' : 'applied') : 'rejected';
+      const completed = Boolean(result.ok && !isAsync);
+      const receipt = {
+        day: this.campaign.sim.totalDays,
+        action: id,
+        label: label || id,
+        target: target ?? null,
+        unitId: unitId ?? null,
+        ok: result.ok,
+        stage,
+        completed,
+        message: result.message,
+      };
       this.state.receipts.push(receipt);
       if (this.state.receipts.length > 12) this.state.receipts.shift();
-      if (!result.ok) this.record('order_failed', receipt, alert);
+      if (!result.ok) {
+        this.record('order_failed', receipt, alert);
+      } else {
+        this.record('order_received', {
+          action: id,
+          label: receipt.label,
+          unitId: receipt.unitId,
+          completed,
+          stage,
+          message: result.message,
+        }, false);
+      }
     }
 
     remember(text) {
       if (!text) return;
       this.state.intentions.push({ day: this.campaign.sim.totalDays, text });
       if (this.state.intentions.length > 8) this.state.intentions.shift();
+    }
+
+    formatEvent(event) {
+      const prefix = `第 ${event.day} 日 · `;
+      switch (event.type) {
+        case 'war_invitation': return `${prefix}新邀约：收到参战邀请（${event.warId}）。`;
+        case 'alliance_invitation': return `${prefix}新邀约：汾中使者递交盟书，等待答复。`;
+        case 'enemy_seen': return `${prefix}发现敌军：${event.name} 现身于${event.place || '可见区域'}。`;
+        case 'lost_contact': return `${prefix}敌军失联：已失去 ${event.name} 接触，当前位置未知。`;
+        case 'order_received': {
+          const msg = event.message || event.label || '';
+          if (msg.startsWith('命令已接收') || msg.startsWith('命令已生效')) return `${prefix}${msg}`;
+          return `${prefix}${event.completed ? '命令已生效' : '命令已接收（未完成）'}：${msg}`;
+        }
+        case 'order_failed': return `${prefix}命令未执行：${event.message || event.label}`;
+        case 'order_ended': return `${prefix}任务中止：${event.unitName || event.unitId}（${event.reason}）。`;
+        case 'march_started': return `${prefix}开始行军：${event.name}${event.etaText ? `（${event.etaText}）` : ''}。`;
+        case 'arrived': return `${prefix}已抵达：${event.name} 到达${event.place || '目标位置'}。`;
+        case 'retreating': return `${prefix}撤退中：${event.name} 正自${event.place || '前线'}后撤。`;
+        case 'battle_started': return `${prefix}已接战：${event.place || '战地'}爆发战斗。`;
+        case 'battle_retreat': return `${prefix}战果（撤退）：${event.place || '战地'}战斗以${event.result}结束。`;
+        case 'battle_ended': return `${prefix}战果：${event.place || '战地'}战斗结束（${event.result}）。`;
+        case 'objective_seen': return `${prefix}侦见目标：${event.name}。`;
+        case 'objective_changed': return `${prefix}目标易手：${event.name}。`;
+        case 'war_closed': return `${prefix}战事结束：${event.result || '已停战'}。`;
+        default: return `${prefix}${event.type}`;
+      }
     }
 
     summary(own) {
@@ -136,15 +264,40 @@ window.HedongCompanion = (() => {
         const order = Object.hasOwn(c.state.orders, unit.id) ? c.state.orders[unit.id] : null;
         const action = order?.id || (unit.role === 'companion_scout'
           ? (c.state.offer === 'travelling' ? 'envoy' : 'scout') : 'march');
-        return order || unit.path?.length
-          ? [{ unitId: unit.id, action, target: order?.target ?? unit.path.at(-1),
-            phase: unit.deployedInCombatId ? '交战' : unit.path?.length ? '行军' : '等待' }] : [];
+        if (!order && !unit.path?.length) return [];
+        const phase = unit.deployedInCombatId ? '交战' : unit.path?.length ? '行军' : '等待';
+        const eta = phase === '行军' ? this.estimateEta(unit) : { etaDays: null, etaText: null };
+        const waitReason = this.waitReason(unit, order);
+        return [{
+          unitId: unit.id,
+          action,
+          target: order?.target ?? unit.path.at(-1),
+          phase,
+          ...(phase === '行军' ? { etaDays: eta.etaDays, etaText: eta.etaText } : {}),
+          ...(waitReason ? { waitReason } : {}),
+        }];
       });
       const unseen = state.events.filter((event) => event.seq > state.acknowledged);
-      return { through: state.sequence, alert: state.alert, changes: unseen.slice(-32),
+      const sliced = unseen.slice(-32);
+      const digest = [];
+      for (const ev of sliced) {
+        const line = this.formatEvent(ev);
+        if (digest.at(-1) !== line) digest.push(line);
+      }
+      return {
+        through: state.sequence,
+        alert: state.alert,
+        hasNewChanges: sliced.length > 0,
+        digest,
+        changes: sliced,
         omitted: Math.max(0, state.sequence - state.acknowledged - Math.min(32, unseen.length)),
-        coordination: { intentions: state.intentions, orders, receipts: state.receipts,
-        outcomes: state.events.filter((e) => ['arrived', 'objective_changed', 'battle_retreat', 'battle_ended', 'war_closed'].includes(e.type)).slice(-8) } };
+        coordination: {
+          intentions: state.intentions,
+          orders,
+          receipts: state.receipts,
+          outcomes: state.events.filter((e) => ['arrived', 'objective_changed', 'battle_retreat', 'battle_ended', 'war_closed', 'order_ended'].includes(e.type)).slice(-8),
+        },
+      };
     }
 
     lookup(query) {
@@ -153,12 +306,14 @@ window.HedongCompanion = (() => {
         return { kind: 'chronicle', events: this.state.events.slice(-24) };
       }
       const unit = c.unit(query.id);
-      if (!unit || (unit.faction !== ALLY && !c.visible.has(unit.provId))) {
+      if (!unit || (unit.faction !== this.seat && !this.seatVisible().has(unit.provId))) {
         return { kind: 'unit', id: query.id, available: false, status: '当前无法确认该部队。' };
       }
+      const eta = unit.path?.length ? this.estimateEta(unit) : { etaDays: null, etaText: null };
       return { kind: 'unit', available: true, id: unit.id, name: unit.name, faction: unit.faction,
         troops: unit.hp, place: c.sim.provById.get(unit.provId)?.name,
-        fighting: Boolean(unit.deployedInCombatId), marching: Boolean(unit.path?.length) };
+        fighting: Boolean(unit.deployedInCombatId), marching: Boolean(unit.path?.length),
+        ...(eta.etaText ? { etaDays: eta.etaDays, etaText: eta.etaText } : {}) };
     }
   }
 
@@ -169,9 +324,18 @@ window.HedongCompanion = (() => {
       this.events = events;
       this.ledger = ledger;
       this.mode = mode;
+      this.briefings = {};
       if (mode === 'companion') {
-        this.briefing = new CompanionBriefing(this);
+        this.briefings[ALLY] = new CompanionBriefing(this, ALLY);
+        this.briefing = this.briefings[ALLY];
         this.ledger.onBattleObserved = (combat, result) => this.briefing.battle(combat, result);
+      } else if (mode === 'test') {
+        this.briefings[ALLY] = new CompanionBriefing(this, ALLY);
+        this.briefings.player = new CompanionBriefing(this, 'player');
+        this.briefing = this.briefings[ALLY];
+        this.ledger.onBattleObserved = (combat, result) => {
+          for (const b of Object.values(this.briefings)) b.battle(combat, result);
+        };
       }
       this.reset();
     }
@@ -338,25 +502,52 @@ window.HedongCompanion = (() => {
       return choices;
     }
 
+    briefingFor(side, forAgent = true) {
+      if (this.mode === 'test') return this.briefings?.[side] || null;
+      return side === ALLY && forAgent ? (this.briefing || null) : null;
+    }
+
+    acknowledgeBriefing(side) {
+      const b = this.briefingFor(side, true);
+      if (b) b.acknowledgeThrough();
+    }
+
     observe(side, forAgent = true) {
-      const briefing = side === ALLY && forAgent ? this.briefing : null;
+      const briefing = this.briefingFor(side, forAgent);
       if (briefing) {
-        this.updateSight(false);
+        if (side === ALLY) this.updateSight(false);
         for (const combat of this.actors.combats) briefing.battle(combat, '交锋中', true);
       }
       const own = this.actors.actors.filter((unit) => unit.faction === side && unit.hp > 0);
       const seen = side === ALLY ? this.visible : this.sim.visibleProvIds;
       const home = this.sim.settlementById.get(side === ALLY ? HOME : this.sim.playerSettlementId);
-      const asUnit = (unit) => ({ id: unit.id, name: unit.name, troops: unit.hp, province: unit.provId,
-        ...(briefing ? { faction: unit.faction } : {}),
-        place: this.sim.provById.get(unit.provId)?.name, fighting: Boolean(unit.deployedInCombatId),
-        marching: Boolean(unit.path?.length) });
+      const asUnit = (unit, isOwn = false) => {
+        const base = {
+          id: unit.id, name: unit.name, troops: unit.hp, province: unit.provId,
+          ...(briefing ? { faction: unit.faction } : {}),
+          place: this.sim.provById.get(unit.provId)?.name,
+          fighting: Boolean(unit.deployedInCombatId),
+          marching: Boolean(unit.path?.length),
+        };
+        if (briefing && isOwn) {
+          const order = Object.hasOwn(this.state.orders, unit.id) ? this.state.orders[unit.id] : null;
+          if (unit.path?.length) {
+            const eta = briefing.estimateEta(unit);
+            base.etaDays = eta.etaDays;
+            base.etaText = eta.etaText;
+          }
+          const wr = briefing.waitReason(unit, order);
+          if (wr) base.waitReason = wr;
+        }
+        return base;
+      };
       const war = this.activeWar();
       briefing?.watch(war);
       return { side, day: this.sim.totalDays, home: home?.name,
         stores: side === ALLY ? home?.stock : this.sim.resources,
-        ownedUnits: own.map(asUnit), visibleUnits: this.actors.actors.filter((unit) =>
-          unit.faction !== side && unit.hp > 0 && seen.has(unit.provId)).slice(0, 28).map(asUnit),
+        ownedUnits: own.map((u) => asUnit(u, true)),
+        visibleUnits: this.actors.actors.filter((unit) =>
+          unit.faction !== side && unit.hp > 0 && seen.has(unit.provId)).slice(0, 28).map((u) => asUnit(u, false)),
         contact: Boolean(this.state.contact), alliance: this.state.alliance, offer: this.state.offer,
         war: war && (side === 'player' || this.state.alliance)
           ? { id: war.id, targets: war.targets.map((target) => briefing ? briefing.objective(war, target)
@@ -373,9 +564,10 @@ window.HedongCompanion = (() => {
     }
 
     execute(side, request) {
-      if (side === ALLY && this.briefing) this.updateSight(false);
+      if (side === ALLY && this.briefings?.[ALLY]) this.updateSight(false);
       const receipt = this.applyCommand(side, request);
-      if (side === ALLY && this.briefing && request?.id) this.briefing.receipt(request, receipt);
+      const seatBriefing = this.briefingFor(side, true);
+      if (seatBriefing && request?.id) seatBriefing.receipt(request, receipt);
       if (this.mode === 'test' && receipt.ok) this.state.replay.push({ day: this.sim.totalDays, side,
         action: { id: request.id, target: request.target ?? null, unitId: request.unitId ?? null } });
       return receipt;
@@ -482,7 +674,14 @@ window.HedongCompanion = (() => {
         default: return fail('未知指令。');
       }
       this.record(choice.id, choice.label);
-      return ok(choice.label + '。');
+      if (ASYNC_ORDERS.has(choice.id)) {
+        const u = choice.unitId ? this.unit(choice.unitId) : null;
+        const b = this.briefingFor(side, true);
+        const eta = b && u?.path?.length ? b.estimateEta(u) : { etaText: null };
+        const detail = eta.etaText ? `（行军中，${eta.etaText}，尚未完成）` : '（尚未完成）';
+        return ok(`命令已接收：${choice.label}${detail}。`, { stage: 'received', completed: false });
+      }
+      return ok(choice.label + '。', { stage: 'applied', completed: true });
     }
 
     prepareEnemyForces(war) {
@@ -523,12 +722,16 @@ window.HedongCompanion = (() => {
         const unit = this.unit(unitId);
         const target = this.unit(order.target);
         const plan = this.state.plans.findLast((item) => item.unitId === unitId && item.target === order.target);
-        const tracked = this.briefing && (unit?.faction === ALLY || (!unit && unitId === 'alliance_army'));
-        const seen = target && (unit?.faction === ALLY ? this.visible.has(target.provId) : this.sim.isVisible(target.provId));
+        const orderSide = unit?.faction || (unitId === 'alliance_army' ? ALLY : 'player');
+        const seatBrief = this.briefingFor(orderSide, true);
+        const tracked = Boolean(seatBrief && (orderSide === ALLY || this.mode === 'test'));
+        const seen = target && (orderSide === ALLY ? this.visible.has(target.provId) : this.sim.isVisible(target.provId));
         const warActive = this.ledger.find(order.war)?.status === 'active';
         if (tracked && (!unit || !warActive)) {
           delete this.state.orders[unitId];
+          const endReason = unit ? '战事已结' : '部队已离场';
           if (plan) plan.status = unit ? '战事已结' : '协军已离场';
+          seatBrief.record('order_ended', { unitId, unitName: unit?.name || unitId, reason: endReason }, false);
           continue;
         }
         if (tracked && !seen) {
@@ -536,13 +739,14 @@ window.HedongCompanion = (() => {
           if (unit.provId === order.lastSeen) {
             delete this.state.orders[unitId];
             if (plan) plan.status = '失去接触';
-            this.post(ALLY, '我军已到最后发现的位置，当前无法确认目标去向。');
+            seatBrief.record('order_ended', { unitId, unitName: unit.name, reason: '已抵达最后发现位置，目标失联' }, true);
+            if (orderSide === ALLY) this.post(ALLY, '我军已到最后发现的位置，当前无法确认目标去向。');
           } else if (unit.path.at(-1) !== order.lastSeen) {
             const result = this.move(unit, order.lastSeen);
             if (!result.ok) {
               delete this.state.orders[unitId];
               if (plan) plan.status = '行军受阻';
-              this.briefing.receipt({ ...order, unitId }, fail(result.reason), true);
+              seatBrief.receipt({ ...order, unitId }, fail(result.reason), true);
             }
           }
           continue;

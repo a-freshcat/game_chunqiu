@@ -180,9 +180,23 @@ window.HedongCompanionPanel = (() => {
       if (view) {
         state.replaceChildren(el('p', '第 ' + view.day + ' 日 · ' + (view.home || '在野')
           + ' · ' + (view.alliance ? '盟约生效' : invitation ? '使者等候答复' : '正在接触')));
-        const deployment = view.ownedUnits.map((unit) => unit.name + ' ' + unit.troops + ' 人'
-          + (unit.fighting ? ' · 接战' : unit.marching ? ' · 行军' : ' · 驻扎')).join('　');
+        const deployment = view.ownedUnits.map((unit) => {
+          const phaseText = unit.fighting ? ' · 接战'
+            : unit.marching ? (' · 行军' + (unit.etaText ? `（${unit.etaText}）` : ''))
+              : (' · 驻扎' + (test && unit.waitReason ? `（${unit.waitReason}）` : ''));
+          return unit.name + ' ' + unit.troops + ' 人' + phaseText;
+        }).join('　');
         state.append(el('p', deployment));
+        if (test && view.briefing) {
+          const digestLines = view.briefing.digest || [];
+          const summaryBox = el('div', undefined, 'companion-briefing-digest');
+          if (digestLines.length) {
+            for (const line of digestLines.slice(-6)) summaryBox.append(el('p', line));
+          } else {
+            summaryBox.append(el('p', '变化摘要：暂无新变化。'));
+          }
+          state.append(summaryBox);
+        }
         commands.replaceChildren(...view.actions.filter((choice) => !['peace', 'surrender'].includes(choice.id))
           .map((choice) => button(choice.label, () => execute(choice), choice.id)));
         if (!commands.childElementCount) commands.append(el('p', test ? '可推进一日等待行军或交涉结果。' : '暂无可执行的盟约行动。'));
@@ -226,6 +240,7 @@ window.HedongCompanionPanel = (() => {
       render();
     });
     byId('companion-next').addEventListener('click', () => {
+      if (test) campaign?.acknowledgeBriefing?.(side);
       if (test && advance().advanced) show('已推进一日。');
       else show('请先处理当前游戏事件。');
       refresh();
