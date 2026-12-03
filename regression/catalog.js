@@ -6,11 +6,14 @@ function check(file, ...cases) {
 
 const desktop = { ...check('v65', 'desktop'), serial: true };
 const performance = { ...check('flood_perf'), serial: true };
+const browser = { file: 'verify_space_key_v98.cjs', cases: [], serial: true };
 
 const groups = {
   quick: [
-    check('historical_campaigns'), check('ui_sidebar_v96'), check('vassal_warfare'),
+    check('actor_motion'), check('ui_sidebar_v96'), check('vassal_warfare'),
     check('claim_cooldowns'), check('v97_town_garrison_and_ranks'), check('recon_rules'),
+    check('nomad_court', 'troop-reserve', 'reused-raid-target'),
+    check('npc_punitive', 'repeat-relief', 'duplicate-actor-save'),
   ],
   patrol: [
     check('patrol_rework'), check('v97_town_garrison_and_ranks'),
@@ -45,6 +48,13 @@ const groups = {
     check('ui_sidebar_v96'), check('v70', 'edge-scroll'),
     check('v71', 'hud'), check('v74'), check('v94_refugee_relief_halfspeed'),
   ],
+  nomad: [check('nomad_court'), check('npc_punitive')],
+  migration: [
+    check('v90_roaming_bandits'), check('v94_refugee_relief_halfspeed'),
+    check('refugee_bandit_evolution_v012', 'refugee-settlement', 'camp-lifecycle'),
+  ],
+  'migration-long': [check('refugee_bandit_evolution_v012', 'long-run')],
+  browser: [browser],
   desktop: [desktop],
   performance: [performance],
 };
@@ -52,6 +62,7 @@ const groups = {
 function fullTask(file) {
   if (file === desktop.file) return [{ file, cases: [], skipDesktop: true }, desktop];
   if (file === performance.file) return [performance];
+  if (file === browser.file) return [browser];
   return [{ file, cases: [] }];
 }
 

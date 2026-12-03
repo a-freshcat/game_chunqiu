@@ -7,16 +7,29 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
 const root = path.resolve(process.argv[2] || __dirname);
-const exe = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const exe = process.env.HEDONG_CHROME_PATH || [
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+].find((candidate) => fs.existsSync(candidate));
+assert.ok(exe && fs.existsSync(exe), 'Set HEDONG_CHROME_PATH to a supported Chrome or Edge executable.');
+assert.equal(typeof WebSocket, 'function', 'The browser check requires a Node.js version with WebSocket.');
 const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'hedong-space-'));
 let server, chrome, socket;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const budget = setTimeout(() => {
   console.error('Space key CDP test timed out.');
+  reportBrowserLogs();
   cleanup();
   process.exit(124);
 }, 60000);
+
+function reportBrowserLogs() {
+  for (const name of ['chrome.stdout.log', 'chrome.stderr.log']) {
+    const file = path.join(scratch, name);
+    if (fs.existsSync(file)) console.error(fs.readFileSync(file, 'utf8'));
+  }
+}
 
 function cleanup() {
   clearTimeout(budget);
@@ -83,11 +96,18 @@ async function pressKey({ key, code, windowsVirtualKeyCode, text = '' }) {
   });
 
   const profile = path.join(scratch, 'chrome-profile');
-  chrome = spawn(exe, [
-    '--headless=new', '--disable-background-networking', '--disable-extensions',
-    '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
-    '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank',
-  ], { cwd: root, windowsHide: true, stdio: 'ignore' });
+  const stdout = fs.openSync(path.join(scratch, 'chrome.stdout.log'), 'w');
+  const stderr = fs.openSync(path.join(scratch, 'chrome.stderr.log'), 'w');
+  try {
+    chrome = spawn(exe, [
+      '--headless=new', '--disable-background-networking', '--disable-extensions',
+      '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
+      '--user-data-dir=' + profile, '--window-size=1440,900', 'about:blank',
+    ], { cwd: root, windowsHide: true, stdio: ['ignore', stdout, stderr] });
+  } finally {
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+  }
 
   const portFile = path.join(profile, 'DevToolsActivePort');
   const endpoint = await until(() => {
@@ -168,6 +188,7 @@ async function pressKey({ key, code, windowsVirtualKeyCode, text = '' }) {
   process.exit(0);
 })().catch((err) => {
   console.error(err);
+  reportBrowserLogs();
   cleanup();
   process.exit(1);
 });

@@ -90,7 +90,7 @@ async function main() {
   }
 
   const files = readdirSync(root, { withFileTypes: true })
-    .filter((item) => item.isFile() && /^verify_.*\.js$/.test(item.name))
+    .filter((item) => item.isFile() && /^verify_.*\.(?:js|cjs)$/.test(item.name))
     .map((item) => item.name)
     .sort();
   const tasks = plan(selections, files);

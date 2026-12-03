@@ -200,6 +200,8 @@ window.HedongRenderer = (() => {
       this.edgeMargin = DEFAULT_EDGE_MARGIN;
       this.edgeSpeedMult = 1.0;
       this.commandRipples = [];
+      this.actorMotion = new Map();
+      this.drawnActorHits = [];
 
       this.pointer = {
         inside: false,
@@ -1472,6 +1474,7 @@ window.HedongRenderer = (() => {
         if (!isGroupSel && !isActorSel && !isOrderActive) continue;
 
         const pts = [[ax, ay]];
+        if (item.waypoint) pts.push(item.waypoint);
         if (Array.isArray(a.path) && a.path.length > 0) {
           for (const tid of a.path) {
             const tp = this.sim.provById.get(tid);
@@ -1633,6 +1636,138 @@ window.HedongRenderer = (() => {
         this._drawLabel(lt.x, lt.y - r - 11, lt.label, '#ffffff', 'rgba(178, 22, 18, 0.94)', '#ff6b60');
         ctx.restore();
       }
+    }
+
+    *_actorMapPoses() {
+      const slots = new Map();
+      const chased = new Set();
+      for (const a of this.actorsMgr.actors) {
+        if (a.faction !== 'player') continue;
+        if (a.interceptTargetId) chased.add(a.interceptTargetId);
+        if (a.targetActorId) chased.add(a.targetActorId);
+      }
+      for (const a of this.actorsMgr.actors) {
+        if (a.deployedInCombatId || (a.faction !== 'player' && !chased.has(a.id) && !this.sim.isVisible(a.provId))) continue;
+        const prov = this.sim.provById.get(a.provId);
+        if (!prov) continue;
+        const next = this.sim.provById.get(a.path?.[0]);
+        const progress = next ? (a.stepProgress || 0) : 0;
+        const [cx, cy] = prov.centroid_px;
+        const x = next ? cx + (next.centroid_px[0] - cx) * progress : cx;
+        const y = next ? cy + (next.centroid_px[1] - cy) * progress : cy;
+        const slot = slots.get(prov.id) || 0;
+        slots.set(prov.id, slot + 1);
+        const seat = prov.settlement_id ? this.sim.settlementById.get(prov.settlement_id) : null;
+        const atSeat = seat && !seat.is_reserved_slot && seat.anchor_id === prov.id;
+        const offset = atSeat || prov.kind === 'tribe' || slot > 0;
+        const caravan = a.role === 'caravan' || a.role === 'player_caravan';
+        const ox = offset ? (slot % 2 === 0 ? 1 : -1) * (atSeat ? 22 : 18) : 0;
+        const oy = offset ? (caravan ? -20 : atSeat ? -18 : -10) - Math.floor(slot / 2) * 14 : 0;
+        yield { a, prov, next, progress, x, y, ox, oy };
+      }
+    }
+
+    captureActorPoses() {
+      const poses = new Map();
+      for (const pose of this._actorMapPoses()) poses.set(pose.a.id, pose);
+      return poses;
+    }
+
+    resetActorMotion() {
+      this.actorMotion.clear();
+      this.drawnActorHits.length = 0;
+    }
+
+    _sampleActorMotion(track) {
+      const { from, to, pivot, pivotAt, t } = track;
+      let start = from;
+      let end = to;
+      let fraction = t;
+      if (pivot) {
+        if (t < pivotAt) {
+          end = pivot;
+          fraction = t / pivotAt;
+        } else {
+          start = pivot;
+          fraction = (t - pivotAt) / (1 - pivotAt);
+        }
+      }
+      return {
+        x: start.x + (end.x - start.x) * fraction,
+        y: start.y + (end.y - start.y) * fraction,
+        ox: from.ox + (to.ox - from.ox) * t,
+        oy: from.oy + (to.oy - from.oy) * t,
+      };
+    }
+
+    beginActorMotion(before) {
+      const tracks = new Map();
+      for (const to of this._actorMapPoses()) {
+        const previousPose = before.get(to.a.id);
+        if (previousPose?.a !== to.a) continue;
+        const oldTrack = this.actorMotion.get(to.a.id);
+        const crossed = previousPose.prov.id !== to.prov.id;
+        // A relocation may span unrelated tiles. Only a confirmed walking edge can be animated.
+        if (crossed && previousPose.next?.id !== to.prov.id && to.a.prevProvId !== previousPose.prov.id) continue;
+        const continuingTrack = oldTrack?.to.a === to.a && oldTrack.to.prov.id === previousPose.prov.id;
+        const from = continuingTrack ? this._sampleActorMotion(oldTrack) : previousPose;
+        const changedEdge = (continuingTrack ? oldTrack.to : previousPose).next?.id !== to.next?.id;
+        let pivot = null;
+        let pivotAt = 0;
+        let distance = Math.hypot(to.x - from.x, to.y - from.y);
+        if (crossed || changedEdge) {
+          const [x, y] = to.prov.centroid_px;
+          const approach = Math.hypot(x - from.x, y - from.y);
+          const departure = Math.hypot(to.x - x, to.y - y);
+          distance = approach + departure;
+          if (approach > 0 && departure > 0) {
+            pivot = { x, y };
+            pivotAt = approach / distance;
+          }
+        }
+        if (!distance && from.ox === to.ox && from.oy === to.oy) continue;
+        tracks.set(to.a.id, { from, to, pivot, pivotAt, distance, t: 0, gait: oldTrack?.gait || 0 });
+      }
+      this.actorMotion = tracks;
+    }
+
+    advanceActorMotion(elapsedMs, msPerDay) {
+      if (elapsedMs <= 0) return;
+      for (const track of this.actorMotion.values()) {
+        const { a, prov, next, progress } = track.to;
+        // Orders can change between days. Hold the last drawn position until the new route advances.
+        if (a.deployedInCombatId || a.provId !== prov.id || a.path?.[0] !== next?.id
+            || (next && (a.stepProgress || 0) !== progress)) continue;
+        const previous = track.t;
+        track.t = Math.min(1, track.t + elapsedMs / msPerDay);
+        // One pose change per 20 world pixels, capped at eight changes per second.
+        track.gait = (track.gait + Math.min(track.distance * (track.t - previous) / 20, elapsedMs * 0.008)) % 2;
+      }
+    }
+
+    _actorDisplayPose(pose) {
+      const track = this.actorMotion.get(pose.a.id);
+      if (track?.to.a !== pose.a || track.to.prov.id !== pose.prov.id) return pose;
+      if (track.t === 1 && track.to.next?.id === pose.next?.id && track.to.progress === pose.progress) {
+        return { ...pose, gait: track.gait };
+      }
+      const waypoint = track.pivot && track.t < track.pivotAt ? pose.prov.centroid_px : null;
+      return { ...this._sampleActorMotion(track), gait: track.gait, waypoint };
+    }
+
+    pickDrawnActor(x, y) {
+      let hit = null;
+      let best = 42;
+      for (let i = this.drawnActorHits.length - 1; i >= 0; i--) {
+        const { a, ax, ay, bobY } = this.drawnActorHits[i];
+        if (!this.actorsMgr.actors.includes(a) || a.deployedInCombatId || (a.faction !== 'player' && !this.sim.isVisible(a.provId)
+            && !this.actorsMgr.actors.some((p) => p.faction === 'player' && (p.interceptTargetId === a.id || p.targetActorId === a.id)))) continue;
+        const distance = Math.min(Math.hypot(ax - x, ay + bobY - y), Math.hypot(ax - x, ay + 10 - y));
+        if (distance >= best) continue;
+        best = distance;
+        hit = a;
+      }
+      return hit;
     }
 
     render(nowSec, dtSec = 0.016) {
@@ -1886,27 +2021,20 @@ window.HedongRenderer = (() => {
       const animFrame = Math.floor(nowSec * 2) % 2;
       const actorPos = [];
       const posByActorId = new Map();
-      const provSlotCount = new Map();
+      this.drawnActorHits.length = 0;
       const selCorpsId = this.actorsMgr.selectedCorpsId
         || (this.actorsMgr.selectedCommanderId ? this.actorsMgr._resolveCorpsIdFromCmdOrId?.(this.actorsMgr.selectedCommanderId) : null);
       if (!isFounding) {
-        for (const a of this.actorsMgr.actors) {
-          if (a.deployedInCombatId) continue;
-          const beingChased = this.actorsMgr.actors.some((pa) => pa.faction === 'player' && (pa.interceptTargetId === a.id || pa.targetActorId === a.id));
-          if (a.faction !== 'player' && !this.sim.isVisible(a.provId) && !beingChased) continue;
-          const curP = this.sim.provById.get(a.provId);
-          if (!curP) continue;
-          let [ax, ay] = curP.centroid_px;
-          let nextP = null;
+        for (const pose of this._actorMapPoses()) {
+          const { a, next: nextP } = pose;
+          const displayed = this._actorDisplayPose(pose);
+          const { gait = 0, waypoint } = displayed;
+          const ax = displayed.x + displayed.ox;
+          const ay = displayed.y + displayed.oy;
           const aRel = this._getActorRelation(a);
           const isPlayerArmy = aRel === 'player' && a.role === 'player_army';
           const isMovingNow = Boolean(a.path && a.path.length > 0);
           if (isMovingNow) {
-            nextP = this.sim.provById.get(a.path[0]);
-            if (nextP) {
-              ax = ax + (nextP.centroid_px[0] - ax) * (a.stepProgress || 0);
-              ay = ay + (nextP.centroid_px[1] - ay) * (a.stepProgress || 0);
-            }
             if (!isPlayerArmy) {
               const showFullPath = (
                 a.id === this.actorsMgr.selectedActorId
@@ -1921,6 +2049,7 @@ window.HedongRenderer = (() => {
                 ctx.lineWidth = aRel === 'hostile' ? 2.0 : 1.6;
                 ctx.beginPath();
                 ctx.moveTo(ax, ay);
+                if (waypoint) ctx.lineTo(...waypoint);
                 for (const tid of a.path) {
                   const tp = this.sim.provById.get(tid);
                   if (tp && (a.faction === 'player' || this.sim.isExplored(tid))) {
@@ -1931,24 +2060,13 @@ window.HedongRenderer = (() => {
                 ctx.restore();
               }
               if (nextP) {
-                this._drawNextStepArrow(ax, ay, nextP.centroid_px[0], nextP.centroid_px[1], a);
+                const [nextX, nextY] = waypoint || nextP.centroid_px;
+                this._drawNextStepArrow(ax, ay, nextX, nextY, a);
               }
             }
           }
-          // 停靠或经过聚落核心格时错位 20–24px，防止兵牌（如 商 8）压盖村镇铭牌
-          const slotIdx = provSlotCount.get(a.provId) || 0;
-          provSlotCount.set(a.provId, slotIdx + 1);
-          const stAtProv = curP.settlement_id ? this.sim.settlementById.get(curP.settlement_id) : null;
-          const onSettleAnchor = Boolean(stAtProv && !stAtProv.is_reserved_slot && stAtProv.anchor_id === a.provId);
-          if (onSettleAnchor || curP.kind === 'tribe' || slotIdx > 0) {
-            const dx = (slotIdx % 2 === 0 ? 1 : -1) * (onSettleAnchor ? 22 : 18);
-            const dy = (a.role === 'caravan' || a.role === 'player_caravan')
-              ? -20 - Math.floor(slotIdx / 2) * 14
-              : (onSettleAnchor ? -18 : -10) - Math.floor(slotIdx / 2) * 14;
-            ax += dx;
-            ay += dy;
-          }
-          const entry = { a, ax, ay, rel: aRel };
+          const isMarching = isMovingNow || (displayed !== pose && this.actorMotion.get(a.id).t < 1);
+          const entry = { a, ax, ay, rel: aRel, waypoint, gait, isMarching };
           actorPos.push(entry);
           posByActorId.set(a.id, entry);
         }
@@ -1962,9 +2080,8 @@ window.HedongRenderer = (() => {
       const visualGroups = [];
       const stackGroupMap = new Map();
       for (const item of actorPos) {
-        const { a, rel } = item;
-        const isMoving = Boolean(a.path && a.path.length > 0 && this.sim.speed > 0);
-        const canStack = !isMoving && !['caravan', 'player_caravan', 'refugee', 'hunter_scout', 'town_scout'].includes(a.role);
+        const { a, rel, isMarching } = item;
+        const canStack = !isMarching && !['caravan', 'player_caravan', 'refugee', 'hunter_scout', 'town_scout'].includes(a.role);
         if (!canStack) {
           visualGroups.push({ primary: item, members: [item], totalHp: a.hp || 0 });
           continue;
@@ -1985,10 +2102,10 @@ window.HedongRenderer = (() => {
       }
 
       for (const grp of visualGroups) {
-        const { a, ax, ay, rel } = grp.primary;
-        const isMoving = Boolean(a.path && a.path.length > 0 && this.sim.speed > 0);
-        const bobY = isMoving ? -Math.abs(Math.sin((a.stepProgress || 0) * Math.PI * 2)) * 2.4 : 0;
-        const stateName = (a.path && a.path.length > 0 ? 'march_' : 'idle_') + animFrame;
+        const { a, ax, ay, rel, isMarching, gait } = grp.primary;
+        const bobY = isMarching ? -(Math.sin(gait * Math.PI) ** 2) * 1.6 : 0;
+        const stateName = isMarching ? 'march_' + Math.floor(gait) : 'idle_' + animFrame;
+        this.drawnActorHits.push({ a, ax, ay, bobY });
         const facKey = RELATION_SPRITE_VARIANT[rel] || 'neutral';
         const frame = this._getUnitSpriteFrame(a, facKey, stateName);
 
@@ -2598,12 +2715,7 @@ window.HedongRenderer = (() => {
               this.cb.onCombatClick?.(hitCombat);
               return;
             }
-            const hitActor = this.actorsMgr.actors.find((a) => {
-              if (a.deployedInCombatId) return false;
-              const ap = this.sim.provById.get(a.provId);
-              if (!ap) return false;
-              return Math.hypot(ap.centroid_px[0] - w.x, ap.centroid_px[1] - w.y) < 42;
-            });
+            const hitActor = this.pickDrawnActor(w.x, w.y);
             const prov = this.pickProvAtScreen(sx, sy);
             if (prov) this.selectedProvId = prov.id;
             this.cb.onLeftClick(prov, hitActor || null);
@@ -2617,12 +2729,7 @@ window.HedongRenderer = (() => {
           const sx = e.clientX - rect.left;
           const sy = e.clientY - rect.top;
           const w = this.screenToWorld(sx, sy);
-          const hitActor = this.actorsMgr.actors.find((a) => {
-            if (a.deployedInCombatId) return false;
-            const ap = this.sim.provById.get(a.provId);
-            if (!ap) return false;
-            return Math.hypot(ap.centroid_px[0] - w.x, ap.centroid_px[1] - w.y) < 42;
-          });
+          const hitActor = this.pickDrawnActor(w.x, w.y);
           const prov = this.pickProvAtScreen(sx, sy);
           if (prov) this.cb.onRightClick(prov, hitActor || null);
         }

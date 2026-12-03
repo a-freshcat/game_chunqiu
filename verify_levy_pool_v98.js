@@ -37,12 +37,14 @@ assert.equal(sim._computeTieredLevyPool(1200, 0.50), 420, '1200户T4常规应为
 assert.equal(sim._computeTieredLevyPool(5000, 0.50), 1370, '5000户大城常规应为1370人(27.4%)');
 assert.equal(sim._computeTieredLevyPool(10000, 0.50), 2620, '10000户大城常规应为2620人(26.2%)');
 assert.equal(sim._computeTieredLevyPool(20000, 0.50), 5000, '20000户国都常规应为5000人(25.0%)');
+assert.equal(sim._computeTieredLevyPool(50000, 0.50), 11600, '超过20000户后按现行征兵曲线继续增长');
 
 // 2. 常备巡防兵上限验收（2万户 1200人 6%）
 assert.equal(sim.getPatrolGuardCapForHouseholds(200), 30, '200户巡防上限应为30人');
 assert.equal(sim.getPatrolGuardCapForHouseholds(1200), 150, '1200户巡防上限应为150人');
 assert.equal(sim.getPatrolGuardCapForHouseholds(10000), 650, '10000户巡防上限应为650人');
 assert.equal(sim.getPatrolGuardCapForHouseholds(20000), 1200, '20000户巡防上限应为1200人(6%)');
+assert.equal(sim.getPatrolGuardCapForHouseholds(50000), 2850, '超过10000户后按现行巡防曲线继续增长');
 
 // 3. NPC 城防与征兵上限同步接入动员修正（洛邑不虚胖、曲沃压制翼城）
 const luoyi = sim.settlementById.get('cap_luoyi');

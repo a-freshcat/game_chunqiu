@@ -3304,7 +3304,13 @@ window.HedongHUD = (() => {
         const pill = $('nomad-tier-pill');
         pill.textContent = nt.label;
         pill.className = `nomad-tier-pill ${nc.nomadType === 'nomad_great' || nc.tier >= 3 ? 'great' : (nc.nomadType === 'nomad_tribe' || nc.tier === 2 ? 'tribe' : 'band')}`;
-        $('nomad-tier-desc').textContent = `${nc.cultureLabel ? nc.cultureLabel + ' · ' : ''}${nt.label} · 游骑约 ${nt.troops} 人 · ${nt.defText}`;
+        const patron = sim.nomadCamps.find((camp) => camp.id === nc.nomadPledgeId);
+        const court = sim.nomadCourt;
+        const disputes = court.holderId === nc.id && court.challengeUntilDay
+          ? ` · 争位余 ${Math.max(0, court.challengeUntilDay - sim.totalDays)} 日` : '';
+        const call = court.holderId === nc.id ? (court.lastCallYear === sim.year ? ' · 本年已举军令' : ' · 本年军令未用') : '';
+        $('nomad-tier-desc').textContent = nc.cleared ? nt.defText
+          : `${nc.cultureLabel ? nc.cultureLabel + ' · ' : ''}${nc.households} 户（待安置 ${nc.unsettledHouseholds}） · 控弦 ${nt.troops} 骑${patron ? ` · 服从${patron.name}` : ''}${disputes}${call}`;
 
         const isBand = nc.nomadType === 'nomad_band' || nc.tier === 1;
         const isGreat = nc.nomadType === 'nomad_great' || nc.tier >= 3;
@@ -4328,7 +4334,7 @@ window.HedongHUD = (() => {
           || !payload.events || typeof payload.events !== 'object'
         ) {
           sim.emitToast('读档失败：存档格式不完整或关键资粮字段损坏，已保留当前对局与倍速。');
-          refreshAll();
+          flushToast();
           return false;
         }
 
@@ -4336,19 +4342,19 @@ window.HedongHUD = (() => {
         const sandboxSim = new window.HedongSim.SimEngine(sim.config, sim.meta);
         if (!sandboxSim.importState(payload.sim)) {
           sim.emitToast('读档中止：存档数据校验未通过（资源或地块无效），当前对局未受任何影响。');
-          refreshAll();
+          flushToast();
           return false;
         }
         const sandboxActors = new window.HedongActors.ActorsManager(sandboxSim, null);
         if (!sandboxActors.importActorsState(payload.actors)) {
-          sim.emitToast('读档中止：算子清单或行军路径存在无效省格，当前对局未受任何影响。');
-          refreshAll();
+          sim.emitToast('读档中止：部队清单、行军路径或战斗记录无效，当前对局未受任何影响。');
+          flushToast();
           return false;
         }
         const sandboxEvents = new window.HedongEvents.EventEngine(sandboxSim, sandboxActors, null);
         if (!sandboxEvents.importState(payload.events)) {
           sim.emitToast('读档中止：事件卷宗结构校验失败，当前对局未受任何影响。');
-          refreshAll();
+          flushToast();
           return false;
         }
 
@@ -4380,6 +4386,7 @@ window.HedongHUD = (() => {
           companionAgent?.tick();
         }
 
+        renderer.resetActorMotion();
         dayAccumMs = 0;
         selectedFoundTileId = null;
         renderer.foundPreviewProvId = null;
@@ -4393,6 +4400,7 @@ window.HedongHUD = (() => {
         return true;
       } catch (_err) {
         if (backup) {
+          renderer.resetActorMotion();
           try {
             sim.importState(backup.sim);
             actorsMgr.importActorsState(backup.actors);
@@ -4404,7 +4412,8 @@ window.HedongHUD = (() => {
         sim.speed = prevSpeed;
         sim.lastNonZeroSpeed = prevLastNonZeroSpeed;
         sim.emitToast('读档异常中止：已原子回滚并完整保留当前对局与倍速。');
-        refreshAll();
+        if (backup) refreshAll();
+        else flushToast();
         return false;
       }
     }
@@ -5442,6 +5451,7 @@ window.HedongHUD = (() => {
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      document.removeEventListener?.('visibilitychange', resetActorMotionOnVisibilityChange);
       if (warJump) warJump.cancelled = true;
       sim.speed = 0;
       if (forecastAutoTimer) {
@@ -7145,6 +7155,7 @@ window.HedongHUD = (() => {
       ) {
         return { stopped: true, advanced: false, newCombatStarted: false, seasonSettled: false, floodStarted: false, builtTile: false };
       }
+      if (!opts.animateActorMotion && renderer.actorMotion.size) renderer.resetActorMotion();
       const dayStartMs = getPerfNow();
       actorsMgr.resetDailyPerf?.();
       sim.day += 1;
@@ -7475,27 +7486,40 @@ window.HedongHUD = (() => {
 
     let lastNow = performance.now();
 
+    function resetActorMotionOnVisibilityChange() {
+      renderer.resetActorMotion();
+      lastNow = performance.now();
+    }
+    document.addEventListener('visibilitychange', resetActorMotionOnVisibilityChange);
+
     function tick(now) {
       if (destroyed) return;
-      const dtMs = Math.min(80, Math.max(0, now - lastNow));
+      const elapsedMs = Math.max(0, now - lastNow);
+      const dtMs = Math.min(80, elapsedMs);
       lastNow = now;
       try {
-        renderer.render(now / 1000, dtMs / 1000);
+        if (elapsedMs > 250) renderer.resetActorMotion();
 
         if (!warJump && sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && ($('batch-transfer-modal')?.hidden !== false) && ($('vassal-action-confirm-modal')?.hidden !== false) && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
           const msPerDay = getMsPerDay(sim.speed);
           dayAccumMs += dtMs;
+          let remainingMs = dtMs;
           let advancedCount = 0;
           let stoppedByModal = false;
           while (dayAccumMs >= msPerDay) {
             dayAccumMs -= msPerDay;
-            const res = advanceOneDay();
+            const untilStep = Math.max(0, remainingMs - dayAccumMs);
+            renderer.advanceActorMotion(untilStep, msPerDay);
+            remainingMs -= untilStep;
+            const before = renderer.captureActorPoses();
+            const res = advanceOneDay({ animateActorMotion: true });
             if (res.advanced) {
               advancedCount += 1;
               if (!spectator) {
                 actorsMgr.syncPlayerReconTier(false);
                 eventEngine.popNextQueuedEvent();
               }
+              renderer.beginActorMotion(before);
             }
             if (res.stopped) {
               dayAccumMs = 0;
@@ -7503,6 +7527,7 @@ window.HedongHUD = (() => {
               break;
             }
           }
+          if (!stoppedByModal) renderer.advanceActorMotion(remainingMs, msPerDay);
           if (advancedCount > 0) {
             refreshAutoTick(now, advancedCount);
             if (stoppedByModal && sideDirty && !(uiPrefs.sideCollapsed || uiPrefs.sideHidden || uiPrefs.hudHidden)) {
@@ -7514,6 +7539,7 @@ window.HedongHUD = (() => {
         } else if (sideDirty && !(uiPrefs.sideCollapsed || uiPrefs.sideHidden || uiPrefs.hudHidden) && (now - lastSideRenderMs) >= SIDE_THROTTLE_MS) {
           flushActiveSidePanel(now, true);
         }
+        renderer.render(now / 1000, dtMs / 1000);
       } catch (err) {
         console.error('[HedongLoop]', err);
       } finally {
@@ -7577,6 +7603,7 @@ window.HedongHUD = (() => {
     };
 
     const reloadFixture = () => {
+      renderer.resetActorMotion();
       campaign.loadFixture();
       dayAccumMs = 0;
       const home = sim.settlementById.get(sim.playerSettlementId);
@@ -7589,6 +7616,7 @@ window.HedongHUD = (() => {
         companion: campaign.export(), ledger: ledger.export() };
       const endDay = sim.totalDays;
       const expected = JSON.stringify(ledger.view());
+      renderer.resetActorMotion();
       campaign.loadFixture();
       try {
         for (const step of snapshot.companion.replay) {
@@ -7648,6 +7676,7 @@ window.HedongHUD = (() => {
       warJump = token;
       sim.setSpeed(0);
       dayAccumMs = 0;
+      renderer.resetActorMotion();
       const cursor = lastJumpMilestone?.day === startDay ? lastJumpMilestone.id : ledger.milestoneSequence;
       let milestone = ledger.milestones.find((entry) => entry.id > cursor);
       let blocked = false;

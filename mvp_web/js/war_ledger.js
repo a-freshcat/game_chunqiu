@@ -88,6 +88,31 @@ window.HedongWar = (() => {
 
     find(id) { return this.wars.find((war) => war.id === id); }
 
+    openNomadExpedition(expedition, camp, target) {
+      const id = 'war_' + ++this.sequence;
+      const defender = target.site?.owner || target.unit?.faction || 'neutral';
+      const title = `${expedition.courtCall ? '王庭联军' : camp.name}攻${expedition.goal.name}`;
+      const war = { id, campaignKey: expedition.id, warKind: 'nomad_expedition', title,
+        attacker: 'di_tribes', modeTag: '部落远征', status: 'active', phase: 'march', started: this.sim.totalDays,
+        participants: { di_tribes: amounts(), [defender]: amounts() },
+        targets: [{ id: expedition.goal.id, name: expedition.goal.name, defender, state: 'pending' }], battles: [], talks: [] };
+      this.wars.unshift(war);
+      this.recordMilestone('declare', war);
+      return war;
+    }
+
+    closeNomadExpedition(warId, reason, victory) {
+      const war = this.find(warId);
+      if (!war || war.status !== 'active') return;
+      war.status = 'closed';
+      war.phase = 'settled';
+      war.ended = this.sim.totalDays;
+      war.targets[0].state = victory ? 'settled' : 'repelled';
+      war.targets[0].heldAtPeace = false;
+      war.talks.push({ day: war.ended, reason });
+      this.recordMilestone('conclude', war);
+    }
+
     openHistorical(options) {
       const { campaignKey } = options;
       if (this.wars.some((war) => war.campaignKey === campaignKey && !war.previousWarId)) return null;
@@ -295,12 +320,12 @@ window.HedongWar = (() => {
 
     knownHistoricalWars() {
       return this.wars.filter((war) => (war.campaignKey || (this.sim.spectatorMode && war.observationOnly)) && (war.participants.player || war.targets.some((target) =>
-        this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id))));
+        this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id)) || (war.warKind === 'nomad_expedition' && this.sim.spectatorMode)));
     }
 
     stepHistorical() {
       for (const war of this.wars.slice()) {
-        if (!war.campaignKey || war.status !== 'active') continue;
+        if (!war.campaignKey || war.status !== 'active' || war.warKind === 'nomad_expedition') continue;
         if (war.marchAfterDay > this.sim.totalDays) continue;
         const origin = this.sim.settlementById.get(war.originId);
         const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
@@ -584,7 +609,7 @@ window.HedongWar = (() => {
       const war = this.find(warId);
       const target = war?.targets.find((item) => item.id === targetId && item.state === 'pending');
       const s = target && this.historicalTarget(target);
-      if (!war?.campaignKey || war.status !== 'active' || !s || !this.sim.isExplored(s.anchor_id)
+      if (!war?.campaignKey || war.warKind === 'nomad_expedition' || war.status !== 'active' || !s || !this.sim.isExplored(s.anchor_id)
         || ![war.attacker, target.defender].includes(ally)) return { ok: false, message: '此战已无法加入。' };
       return this.actors.orderHistoricalSupport(war, s, ally === war.attacker, ally === war.attacker ? s : this.sim.settlementById.get(war.originId));
     }
@@ -606,6 +631,7 @@ window.HedongWar = (() => {
       const war = this.warForCombat(combat);
       if (!war) return null;
       let entry = war.battles.find((item) => item.id === combat.id);
+      const isNew = !entry;
       if (!entry) {
         entry = { id: combat.id, day: this.sim.totalDays, place: combat.prov?.name || '野战',
           target: combat.targetSettlement?.id || null, participants: [], losses: {}, result: '交锋中' };
@@ -619,6 +645,7 @@ window.HedongWar = (() => {
         if (!entry.participants.includes(side)) entry.participants.push(side);
         war.participants[side] ||= amounts();
       }
+      if (isNew) this.onBattleObserved?.(combat, entry.result);
       return { war, entry };
     }
 
@@ -676,6 +703,7 @@ window.HedongWar = (() => {
       if (!battle) return;
       battle.entry.result = { win: '击溃敌军', lose: '败退', mutual_wipe: '两败俱伤' }[outcome] || outcome;
       battle.entry.ended = this.sim.totalDays;
+      this.onBattleObserved?.(combat, battle.entry.result);
       if (outcome === 'win' && battle.entry.target) {
         const attackers = [...new Set((combat.playerUnits || []).map((u) => u.warFaction).filter(Boolean))];
         battle.entry.claimant = attackers.length === 1 ? attackers[0] : 'coalition';

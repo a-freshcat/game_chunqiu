@@ -376,6 +376,10 @@ window.HedongSim = (() => {
       this.pendingNpcRefugeeSpawns = [];
       this.pendingBanditRaids = [];
       this.pendingNomadRaids = [];
+      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0 };
+      this.nomadExpeditions = [];
+      this.npcNomadThreats = {};
+      this.nomadExpeditionSequence = 0;
       this.pendingBanditCampWithdrawals = [];
       this.pendingPioneerDispatches = [];
       this.migrationTelemetry = this._createDefaultMigrationTelemetry();
@@ -2494,6 +2498,7 @@ window.HedongSim = (() => {
       this.settlements = [...this._settlementTemplates.values()].map((tpl) => JSON.parse(JSON.stringify(tpl)));
       this.settlementById = new Map(this.settlements.map((s) => [s.id, s]));
       this.nomadCamps = [...this._nomadTemplates.values()].map((tpl) => JSON.parse(JSON.stringify(tpl)));
+      for (const camp of this.nomadCamps) this.ensureNomadStock(camp);
       this.fixedOfficialCorridors = null;
       this._randomizeNpcVillages();
       this._buildOfficialRoadNetwork();
@@ -2912,7 +2917,7 @@ window.HedongSim = (() => {
             if (nc.nomadType === 'nomad_band' || nc.tier === 1) {
               this.pushEvent(`【斥候探报】于北境丘陵探明游猎散户【散户 · ${nc.name}】（约 ${nc.troops} 骑，无城防，可易毛皮岩盐或驱逐招降）！`);
             } else if (nc.nomadType === 'nomad_great' || nc.tier >= 3) {
-              this.pushEvent(`【王庭警讯！】于极北荒原探明戎狄大部落【大部落 · ${nc.name}】（控弦 ${nc.troops} 骑，联车鹿角王庭，解邑悬赏共讨）！`);
+              this.pushEvent(`【部落警讯】探明【${nc.name}】（${this.getNomadTierInfo(nc).label}，控弦 ${nc.troops} 骑，可集结大队远征）。`);
             } else {
               this.pushEvent(`【斥候警讯】探明北境氏族部落【部落 · ${nc.name}】（精骑 ${nc.troops}，联车护营，可重金雇其南下袭扰敌手）！`);
             }
@@ -4209,7 +4214,7 @@ window.HedongSim = (() => {
       }
       const curHh = Math.max(0, Math.round(Number(s.households) || 0));
       const isBandit = s.kind === 'bandit' || s.hierarchy === 'bandit';
-      const remHh = (isBandit && !opts.force) ? 0 : Math.max(1, curHh);
+      const remHh = (isBandit && !opts.force) ? 0 : curHh;
       const oldName = s.name;
       const anchorId = s.anchor_id;
 
@@ -4261,10 +4266,9 @@ window.HedongSim = (() => {
         });
       }
       this.dirtyTerritory = true;
-      const rTxt = reason === 'flood'
-        ? '遭致命洪峰冲毁'
-        : (reason === 'merc_raid' ? '遭狄骑重掠残破' : '户籍跌破 5 户难维社稷');
-      this.pushEvent(`【乡聚解体流散！】${oldName}${rTxt}（不足 5 户），除籍化为空地！幸存 ${remHh} 户结成逃荒流民队奔寻生路！`);
+      const rTxt = reason === 'flood' ? '遭致命洪峰冲毁'
+        : (reason === 'merc_raid' || reason === 'nomad_raid' ? '遭狄骑重掠，残余民粮已难维持' : '户籍跌破 5 户难维社稷');
+      this.pushEvent(`【乡聚解体流散！】${oldName}${rTxt}，除籍化为空地。${remHh ? `余 ${remHh} 户结成流民队。` : '已无住户留在原地。'}`);
       return { dissolved: true, sourceId: s.id, sourceName: oldName, anchorId, households: remHh };
     }
 
@@ -7215,6 +7219,7 @@ window.HedongSim = (() => {
     _settleWorldSeason() {
       this._stepNomadsSeason();
       this._stepNpcEconomySeason();
+      this.stepNomadAllegiances();
       this._stepAiSuzerainDiplomacySeason();
       this.stepIndependentPolitiesExpansionSeason();
 
@@ -7714,14 +7719,13 @@ window.HedongSim = (() => {
         }
       }
 
-      const seasonProdMult = [0.95, 1.20, 0.85, 0.35][this.seasonIndex] ?? 0.85;
+      const seasonProdMult = [0.98, 1.21, 1.18, 0.74][this.seasonIndex] ?? 1;
       for (const nc of this.nomadCamps) {
         if (nc.cleared) continue;
         const st = this.ensureNomadStock(nc);
-        const troops = Math.max(8, Math.round(Number(nc.troops) || 20));
-        const grainNeed = Math.max(8, Math.round(troops * 0.75));
+        const grainNeed = this.getNomadGrainNeed(nc);
         const grainProd = Math.round(grainNeed * seasonProdMult * (hasDisaster ? 0.65 : 1.0));
-        const capG = nc.tier >= 3 ? 260 : (nc.tier === 2 ? 170 : 100);
+        const capG = Math.max(60, Math.ceil(grainNeed * 2.4));
         const rawGrainAfterCons = (st.grain || 0) - grainNeed;
         const effCapG = Math.max(capG, rawGrainAfterCons);
         st.grain = Math.max(0, Math.min(effCapG, rawGrainAfterCons + grainProd));
@@ -7733,14 +7737,7 @@ window.HedongSim = (() => {
         st.wealth = applyCappedNaturalProduction(Math.max(0, (st.wealth || 0) - wNeed), wProd, capW);
         st.salt = applyCappedNaturalProduction(Math.max(0, (st.salt || 0) - 2), 4, capS);
 
-        if ((nc.suppressedUntilDay || 0) <= (this.totalDays || 1) && st.grain >= grainNeed * 1.2) {
-          const baseCap = (nc.nomadType === 'nomad_great' || nc.tier >= 3)
-            ? 155
-            : ((nc.nomadType === 'nomad_band' || nc.tier === 1) ? 24 : 58);
-          if ((nc.troops || 0) < baseCap) {
-            nc.troops = Math.min(baseCap, (nc.troops || 0) + (nc.tier >= 3 ? 6 : 3));
-          }
-        }
+        this.settleNomadPopulation(nc, grainNeed, st);
       }
     }
 
@@ -12318,14 +12315,224 @@ window.HedongSim = (() => {
       return { ok: true, converted, stabCost: 15, prestigeNet: presNet };
     }
 
+    getNomadRegion(camp) {
+      if (camp.nomadRegion) return camp.nomadRegion;
+      if (camp.branch === 'quanrong') return 'hexi';
+      if (camp.id === 'camp_exp_gaoluo') return 'dongshan';
+      return 'north';
+    }
+
+    getNomadGrainNeed(camp) {
+      const households = camp.households ?? Math.ceil((camp.troops || 0) / 0.55);
+      return Math.max(8, Math.ceil(households * 0.18 + (camp.troops || 0) * 0.10));
+    }
+
+    getNomadHouseholdCap(camp) {
+      return [0, 110, 780, 3600][Math.max(1, Math.min(3, camp.tier || 1))];
+    }
+
+    receiveNomadHouseholds(camp, count) {
+      const added = Math.max(0, Math.floor(count));
+      if (camp.cleared || !added) return 0;
+      camp.households += added;
+      camp.unsettledHouseholds += added;
+      return added;
+    }
+
+    settleNomadPopulation(camp, grainNeed, stock) {
+      const season = this.seasonCount;
+      const hungry = stock.grain < grainNeed * 0.55;
+      camp.hungrySeasons = hungry ? camp.hungrySeasons + 1 : 0;
+      if (camp.hungrySeasons >= 2 && camp.households >= 7 && (season + camp.anchor_id) % 2 === 0) {
+        this.releaseNomadRefugees(camp, Math.max(2, Math.min(10, Math.floor(camp.households * 0.022))), '营寨缺粮');
+      }
+      if (stock.grain < grainNeed || this.totalDays < camp.suppressedUntilDay) return;
+      if (camp.unsettledHouseholds > 0) {
+        camp.unsettledHouseholds -= Math.min(camp.unsettledHouseholds, Math.max(1, Math.floor(camp.unsettledHouseholds / 3)));
+      }
+      if (stock.grain >= 1.2 * grainNeed && camp.households < this.getNomadHouseholdCap(camp)) {
+        camp.households += Math.min(camp.tier || 1, this.getNomadHouseholdCap(camp) - camp.households);
+      }
+      const recruitCap = Math.floor((camp.households - camp.unsettledHouseholds) * 0.55);
+      if (camp.troops < recruitCap) camp.troops = Math.min(recruitCap, camp.troops + (camp.tier >= 3 ? 10 : 5));
+      if (camp.tier < 3 && camp.households - camp.unsettledHouseholds >= (camp.tier === 1 ? 105 : 525)
+          && camp.troops >= (camp.tier === 1 ? 46 : 275)) {
+        this.promoteNomadCamp(camp);
+      }
+    }
+
+    releaseNomadRefugees(camp, count, reason, carryProvisions = false) {
+      const households = Math.min(camp.households, Math.max(0, Math.floor(count)));
+      if (!households) return 0;
+      camp.households -= households;
+      camp.unsettledHouseholds = Math.max(0, camp.unsettledHouseholds - households);
+      let provisions;
+      if (carryProvisions) {
+        const stock = this.ensureNomadStock(camp);
+        const grain = Math.min(stock.grain, Math.ceil(households * 2.4));
+        const wealth = Math.min(stock.wealth, households * 4);
+        stock.grain -= grain;
+        stock.wealth -= wealth;
+        provisions = { rations: grain * 10 / households, cash: wealth / households };
+      }
+      this.pendingNpcRefugeeSpawns.push({
+        provisions, nomadRegion: this.getNomadRegion(camp),
+        anchorId: camp.anchor_id, sourceCampId: camp.id, sourceName: camp.name, households, reason,
+      });
+      this.pushEvent(`【部落流民】${camp.name}因${reason}有 ${households} 户出走。`);
+      return households;
+    }
+
+    promoteNomadCamp(camp) {
+      if (camp.tier >= 3) return;
+      camp.tier += 1;
+      camp.nomadType = camp.tier === 3 ? 'nomad_great' : 'nomad_tribe';
+      camp.sprite_type = camp.tier === 3 ? 'nomad_t3_great' : 'nomad_t2_tribe';
+      this.pushEvent(`【部落壮大】${camp.name}升为${camp.tier === 3 ? '大部落' : '部落'}。`);
+    }
+
+    isNorthernPasture(tile) {
+      const northLimit = ['v9_true_geo', 'v92_zhou_hexi_r2'].includes(this.meta?.geoVersion) ? 76 : 34;
+      return Boolean(tile?.passable && tile.centroid_200?.[1] <= northLimit
+        && tile.kind !== 'wasteland' && tile.terrain !== 'mountain' && tile.terrain !== 'cliff');
+    }
+
+    isNomadPasture(tile, region, sourceCampId) {
+      if (region === 'north') return this.isNorthernPasture(tile);
+      const source = this.nomadCamps.find((camp) => camp.id === sourceCampId);
+      return Boolean(source && tile?.passable && tile.kind !== 'wasteland'
+        && tile.terrain !== 'mountain' && tile.terrain !== 'cliff'
+        && Math.hypot(tile.centroid_200[0] - source.pos_200[0], tile.centroid_200[1] - source.pos_200[1]) <= 14);
+    }
+
+    canFoundNomadCamp(tile, region = 'north', sourceCampId = null) {
+      if (!this.isNomadPasture(tile, region, sourceCampId) || tile.kind === 'tribe' || tile.isFloodedNow) return false;
+      const site = this.settlementById.get(tile.settlement_id);
+      return (!site || site.is_reserved_slot) && (tile.owner === 'unclaimed' || tile.owner === 'neutral')
+        && !this.nomadCamps.some((camp) => camp.anchor_id === tile.id && !camp.cleared);
+    }
+
+    foundRefugeeNomadCamp(tile, households, grain, region = 'north', sourceCampId = null) {
+      if (households < 5 || !this.canFoundNomadCamp(tile, region, sourceCampId)) return null;
+      const baseId = `camp_refugee_${tile.id}`;
+      let id = baseId;
+      for (let serial = 2; this.nomadCamps.some((camp) => camp.id === id); serial++) id = `${baseId}_${serial}`;
+      const camp = {
+        id, name: `${tile.name}小帐`, anchor_id: tile.id, pastureName: tile.name, nomadRegion: region,
+        pos_200: [...tile.centroid_200], pos_px: [...tile.centroid_px], orig_pos_200: [...tile.centroid_200],
+        tier: 1, nomadType: 'nomad_band', sprite_type: 'nomad_t1_band',
+        households, unsettledHouseholds: households, troops: 0, roam_radius_px: 120,
+        owner: 'di_tribes', initialHostile: true, discoveredByPlayer: this.isExplored(tile.id),
+      };
+      const stock = this.ensureNomadStock(camp);
+      stock.grain = Math.max(0, Math.round(grain));
+      stock.wealth = 0;
+      this.nomadCamps.push(camp);
+      tile.kind = 'tribe';
+      tile.owner = 'di_tribes';
+      tile.name = camp.name;
+      this.dirtyTerritory = true;
+      this.pushEvent(`【流民立帐】${households} 户流民在【${camp.name}】安营。`);
+      return camp;
+    }
+
+    getNomadInfluence(camp) {
+      return Math.max(0, camp.troops || 0) + (camp.stock?.grain || 0) * 0.35 + (camp.stock?.wealth || 0) * 0.45;
+    }
+
+    stepNomadAllegiances() {
+      const active = this.nomadCamps.filter((camp) => !camp.cleared && camp.households > 0);
+      const large = active.filter((camp) => camp.tier >= 3);
+      for (const camp of active) {
+        const north = this.getNomadRegion(camp) === 'north';
+        const options = large.filter((leader) => leader !== camp && this.getNomadRegion(leader) === this.getNomadRegion(camp)
+          && this.getNomadInfluence(leader) >= this.getNomadInfluence(camp) * (camp.tier >= 3 ? 1.55 : 1.2)
+          && (leader.id === camp.nomadPledgeId || (leader.suppressedUntilDay || 0) <= this.totalDays)
+          && Math.hypot(leader.pos_200[0] - camp.pos_200[0], leader.pos_200[1] - camp.pos_200[1]) <= (north ? 82 : 48));
+        const best = options.sort((a, b) => this.getNomadInfluence(b) - this.getNomadInfluence(a))[0];
+        const current = options.find((leader) => leader.id === camp.nomadPledgeId);
+        const leader = current && (!best || this.getNomadInfluence(best) < 1.2 * this.getNomadInfluence(current)) ? current : best;
+        if ((camp.nomadPledgeId || null) === (leader?.id || null)) {
+          camp.nomadPledgeOffer = null;
+          continue;
+        }
+        if (leader && camp.nomadPledgeOffer !== leader.id) {
+          camp.nomadPledgeOffer = leader.id;
+          continue;
+        }
+        const former = large.find((c) => c.id === camp.nomadPledgeId);
+        camp.nomadPledgeId = leader?.id || null;
+        camp.nomadPledgeOffer = null;
+        if (leader) this.pushEvent(`【部落归附】${camp.name}服从【${leader.name}】。`);
+        else if (former) this.pushEvent(`【部落离盟】${camp.name}不再服从【${former.name}】。`);
+      }
+      this.stepNomadCourt();
+    }
+
+    getNomadCourtStanding(candidate) {
+      const north = this.nomadCamps.filter((camp) => this.getNomadRegion(camp) === 'north'
+        && !camp.cleared && camp.households > 0);
+      const active = new Map(north.map((camp) => [camp.id, camp]));
+      const loyal = north.filter((camp) => {
+        const visited = new Set();
+        for (let current = camp; current && !visited.has(current.id); current = active.get(current.nomadPledgeId)) {
+          if (current === candidate) return true;
+          visited.add(current.id);
+        }
+        return false;
+      });
+      const seats = north.filter((camp) => camp.tier >= 2);
+      const accepted = loyal.filter((camp) => camp.tier >= 2);
+      const available = (camps) => camps.reduce((sum, camp) => sum + Math.max(0, Math.floor((camp.troops || 0) * 0.8)), 0);
+      const totalMen = available(north);
+      const loyalMen = available(loyal);
+      const resisters = north.filter((camp) => camp.tier >= 3 && !loyal.includes(camp));
+      return { loyal, accepted: accepted.length, seats: seats.length, loyalMen, totalMen, resisters,
+        eligible: Boolean(candidate && north.includes(candidate) && candidate.tier >= 3 && accepted.length >= 2
+          && accepted.length * 2 > seats.length && loyalMen * 2 > totalMen && resisters.length === 0) };
+    }
+
+    stepNomadCourt() {
+      const court = this.nomadCourt;
+      const holder = this.nomadCamps.find((camp) => camp.id === court.holderId && !camp.cleared && camp.households > 0);
+      if (court.holderId && !holder) {
+        court.holderId = null;
+        court.challengeUntilDay = 0;
+        this.pushEvent('【北地王庭空缺】旧王庭已失去本营。');
+      }
+      if (holder) {
+        const standing = this.getNomadCourtStanding(holder);
+        if (!standing.resisters.length && standing.eligible) {
+          if (court.challengeUntilDay) this.pushEvent(`【北地争位平息】${holder.name}重新取得各部服从。`);
+          court.challengeUntilDay = 0;
+        } else if (!court.challengeUntilDay) {
+          court.challengeUntilDay = this.totalDays + this.daysPerSeason * 2;
+          this.pushEvent(`【北地王庭受挑战】${holder.name}失去各部服从，须在 ${this.daysPerSeason * 2} 日内平息争位。`);
+        } else if (this.totalDays >= court.challengeUntilDay) {
+          court.holderId = null;
+          court.challengeUntilDay = 0;
+          this.pushEvent(`【北地王庭空缺】${holder.name}逾期未能平息争位。`);
+        }
+      }
+      if (!court.holderId) {
+        const next = this.nomadCamps.find((camp) => camp.tier >= 3 && this.getNomadCourtStanding(camp).eligible);
+        if (next) {
+          court.holderId = next.id;
+          this.pushEvent(`【北地称庭】${next.name}获北地主要部落承认，各大部落皆已服从。`);
+        }
+      }
+    }
+
     getNomadTierInfo(nc) {
       if (!nc) return { label: '未知营', prefix: '', defText: '不明', troops: 20 };
       if (nc.cleared) return { label: '已清剿', prefix: '', defText: '营寨已散', troops: 0 };
       if (nc.nomadType === 'nomad_band' || nc.tier === 1) {
-        return { prefix: '散户 · ', label: '戎狄散户（游牧小帐）', defText: '无城防（逐水草每 2 季小迁）', troops: nc.troops || 20 };
+        return { prefix: '散户 · ', label: '戎狄散户（游牧小帐）', defText: '无城防（逐水草每 2 季小迁）', troops: nc.troops ?? 20 };
       }
       if (nc.nomadType === 'nomad_great' || nc.tier >= 3) {
-        return { prefix: '大部落 · ', label: '戎狄大部落（王庭金帐）', defText: '联车鹿角高防（120-200 联军 · 解邑悬赏大敌）', troops: nc.troops || 150 };
+        const court = this.nomadCourt.holderId === nc.id;
+        const title = court ? (this.nomadCourt.challengeUntilDay ? '北地王庭（争位中）' : '北地王庭') : '戎狄大部落';
+        return { prefix: court ? '王庭 · ' : '大部落 · ', label: title, defText: '鹿角护营，可集结大队远征', troops: nc.troops || 0 };
       }
       return { prefix: '部落 · ', label: '戎狄部落（氏族营地）', defText: '联车护营（中等防务 · 可重金雇佣）', troops: nc.troops || 58 };
     }
@@ -12372,30 +12579,16 @@ window.HedongSim = (() => {
           nc.anchor_id = picked.id;
           nc.pos_200 = [...picked.centroid_200];
           nc.pos_px = [...picked.centroid_px];
-          nc.troops = Math.min(25, Math.max(15, (nc.troops || 18) + (nc.subjugateCooldownSeasons === 0 ? 1 : 0)));
           if (this.isExplored(picked.id)) {
             this.pushEvent(`【${western ? '大荔逐牧' : '北境游牧'}】散户【${nc.name}】随牧草转徙至【${picked.name}】（约 ${nc.troops} 骑）。`);
           }
-        }
-      }
-      // 第 25 年「游猎大潮」前由最强部落兼并壮大晋升为大部落王庭
-      if (this.year === 25 && this.seasonIndex === 0) {
-        const strongTribe = this.nomadCamps.find((c) => c.nomadType === 'nomad_tribe');
-        if (strongTribe) {
-          strongTribe.nomadType = 'nomad_great';
-          strongTribe.tier = 3;
-          strongTribe.sprite_type = 'nomad_t3_great';
-          strongTribe.troops = Math.max(145, (strongTribe.troops || 60) + 85);
-          strongTribe.roam_radius_px = 172;
-          this.pushEvent(`【北原游猎潮前兆】北境部落【${strongTribe.name}】并吞诸散帐，筑大部落王庭（控弦 ${strongTribe.troops} 骑）！`);
         }
       }
     }
 
     evaluateNomadEconomy(nc) {
       const st = this.ensureNomadStock(nc);
-      const troops = Math.max(8, Math.round(Number(nc?.troops) || 20));
-      const grainNeed = Math.max(8, Math.round(troops * 0.75));
+      const grainNeed = this.getNomadGrainNeed(nc);
       const wealthTarget = (nc?.tier || 2) >= 3
         ? 130
         : ((nc?.nomadType === 'nomad_band' || nc?.tier === 1) ? 55 : 95);
@@ -12405,10 +12598,10 @@ window.HedongSim = (() => {
       let raidChance = 0;
       if (grainRatio >= 2.2 && (st?.wealth || 0) >= wealthTarget) {
         state = 'abundant';
-        raidChance = 0;
+        raidChance = isAutumn ? 0.22 : 0;
       } else if (grainRatio >= 1.2) {
         state = 'stable';
-        raidChance = isAutumn ? 0.14 : 0;
+        raidChance = isAutumn ? 0.36 : 0;
       } else if (grainRatio >= 0.55) {
         state = 'strained';
         raidChance = isAutumn ? 0.55 : 0.25;
@@ -12436,21 +12629,22 @@ window.HedongSim = (() => {
 
     stepNomadRaidChecks(activeNomadRaiderCampIds = null, activeNomadRaiderCount = 0) {
       if (this.phase !== 'playing' || this.floodActive) return [];
-      if (activeNomadRaiderCount >= 5) return [];
+      if (activeNomadRaiderCount >= 10) return [];
       const nowDay = this.totalDays || 1;
       const isAutumnCheckDay = this.seasonIndex === 2 && (this.day === 5 || this.day === 30 || this.day === 55);
       const isPeriodicCheck = (nowDay % 15) === 0;
       if (!isAutumnCheckDay && !isPeriodicCheck) return [];
 
-      const busyCamps = activeNomadRaiderCampIds instanceof Set ? activeNomadRaiderCampIds : new Set();
+      const busyCamps = activeNomadRaiderCampIds || new Map();
       this.pendingNomadRaids = this.pendingNomadRaids || [];
       const queued = [];
       let activeTotal = activeNomadRaiderCount;
       for (const nc of this.nomadCamps || []) {
-        if (activeTotal >= 5) break;
-        if (!nc || (nc.troops || 0) < 8) continue;
+        if (activeTotal >= 10) break;
+        if (!nc || nc.cleared || (nc.troops || 0) < 8) continue;
         if (nc.initialHostile === false) continue;
-        if (busyCamps.has(nc.id) || this.pendingNomadRaids.some((r) => r.campId === nc.id)) continue;
+        const active = busyCamps instanceof Map ? (busyCamps.get(nc.id) || 0) : Number(busyCamps.has(nc.id));
+        if (active >= (nc.tier >= 3 ? 3 : 1) || this.pendingNomadRaids.some((r) => r.campId === nc.id)) continue;
         if ((nc.suppressedUntilDay || 0) > nowDay || (nc.raidCooldownUntilDay || 0) > nowDay) continue;
 
         const econ = this.evaluateNomadEconomy(nc);
@@ -12462,7 +12656,7 @@ window.HedongSim = (() => {
         const men = isSmallBand
           ? Math.min(nc.troops || 10, 12)
           : ((nc.tier || 2) >= 3
-              ? Math.max(18, Math.min(34, Math.round((nc.troops || 88) * 0.28)))
+              ? Math.max(18, Math.min(44, Math.round((nc.troops || 88) * 0.08)))
               : Math.max(12, Math.min(24, Math.round((nc.troops || 30) * 0.55))));
         const raidObj = {
           campId: nc.id,
@@ -12475,7 +12669,7 @@ window.HedongSim = (() => {
         };
         this.pendingNomadRaids.push(raidObj);
         queued.push(raidObj);
-        nc.raidCooldownUntilDay = nowDay + (econ.state === 'desperate' ? 30 : 65);
+        nc.raidCooldownUntilDay = nowDay + (nc.tier >= 3 ? 20 : (econ.state === 'desperate' ? 30 : 65));
         activeTotal += 1;
       }
       return queued;
@@ -12566,13 +12760,13 @@ window.HedongSim = (() => {
     claimNomadGreatBounty(campIdx) {
       const nc = this.nomadCamps[campIdx];
       if (!nc || (nc.nomadType !== 'nomad_great' && nc.tier < 3)) {
-        return { ok: false, msg: '仅极北「戎狄大部落王庭」挂有解邑悬赏讨狄令。' };
+        return { ok: false, msg: '仅戎狄大部落挂有解邑悬赏讨狄令。' };
       }
       if (nc.bountyClaimed) {
         return { ok: false, msg: `本季/本轮已向【${nc.name}】揭榜讨狄。` };
       }
       if (this.resources.grain < 30 || this.prestige < 20) {
-        return { ok: false, msg: '揭榜讨伐王庭需备 30 粮犒师且威望 ≥ 20。' };
+        return { ok: false, msg: '揭榜讨伐大部落需备 30 粮犒师且威望 ≥ 20。' };
       }
       this.resources.grain -= 30;
       nc.bountyClaimed = true;
@@ -12680,6 +12874,9 @@ window.HedongSim = (() => {
 
     ensureNomadStock(nc) {
       if (!nc) return null;
+      nc.households ??= Math.ceil((nc.troops || 0) / 0.55);
+      nc.unsettledHouseholds ??= 0;
+      nc.hungrySeasons ??= 0;
       if (nc.raidCooldownUntilDay === undefined) nc.raidCooldownUntilDay = 0;
       if (nc.suppressedUntilDay === undefined) nc.suppressedUntilDay = 0;
       if (nc.raidCount === undefined) nc.raidCount = 0;
@@ -12697,6 +12894,7 @@ window.HedongSim = (() => {
       } else {
         nc.stock = { grain: 60, salt: 30, wealth: 110, wood: 24, copper: 22 };
       }
+      nc.stock.grain = Math.max(nc.stock.grain, Math.ceil(this.getNomadGrainNeed(nc) * 1.25));
       return nc.stock;
     }
 
@@ -13114,6 +13312,10 @@ window.HedongSim = (() => {
         pendingNpcRefugeeSpawns: JSON.parse(JSON.stringify(this.pendingNpcRefugeeSpawns || [])),
         pendingBanditRaids: JSON.parse(JSON.stringify(this.pendingBanditRaids || [])),
         pendingNomadRaids: JSON.parse(JSON.stringify(this.pendingNomadRaids || [])),
+        nomadCourt: { ...this.nomadCourt },
+        nomadExpeditions: JSON.parse(JSON.stringify(this.nomadExpeditions)),
+        npcNomadThreats: JSON.parse(JSON.stringify(this.npcNomadThreats)),
+        nomadExpeditionSequence: this.nomadExpeditionSequence,
         pendingBanditCampWithdrawals: [...(this.pendingBanditCampWithdrawals || [])],
         pendingPioneerDispatches: JSON.parse(JSON.stringify(this.pendingPioneerDispatches || [])),
         migrationTelemetry: JSON.parse(JSON.stringify(this.migrationTelemetry || this._createDefaultMigrationTelemetry())),
@@ -13270,6 +13472,7 @@ window.HedongSim = (() => {
           stability: this.getNpcStability(s),
           moneyRecruitSeason: s.moneyRecruitSeason ?? null,
           lastNpcWarSeason: s.lastNpcWarSeason ?? null,
+          nomadRaidCooldownUntilDay: s.nomadRaidCooldownUntilDay || 0,
           taxRate: s.taxRate ?? null,
           suzerainEntityUid: s.suzerainEntityUid || null,
           vassalManager: s.vassalManager || 'ext',
@@ -13319,6 +13522,16 @@ window.HedongSim = (() => {
           raidCooldownUntilDay: c.raidCooldownUntilDay || 0,
           suppressedUntilDay: c.suppressedUntilDay || 0,
           raidCount: c.raidCount || 0,
+          households: c.households,
+          nomadRegion: c.nomadRegion || null, pastureName: c.pastureName || null,
+          unsettledHouseholds: c.unsettledHouseholds,
+          hungrySeasons: c.hungrySeasons,
+          nomadPledgeId: c.nomadPledgeId || null,
+          nomadPledgeOffer: c.nomadPledgeOffer || null,
+          lastMusterDay: c.lastMusterDay ?? null,
+          lastExpeditionTargetId: c.lastExpeditionTargetId || null,
+          cleared: Boolean(c.cleared),
+          initialHostile: c.initialHostile,
           ...(c.branch === 'quanrong' ? {
             branch: c.branch, cultureLabel: c.cultureLabel, cleared: Boolean(c.cleared),
             initialHostile: c.initialHostile, royalRaidBuffUntilDay: c.royalRaidBuffUntilDay || 0,
@@ -13515,6 +13728,11 @@ window.HedongSim = (() => {
       this.pendingNpcRefugeeSpawns = Array.isArray(saved.pendingNpcRefugeeSpawns) ? JSON.parse(JSON.stringify(saved.pendingNpcRefugeeSpawns)) : [];
       this.pendingBanditRaids = Array.isArray(saved.pendingBanditRaids) ? JSON.parse(JSON.stringify(saved.pendingBanditRaids)) : [];
       this.pendingNomadRaids = Array.isArray(saved.pendingNomadRaids) ? JSON.parse(JSON.stringify(saved.pendingNomadRaids)) : [];
+      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0, ...saved.nomadCourt };
+      this.npcNomadThreats = saved.npcNomadThreats && typeof saved.npcNomadThreats === 'object'
+        ? JSON.parse(JSON.stringify(saved.npcNomadThreats)) : {};
+      this.nomadExpeditions = Array.isArray(saved.nomadExpeditions) ? JSON.parse(JSON.stringify(saved.nomadExpeditions)) : [];
+      this.nomadExpeditionSequence = Number(saved.nomadExpeditionSequence) || 0;
       this.pendingBanditCampWithdrawals = Array.isArray(saved.pendingBanditCampWithdrawals) ? [...saved.pendingBanditCampWithdrawals] : [];
       this.pendingPioneerDispatches = Array.isArray(saved.pendingPioneerDispatches) ? JSON.parse(JSON.stringify(saved.pendingPioneerDispatches)) : [];
       this.migrationTelemetry = saved.migrationTelemetry && typeof saved.migrationTelemetry === 'object'
@@ -13875,6 +14093,7 @@ window.HedongSim = (() => {
           stability: this.getNpcStability(st),
           moneyRecruitSeason: Number.isInteger(st.moneyRecruitSeason) ? st.moneyRecruitSeason : null,
           lastNpcWarSeason: Number.isInteger(st.lastNpcWarSeason) ? st.lastNpcWarSeason : null,
+          nomadRaidCooldownUntilDay: Number(st.nomadRaidCooldownUntilDay) || 0,
           taxRate: Number.isFinite(st.taxRate) ? st.taxRate : null,
           suzerainEntityUid: st.suzerainEntityUid || null,
           formerSuzerainId: st.formerSuzerainId || null,
@@ -14049,6 +14268,8 @@ window.HedongSim = (() => {
             if (typeof ncs.discoveredByPlayer === 'boolean') {
               target.discoveredByPlayer = ncs.discoveredByPlayer;
             }
+          } else if (!isLegacyGeoMigration && String(ncs.id).startsWith('camp_refugee_') && this.provById.get(ncs.anchor_id)?.passable) {
+            this.nomadCamps.push({ ...JSON.parse(JSON.stringify(ncs)), owner: 'di_tribes' });
           }
         }
       }
@@ -14062,9 +14283,11 @@ window.HedongSim = (() => {
           nc.pos_px = [...np.centroid_px];
           nc.orig_pos_200 = [...np.centroid_200];
           nc.orig_pos_px = [...np.centroid_px];
-          np.kind = 'tribe';
-          np.owner = 'di_tribes';
-          np.name = nc.name;
+          if (!nc.cleared) {
+            np.kind = 'tribe';
+            np.owner = 'di_tribes';
+            np.name = nc.name;
+          }
         }
         nc.raidCooldownUntilDay = Number(nc.raidCooldownUntilDay) || 0;
         nc.suppressedUntilDay = Number(nc.suppressedUntilDay) || 0;

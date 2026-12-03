@@ -4,18 +4,21 @@
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| `node test-regression.js` | 基本检查。覆盖历史战役、侧栏、附庸战事、宣称冷却、城镇驻防和小地图斥候规则。 |
+| `node test-regression.js` | 日常快测。覆盖移动动画、附庸战事、宣称冷却、驻防、斥候、游牧兵额、掠令目标、援军与坏档。 |
 | `node test-regression.js list` | 显示功能标签及对应脚本和用例。 |
 | `node test-regression.js patrol saves` | 组合运行巡卫和存档回归。重合的脚本与用例只执行一次。 |
 | `node test-regression.js recon archery` | 运行斥候规则、相关人口逻辑和弓箭固定场景。 |
 | `node test-regression.js recon-world archery-balance` | 运行实地图斥候探索和完整的 32 种子弓箭战斗矩阵。 |
-| `node test-regression.js desktop performance` | 分别执行桌面存档和洪峰性能，两项均独立运行。 |
-| `node test-regression.js full` | 运行根目录全部 `verify_*.js`。桌面和洪峰性能安排在其他任务之后单独执行。 |
+| `node test-regression.js nomad` | 运行王庭会师与攻城、部落迁徙、被掳户口和诸侯讨伐的完整场景。 |
+| `node test-regression.js migration` | 运行流民结匪、救济、营寨生命周期和定居短场景。 |
+| `node test-regression.js migration-long` | 运行多种子的 12 年观战和沙盘遥测。 |
+| `node test-regression.js browser desktop performance` | 依次验证真实浏览器按键、桌面自检及跨重启存档、洪峰性能。 |
+| `node test-regression.js full` | 发版全验。运行根目录 `verify_*.js` 与 `verify_*.cjs`，包括历史战役、长局、浏览器及桌面。 |
 
 默认用两个独立 Node.js 进程跑普通任务。可用 `--jobs=1` 顺序复查。入口显示每个任务的耗时，任一任务失败时继续执行剩余任务，最终返回非零退出码并展示失败日志。
 
-日常执行基本检查及受改动影响的功能组。涉及仿真、战斗等共享逻辑的变更可以组合多个组。实地图探索和弓箭矩阵在相应机制调整时运行，也包含在发布前的完整回归中。
+日常执行快测及受改动影响的功能组。历史战役完整流程仍可用 `warfare` 或 `saves` 单独运行。浏览器检查需要具有内置 `WebSocket` 的 Node.js 22 或更新版本、可本地启动的桌面端，以及 Chrome 或 Edge。自定义浏览器路径可设置 `HEDONG_CHROME_PATH`。地图专项读取开发工程的 `output_v9` 与 `base_hedong_v6`，历史战役读取验收存档 `saves/acceptance_658bce_yuban.json`。
 
 仍可单独运行原脚本。部分综合脚本支持重复指定 `--case`，例如 `node verify_v71.js --case=town-patrol --case=patrol-in-combat`。需要查看完整弓箭数据时运行 `node verify_v91_archer_skirmish.js --case=matrix --json`。
 
-新增脚本沿用 `verify_*.js` 命名即可进入完整回归。修改已有规则时，优先在 `regression/catalog.js` 标注的功能组内增加用例。洪峰性能应在机器空闲时单独观察数值，沿用现有 80 毫秒门槛。
+新增脚本沿用 `verify_*.js` 或 `verify_*.cjs` 命名即可进入完整回归。修改已有规则时，优先在 `regression/catalog.js` 标注的功能组内增加用例。合并测试时保留独有断言，并同步修改功能组。七日落草及中途读档由 `verify_v90_roaming_bandits.js` 保留，救济复位、洪水停计和撤营各走原有独立场景。征兵及巡防人数曲线由 `verify_levy_pool_v98.js` 统一检查。洪峰性能应在机器空闲时单独观察数值，沿用现有 80 毫秒门槛。

@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { spawn } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 const assert = require('assert');
 const { loadHeadlessHud } = require('./regression/headless');
 const { selectCases } = require('./regression/cases');
@@ -64,9 +64,12 @@ function testReq1MajorCityAndTownSiege() {
   assert.strictEqual(resEnsQ.ok, true, 'town_quwo enslave mode closes cleanly');
   assert.strictEqual(q2.is_reserved_slot, true, 'destroyed town_quwo releases tiles cleanly');
 
-  // Attack cap_jieyi with chariot patrol in defense zone -> 50 watch + chariot patrol >= 72, unit_chariot_town, fortMult=1.45
+  // The city watch combines with the chariot patrol's current strength.
   const jieyiChariot = actorsMgr.actors.find((a) => a.id === 'ai_jieyi_chariot');
-  if (jieyiChariot) { jieyiChariot.provId = jieyi.anchor_id; jieyiChariot.path = []; }
+  assert.ok(jieyiChariot && jieyiChariot.hp > 0, 'Jieyi has a live chariot patrol');
+  const chariotHp = jieyiChariot.hp;
+  jieyiChariot.provId = jieyi.anchor_id;
+  jieyiChariot.path = [];
   const armyJ = actorsMgr.actors.find((a) => a.role === 'player_army') || actorsMgr.mobilizeMilitia(jieyi.anchor_id, 45, false);
   armyJ.provId = jieyi.anchor_id;
   armyJ.hp = 45;
@@ -74,7 +77,8 @@ function testReq1MajorCityAndTownSiege() {
   assert.strictEqual(atkJieyi.ok, true, 'attackVillage(cap_jieyi) succeeds');
   assert.strictEqual(sim.diplomacy.jieyi, 'hostile', 'jieyi turns hostile immediately');
   assert.strictEqual(actorsMgr.combat?.enemyUnits?.[0]?.contributeHp, 50, 'T5+ Jieyi base watch contributeHp = 50');
-  assert.ok(actorsMgr.combat && actorsMgr.combat.enemy.hp >= 72, `T5+ Jieyi combined garrison hp=${actorsMgr.combat?.enemy?.hp} >= 72`);
+  assert.equal(actorsMgr.combat.enemyUnits.find((unit) => unit.id === jieyiChariot.id)?.contributeHp, chariotHp);
+  assert.ok(actorsMgr.combat.enemy.hp >= 50 + chariotHp, 'Jieyi counts the watch and the actual chariot patrol');
   assert.strictEqual(actorsMgr.combat.enemy.unitKey, 'unit_chariot_town', 'Jieyi spawns chariot guard unit_chariot_town');
   assert.strictEqual(actorsMgr.combat.enemy.fortMult, 1.45, 'Jieyi fortMult = 1.45');
 
@@ -178,6 +182,11 @@ async function testReq2DesktopDiskPersistenceAcrossPortChange() {
   let p1 = null;
   let p2 = null;
   try {
+    const selfTest = execFileSync(exePath, ['--self-test', '--saves-dir=' + tmpSaves], {
+      cwd: ROOT, windowsHide: true, timeout: 30000, encoding: 'utf8',
+    });
+    assert.match(selfTest, /\[PASS\].*Embedded Server, Assets & Disk Storage API/);
+    console.log(selfTest.trim());
     const payloadStr = JSON.stringify({
       sim: { year: 12, totalDays: 390, resources: { grain: 888, salt: 66, wealth: 222, wood: 180 } },
       label: '跨进程不同端口实测存档',

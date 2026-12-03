@@ -19,6 +19,16 @@ function observer(seed) {
   return HedongHUD.createGameController('farm', 'easy', 'spectator');
 }
 
+async function findWarStop(game, matches, days) {
+  const deadline = game.sim.totalDays + days;
+  for (let attempt = 0; attempt < 100 && game.sim.totalDays < deadline; attempt++) {
+    const stop = await game.jumpToNextWarEvent({ maxDays: deadline - game.sim.totalDays });
+    if (matches(stop, game.ledger.find(stop.warId))) return stop;
+    if (!stop.stoppedBy) break;
+  }
+  assert.fail('Expected war milestone was not reached.');
+}
+
 async function checkObserver() {
   const game = observer(9701);
   const { sim, ledger, eventEngine, actorsMgr } = game;
@@ -41,12 +51,12 @@ async function checkObserver() {
   document.getElementById('btn-spectator-jump').onclick();
   assert.equal((await request).cancelled, true);
   assert.equal(sim.speed, 0);
-  const mobilization = await game.jumpToNextWarEvent();
+  const mobilization = await findWarStop(game, (stop, war) => stop.stoppedBy === 'mobilize' && war?.title === '曲沃伐翼', 1800);
   assert.equal(mobilization.stoppedBy, 'mobilize');
   const raid = ledger.find(mobilization.warId);
   assert.equal(raid.title, '曲沃伐翼');
   assert.equal(mobilization.endDay, raid.started);
-  const conclusion = await game.jumpToNextWarEvent({ maxDays: 220 });
+  const conclusion = await findWarStop(game, (stop) => stop.stoppedBy === 'conclude' && stop.warId === raid.id, 220);
   assert.equal(conclusion.stoppedBy, 'conclude');
   assert.equal(conclusion.endDay, raid.ended);
   assert.equal(game.saveSlot('1', true), true);

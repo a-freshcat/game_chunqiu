@@ -14,7 +14,14 @@ function selectCases(cases, args = process.argv.slice(2)) {
 
 function runCases(cases, args) {
   const selected = selectCases(cases, args);
-  for (const [, run] of selected) run();
+  for (const [name, run] of selected) {
+    try {
+      run();
+    } catch (error) {
+      console.error('Failed case: ' + name);
+      throw error;
+    }
+  }
   return selected.length;
 }
 

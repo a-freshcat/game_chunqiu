@@ -46,21 +46,9 @@ function createWorld(opts = {}) {
   return { sim, actors, events, ledger, ps };
 }
 
-// 1. Patrol guard & levy pool curves + clamping + +12/-8 equilibrium bonus
+// 1. Patrol recruitment clamping and equilibrium (the curves are covered in verify_levy_pool_v98.js)
 {
   const { sim, actors, ps } = createWorld({ tier: 4, households: 200 });
-  assert.equal(sim.getPatrolGuardCapForHouseholds(200), 30);
-  assert.equal(sim.getPatrolGuardCapForHouseholds(1200), 150);
-  assert.equal(sim.getPatrolGuardCapForHouseholds(10000), 500);
-  assert.equal(sim.getPatrolGuardCapForHouseholds(20000), 875);
-  assert.equal(sim.getPatrolGuardCapForHouseholds(50000), 2000);
-
-  assert.equal(sim._computeTieredLevyPool(200, 0.5), 100);
-  assert.equal(sim._computeTieredLevyPool(1200, 0.5), 450);
-  assert.equal(sim._computeTieredLevyPool(10000, 0.5), 1550);
-  assert.equal(sim._computeTieredLevyPool(20000, 0.5), 2550);
-  assert.equal(sim._computeTieredLevyPool(50000, 0.5), 5250);
-
   assert.equal(sim.getPatrolRadiusForSettlement({ tier: 4 }), 14);
   assert.equal(sim.getPatrolRadiusForSettlement({ tier: 5 }), 20);
   assert.equal(sim.getPatrolRadiusForSettlement({ tier: 6 }), 25);
@@ -76,7 +64,7 @@ function createWorld(opts = {}) {
   sim.labor.patrol = 80;
   sim.reconcileHouseholdsAndLabor();
   assert.equal(sim.labor.patrol, 30, 'reconcile clamps over-cap patrol');
-  console.log('[PASS] 1. Patrol cap (30/150/500/875/2000), levy pool (100/450/1550/2550/5250), radius & +12/-8 equilibrium');
+  console.log('[PASS] 1. Patrol recruitment clamping, tier radius and equilibrium');
 }
 
 // 2. Single-city patrol marches along official roads, avoids foreign towns, reveals fog (vision=4)

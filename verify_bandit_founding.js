@@ -39,6 +39,12 @@ function createWorld(ctx, route = 'bandit', diff = 'easy') {
 }
 
 (function run() {
+  // This fixture checks the distribution of generated candidates as well as the founding rules.
+  let seed = 9703;
+  Math.random = () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 2 ** 32;
+  };
   const ctx = loadEnv();
 
   // 1. Bandit campaign enters founding & clears v_zhongzuo to empty reserved slot

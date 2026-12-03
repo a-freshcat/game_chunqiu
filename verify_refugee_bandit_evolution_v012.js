@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { runCases } = require('./regression/cases');
 
 const ROOT = path.join(__dirname, 'mvp_web');
 
@@ -163,30 +164,12 @@ function test1_YiRefugeesMergeAidAndPioneers() {
 }
 
 // ============================================================================
-// Test 2: 断粮 7 日落草、单靠索赎扎临时营地、持续养活升固定匪寨、断供撤营与存读档一致
+// Test 2: 单靠索赎扎临时营地、持续养活升固定匪寨、断供撤营与存读档一致
 // ============================================================================
 function test2_BanditTempCampPromotionWithdrawalAndSave() {
-  console.log('--- Test 2: 断粮落草、单靠索赎扎临时营地、升固定匪寨、断供撤营与存读档 ---');
-  // 2a. 保留连续断粮 7 日结匪条件
-  {
-    const { sim, actors } = loadEnv(9721);
-    const main = foundMain(sim);
-    closeAllShelters(sim);
-    const spareTile = [...sim.provById.values()].find((p) => p.passable && p.id !== main.anchor_id && !p.settlement_id);
-    const bandRef = actors.spawnNpcCrisisRefugee({ anchorId: spareTile.id, sourceId: main.id, households: 5, provisions: { rations: 1, cash: 0 } });
-    // Day 1 consumes ration -> 0, distressDays=1; Days 2..6 -> distressDays=6 (no bandit yet); Day 7 -> distressDays=7 -> bandit!
-    for (let d = 0; d < 6; d++) {
-      sim.totalDays += 1;
-      actors.stepDay();
-    }
-    assert.equal(actors.actors.some((a) => a.role === 'roaming_bandit'), false, '断粮第 6 日不得提前结匪');
-    assert.equal(bandRef.refugeeDistressDays, 6);
-    sim.totalDays += 1;
-    actors.stepDay();
-    assert.equal(actors.actors.some((a) => a.role === 'roaming_bandit'), true, '连续断粮满 7 日且凑足 5 户应结成游匪');
-  }
-
-  // 2b. 单靠索赎（successfulRaids === 0）扎临时营地 -> 持续养活升为固定匪寨 -> 跨存读档一致
+  console.log('--- Test 2: 单靠索赎扎临时营地、升固定匪寨、断供撤营与存读档 ---');
+  // 七日落草与读档后续算已由 verify_v90_roaming_bandits.js 验证。
+  // 单靠索赎（successfulRaids === 0）扎营、升固定匪寨并跨存读档核对。
   {
     const { sim, actors } = loadEnv(9722);
     const main = foundMain(sim);
@@ -385,7 +368,9 @@ function test3_SandboxAndSpectatorTelemetry() {
   console.log('PASS Test 3');
 }
 
-test1_YiRefugeesMergeAidAndPioneers();
-test2_BanditTempCampPromotionWithdrawalAndSave();
-test3_SandboxAndSpectatorTelemetry();
-console.log('ALL SEC 13-14 REFUGEE & BANDIT EVOLUTION TESTS PASSED!');
+runCases({
+  'refugee-settlement': test1_YiRefugeesMergeAidAndPioneers,
+  'camp-lifecycle': test2_BanditTempCampPromotionWithdrawalAndSave,
+  'long-run': test3_SandboxAndSpectatorTelemetry,
+});
+console.log('PASS refugee and bandit cases');
