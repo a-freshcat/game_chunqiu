@@ -321,8 +321,8 @@ eventEngine.stepChronologicalEvents();
 assert.strictEqual(eventEngine.chronicleState.HIST_679_QUWO_UNIFIES_JIN.status, 'recorded');
 assert.strictEqual(eventEngine.chronicleState.HIST_679_QUWO_UNIFIES_JIN.firedCount, 1);
 
-// Load saves/acceptance_658bce_yuban.json -> resolve HIST_658_BORROW_PATH_1 -> step Y76 -> HIST_655_BORROW_PATH_2
-const save658 = JSON.parse(fs.readFileSync(path.join(ROOT, 'saves', 'acceptance_658bce_yuban.json'), 'utf8'));
+// Load the 658 BCE fixture, then resolve the two borrowing-passage events.
+const save658 = JSON.parse(fs.readFileSync(path.join(ROOT, 'test-fixtures', 'acceptance_658bce_yuban.json'), 'utf8'));
 const sim658 = new SimEngine(global.BALANCE_CONFIG_V5, meta);
 const act658 = new ActorsManager(sim658, null);
 const ev658 = new EventEngine(sim658, act658, null);

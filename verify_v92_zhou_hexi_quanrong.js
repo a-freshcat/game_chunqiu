@@ -358,7 +358,7 @@ const campIds = ['camp_rong_weinan', 'camp_rong_luochuan', 'camp_rong_dali'];
   assert.equal(migrated.sim.zhouFavor, 43, '北洛水更正前的 V9.2 存档可延续周室好感');
   assert.equal(new Set(migrated.sim.settlements.map((s) => s.id)).size, migrated.sim.settlements.length);
   assert.equal(migrated.sim.nomadCamps.length, 11);
-  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'saves', 'acceptance_658bce_yuban.json'), 'utf8'));
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'test-fixtures', 'acceptance_658bce_yuban.json'), 'utf8'));
   assert.ok(migrated.sim.importState(fixture.sim));
   assert.ok(migrated.actors.importActorsState(fixture.actors));
   assert.ok(migrated.events.importState(fixture.events));
