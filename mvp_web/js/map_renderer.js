@@ -1829,87 +1829,115 @@ window.HedongRenderer = (() => {
       }
     }
 
+    _outpostMapPosition(op) {
+      const p = this.sim.provById.get(op.anchor_id);
+      const center = op.pos_px || p?.centroid_px;
+      if (!center) return null;
+      const village = this.sim.settlementById.get(p?.settlement_id);
+      if (!village || village.is_reserved_slot || village.anchor_id !== op.anchor_id) return center;
+      const [x, y] = village.pos_px;
+      return [x + (village.tier >= 3 ? 55 : 42), y - 24];
+    }
+
+    _outpostMarker(op) {
+      const pos = this._outpostMapPosition(op);
+      if (!pos) return null;
+      const tag = op.name + '（' + (op.garrisonMen || 0) + '戍）';
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.font = '600 11px "Noto Serif SC", serif';
+      const width = ctx.measureText(tag).width + 12;
+      ctx.restore();
+      return { x: pos[0], y: pos[1], width, tag };
+    }
+
+    pickFrontierOutpost(x, y) {
+      if (this.sim.phase === 'founding') return null;
+      return (this.sim.frontierOutposts || []).find((op) => {
+        if (!this.sim.isExplored(op.anchor_id)) return false;
+        const marker = this._outpostMarker(op);
+        if (!marker) return false;
+        const dy = y - marker.y;
+        const dx = Math.abs(x - marker.x);
+        return (dx <= 21 && dy >= -29 && dy <= 10)
+          || (dx <= marker.width / 2 && dy >= -49 && dy <= -33);
+      }) || null;
+    }
+
     _drawFrontierOutposts(nowSec) {
       if (this.sim.phase === 'founding') return;
-      const outposts = this.sim.frontierOutposts || [];
-      if (outposts.length === 0) return;
       const ctx = this.ctx;
-      const pulse = 0.55 + 0.25 * Math.sin(nowSec * 3.0);
-      for (const op of outposts) {
-        if (!op || !op.anchor_id || !this.sim.isExplored(op.anchor_id)) continue;
-        const px = Array.isArray(op.pos_px) ? op.pos_px : this.sim.provById.get(op.anchor_id)?.centroid_px;
-        if (!px) continue;
-        const [x, y] = px;
-        const isPlayer = op.owner === 'player';
+      const pulse = 0.65 + 0.16 * Math.sin(nowSec * 3);
+      for (const op of this.sim.frontierOutposts || []) {
+        if (!this.sim.isExplored(op.anchor_id)) continue;
+        const center = op.pos_px || this.sim.provById.get(op.anchor_id)?.centroid_px;
+        const marker = this._outpostMarker(op);
+        if (!marker || !center) continue;
+        const { x, y, tag, width } = marker;
+        const color = op.owner === 'player' ? '#82bb8b' : '#c99a55';
+        ctx.save();
+        ctx.globalAlpha = pulse;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.arc(center[0], center[1], 52, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
 
         ctx.save();
-        // 警戒拦截圈
-        ctx.setLineDash([5, 5]);
-        ctx.strokeStyle = isPlayer
-          ? `rgba(79, 211, 139, ${0.42 * pulse + 0.2})`
-          : `rgba(217, 164, 82, ${0.35 * pulse + 0.15})`;
-        ctx.lineWidth = 1.6;
+        ctx.translate(x, y);
+        ctx.fillStyle = 'rgba(31, 26, 18, 0.43)';
         ctx.beginPath();
-        ctx.arc(x, y, 52, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // 专属前哨戍堡建模（夯土台基 + 石木望楼 + 城垛 + 烽旗）
-        ctx.fillStyle = 'rgba(20, 18, 14, 0.45)';
-        ctx.beginPath();
-        ctx.ellipse(x, y + 10, 17, 7, 0, 0, Math.PI * 2);
+        ctx.ellipse(2, 6, 22, 7, 0, 0, Math.PI * 2);
         ctx.fill();
-
-        // 夯土基座
-        ctx.fillStyle = '#7e6a50';
-        ctx.strokeStyle = '#2b2218';
-        ctx.lineWidth = 1.4;
+        const face = (points, fill) => {
+          ctx.beginPath();
+          ctx.moveTo(...points[0]);
+          for (const point of points.slice(1)) ctx.lineTo(...point);
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.stroke();
+        };
+        ctx.strokeStyle = '#36291c';
+        ctx.lineWidth = 1.15;
+        ctx.lineJoin = 'round';
+        face([[-20, 0], [-9, -7], [20, -4], [10, 6]], '#a59166');
+        face([[-20, -5], [-9, -11], [20, -8], [10, 0], [-20, -2]], '#c5ae7d');
+        face([[-20, -5], [10, 0], [10, 8], [-20, 3]], '#998158');
+        face([[10, 0], [20, -8], [20, 0], [10, 8]], '#776143');
+        face([[-7, -17], [6, -16], [6, -3], [-7, -5]], '#755237');
+        face([[6, -16], [13, -21], [13, -8], [6, -3]], '#53402b');
+        face([[-10, -16], [-4, -24], [8, -23], [9, -14]], '#79513a');
+        face([[-4, -24], [4, -28], [16, -21], [9, -14], [8, -23]], '#a77552');
+        ctx.strokeStyle = '#ccae7d';
         ctx.beginPath();
-        ctx.moveTo(x - 14, y + 8);
-        ctx.lineTo(x - 11, y - 4);
-        ctx.lineTo(x + 11, y - 4);
-        ctx.lineTo(x + 14, y + 8);
-        ctx.closePath();
-        ctx.fill();
+        ctx.moveTo(-6, -14);
+        ctx.lineTo(-6, -6);
+        ctx.moveTo(4, -13);
+        ctx.lineTo(4, -4);
         ctx.stroke();
-
-        // 望楼主体与女墙垛口
-        ctx.fillStyle = isPlayer ? '#4c7a62' : '#8a6b44';
-        ctx.fillRect(x - 8, y - 16, 16, 13);
-        ctx.strokeRect(x - 8, y - 16, 16, 13);
-        ctx.fillStyle = '#c8b48e';
-        for (const dx of [-8, -2, 4]) {
-          ctx.fillRect(x + dx, y - 19, 4, 3);
-        }
-
-        // 旗杆与迎风旌旗
-        ctx.strokeStyle = '#e8d8b0';
-        ctx.lineWidth = 1.5;
+        ctx.fillStyle = '#382a1e';
+        ctx.fillRect(-3, -14, 5, 3);
+        face([[-10, 5], [-10, 0], [-7, -2], [-4, 1], [-4, 6]], '#503727');
+        ctx.strokeStyle = '#e3d0a3';
         ctx.beginPath();
-        ctx.moveTo(x + 2, y - 19);
-        ctx.lineTo(x + 2, y - 31);
+        ctx.moveTo(12, -15);
+        ctx.lineTo(12, -31);
         ctx.stroke();
-        ctx.fillStyle = isPlayer ? '#4fd38b' : '#e0a94c';
-        ctx.beginPath();
-        ctx.moveTo(x + 2, y - 31);
-        ctx.lineTo(x + 13, y - 27);
-        ctx.lineTo(x + 2, y - 23);
-        ctx.closePath();
-        ctx.fill();
+        ctx.fillStyle = color;
+        ctx.fillRect(12, -31, 9, 4);
 
-        // 名称与驻军牌
-        const tag = `${op.name} (${op.garrisonMen || 0}戍)`;
+        ctx.fillStyle = 'rgba(38, 31, 21, 0.91)';
+        ctx.fillRect(-width / 2, -49, width, 16);
+        ctx.strokeStyle = color;
+        ctx.strokeRect(-width / 2, -49, width, 16);
+        ctx.fillStyle = '#f0dfbd';
         ctx.font = '600 11px "Noto Serif SC", serif';
-        const tw = ctx.measureText(tag).width + 10;
-        ctx.fillStyle = 'rgba(18, 22, 18, 0.82)';
-        ctx.fillRect(x - tw / 2, y + 13, tw, 16);
-        ctx.strokeStyle = isPlayer ? '#4fd38b' : '#d9a452';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(x - tw / 2, y + 13, tw, 16);
-        ctx.fillStyle = isPlayer ? '#baf7d5' : '#f5ddb0';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(tag, x, y + 21);
+        ctx.fillText(tag, 0, -41);
         ctx.restore();
       }
     }
@@ -2862,6 +2890,12 @@ window.HedongRenderer = (() => {
               return;
             }
             const hitActor = this.pickDrawnActor(w.x, w.y);
+            const hitOutpost = this.pickFrontierOutpost(w.x, w.y);
+            if (hitOutpost) {
+              this.selectedProvId = hitOutpost.anchor_id;
+              this.cb.onLeftClick(this.sim.provById.get(hitOutpost.anchor_id), null, hitOutpost);
+              return;
+            }
             const prov = this.pickProvAtScreen(sx, sy);
             if (prov) this.selectedProvId = prov.id;
             this.cb.onLeftClick(prov, hitActor || null);
@@ -2877,7 +2911,10 @@ window.HedongRenderer = (() => {
           const w = this.screenToWorld(sx, sy);
           const hitActor = this.pickDrawnActor(w.x, w.y);
           const prov = this.pickProvAtScreen(sx, sy);
-          if (prov) this.cb.onRightClick(prov, hitActor || null);
+          const hitOutpost = this.pickFrontierOutpost(w.x, w.y);
+          if (hitOutpost || prov) {
+            this.cb.onRightClick(hitOutpost ? this.sim.provById.get(hitOutpost.anchor_id) : prov, hitActor || null, hitOutpost);
+          }
         }
       });
 

@@ -4,25 +4,15 @@
  */
 'use strict';
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-
-global.window = {};
-for (const file of [
-  'data/balance_config_v5.js',
-  'data/provinces_v5_meta.js',
-  'data/events_v5_108.js',
+const { loadHeadlessHud, loadGameScripts } = require('./regression/headless');
+loadHeadlessHud();
+loadGameScripts([
   'data/companion_start.js',
-  'js/sim_engine.js',
-  'js/actors_combat.js',
-  'js/events_engine.js',
   'js/war_ledger.js',
   'js/companion_campaign.js',
   'js/companion_agent.js',
-]) {
-  vm.runInThisContext(fs.readFileSync(path.join(__dirname, 'mvp_web', file), 'utf8'), { filename: file });
-}
+  'js/companion_panel.js',
+]);
 
 function createBridgeMockTransport() {
   const store = { state: null, command: null, receipt: null };
@@ -177,6 +167,26 @@ function createBridgeMockTransport() {
     assert.deepEqual(camp2.state.bridge.consumedTurns, [1, 2, 3, 4, 5]);
     assert.equal(camp2.state.personaCard.name, '艾豆客宗');
     assert.deepEqual(camp2.getDiplomaticStatus().tags.map((t) => t.text), ['盟友']);
+
+    // 10. Re-entering through the HUD swaps the running agent and restores the bridge panel.
+    localStorage.setItem('hedong_v5_sandbox_companion_save_1', JSON.stringify({
+      ...saved, events: events.exportState(), warLedger: ledger.export(),
+    }));
+    const rejoined = window.HedongHUD.createGameController('farm', 'easy', 'sandbox_companion', { controlMode: 'api' });
+    try {
+      assert.equal(rejoined.campaign.state.controlMode, 'api');
+      assert.equal(Boolean(rejoined.companionAgent.isExternalBridge), false);
+      document.getElementById('companion-panel').hidden = false;
+      assert.equal(rejoined.loadSlot('1'), true);
+      assert.equal(rejoined.campaign.state.controlMode, 'bridge');
+      assert.equal(rejoined.campaign.state.bridge.sessionId, sid);
+      assert.equal(rejoined.companionAgent.isExternalBridge, true);
+      assert.equal(document.getElementById('companion-bridge-box').hidden, false);
+      assert.equal(document.getElementById('companion-api-settings').hidden, true);
+    } finally {
+      rejoined.destroy();
+      localStorage.removeItem('hedong_v5_sandbox_companion_save_1');
+    }
 
     console.log('[PASS] verify_external_bridge: session/turn dedup, invalid-candidate re-choice, pause/resume, neutral chat, formal alliance, management & save/load all passed!');
   } finally {

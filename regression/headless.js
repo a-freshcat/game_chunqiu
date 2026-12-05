@@ -62,6 +62,7 @@ function createDomAndStorage() {
     getAttribute: () => null,
     appendChild: noop,
     append: noop,
+    replaceChildren: noop,
     addEventListener: noop,
     querySelectorAll: () => [],
     querySelector: () => null,

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.4dev2 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.4.1 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -34,7 +34,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.4dev2 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.4.1 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -1430,6 +1430,13 @@
                   </details>
                 </div>
 
+                <div class="bridge-action-card" id="outpost-inspect-card" hidden>
+                  <div class="sub-title"><span>卫戍</span><b id="outpost-inspect-garrison"></b></div>
+                  <p class="hint-text" id="outpost-inspect-owner"></p>
+                  <button class="npc-btn warn" id="btn-attack-outpost" type="button" hidden>⚔ 攻拔此卫戍</button>
+                  <p class="hint-text" id="outpost-assault-hint" hidden></p>
+                </div>
+
                 <!-- NPC 攻伐与会盟征讨 -->
                 <details class="sub-block" id="campaign-order-wrap" hidden>
                   <summary class="sub-title"><span id="campaign-order-title">会盟征讨</span></summary>
@@ -1499,6 +1506,11 @@
                   <select id="bridge-crossing-select" aria-label="选择对岸" hidden></select>
                   <button class="policy-btn" id="btn-build-bridge" type="button">架设临时浮桥</button>
                   <p class="hint-text" id="bridge-action-hint">提示：施工期间部队须驻守本岸；若对岸有敌军驻守，建造进度立即重置归零。</p>
+                  <div class="exp-action-row">
+                    <button class="policy-btn" id="btn-capture-bridge" type="button" hidden>夺桥</button>
+                    <button class="danger-btn" id="btn-demolish-bridge" type="button" hidden>拆桥</button>
+                  </div>
+                  <p class="hint-text" id="bridge-operation-status" hidden></p>
                 </div>
 
                 <!-- 算子与斥候专差 -->

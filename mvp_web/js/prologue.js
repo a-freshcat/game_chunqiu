@@ -123,6 +123,7 @@
             savedAtMs,
             route: sim.route || 'farm',
             difficulty: sim.difficulty || 'easy',
+            controlMode: p?.companion?.controlMode === 'bridge' ? 'bridge' : 'api',
             mainName: mode === 'spectator' ? '河东全图' : ps?.name || '河东宗社',
             grain: Math.round(sim.resources.grain ?? 0),
             prestige: Math.round(sim.prestige ?? 0),
@@ -190,6 +191,7 @@
         let hasData = false;
         let route = 'farm';
         let difficulty = 'easy';
+        let controlMode = 'api';
         try {
           const raw = store?.getItem?.(saveKeyFor(g.mode, sl.key));
           if (raw) {
@@ -198,6 +200,7 @@
               hasData = true;
               route = p.sim.route || 'farm';
               difficulty = p.sim.difficulty || 'easy';
+              controlMode = p?.companion?.controlMode === 'bridge' ? 'bridge' : 'api';
               const sName = '春夏秋冬'[p.sim.seasonIndex || 0] || '春';
               const dt = formatSavedTime(p.sim.savedAt);
               const ps = p.sim.playerSettlementId
@@ -213,7 +216,7 @@
           <div class="save-slot-row">
             <div class="save-slot-info"><b>${sl.name}</b><small>${metaText}</small></div>
             <div class="save-slot-btns">
-              <button type="button" data-title-load-mode="${g.mode}" data-title-load-slot="${sl.key}" data-title-load-route="${route}" data-title-load-diff="${difficulty}" ${hasData ? '' : 'disabled'}>读取</button>
+              <button type="button" data-title-load-mode="${g.mode}" data-title-load-slot="${sl.key}" data-title-load-route="${route}" data-title-load-diff="${difficulty}" data-title-load-control-mode="${controlMode}" ${hasData ? '' : 'disabled'}>读取</button>
             </div>
           </div>
         `);
@@ -231,7 +234,10 @@
           btn.dataset.titleLoadRoute || 'farm',
           btn.dataset.titleLoadDiff || 'easy',
           btn.dataset.titleLoadMode || 'solo',
-          { loadSlotKey: btn.dataset.titleLoadSlot }
+          {
+            loadSlotKey: btn.dataset.titleLoadSlot,
+            controlMode: btn.dataset.titleLoadControlMode || 'api',
+          }
         );
       });
     });
@@ -680,7 +686,10 @@
     const latest = saves[0];
     if (!latest) return;
     getSharedAudio()?.play?.('click');
-    enterSandbox(latest.route || 'farm', latest.difficulty || 'easy', latest.mode || 'solo', { loadSlotKey: latest.slotKey });
+    enterSandbox(latest.route || 'farm', latest.difficulty || 'easy', latest.mode || 'solo', {
+      loadSlotKey: latest.slotKey,
+      controlMode: latest.controlMode || 'api',
+    });
   });
   el('btn-title-load')?.addEventListener('click', openLoadDialog);
   el('btn-title-new')?.addEventListener('click', () => {

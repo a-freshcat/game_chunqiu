@@ -471,6 +471,7 @@ window.HedongSim = (() => {
       this.casualtyFifths = 0;
       this.patrolGuardState = { unlocked: false, hp: 0, mode: 'patrol', inDefenseZone: false, inSiegeZone: false, liveDefenseHp: 0 };
       this.frontierOutposts = [];
+      this.outpostsInitialized = false;
       this.customPatrolWaypoints = [];
       this.patrolBaseOutpostId = null;
       this.caravanHomeOutpostId = null;
@@ -903,7 +904,7 @@ window.HedongSim = (() => {
         this.pushEvent(`【奉命册封】遣使奉表洛邑，受周天子锡命。以${check.capital.name}为都，立${this.getPlayerStateName()}。属邑忠心 +10，和平招安中立及庇护村威望门槛 −10，名位威望底盘 +80。`);
       }
       this.dirtyTerritory = true;
-      if (!royal) this.pushEvent(`【称国建号】立${check.capital.name}为都，建号${this.getPlayerStateName()}。外姓附庸名额 +2，庇护配额至少 6 村，名位威望底盘 +50。`);
+      if (!royal) this.pushEvent(`【称国建号】立${check.capital.name}为都，建号${this.getPlayerStateName()}。外姓附庸名额 +2，名位威望底盘 +50。`);
       return { ok: true, playerState: { ...this.playerState }, msg: `【${this.getPlayerStateName()}】立国。` };
     }
 
@@ -911,16 +912,79 @@ window.HedongSim = (() => {
       return this.settlements.filter((s) => this.isPlayerNominal(s));
     }
 
-    getNominalProtectionCap() {
-      if (this.playerState.founded || this.getPlayerSeats(5).length) return 6;
-      return this.getPlayerSeats().length ? 3 : 0;
+    getProtectionSponsorKey(seat) {
+      if (!seat || seat.is_reserved_slot || seat.kind === 'bandit' || seat.subType === 'nominal') return null;
+      if (seat.isVassal || seat.subType === 'vassal' || (seat.suzerainSettlementId && !seat.isKinBranch)) return `seat:${seat.id}`;
+      return this.getPolityKeyForSettlement(seat) || `seat:${seat.id}`;
+    }
+
+    getNominalProtector(site) {
+      if (!site || site.is_reserved_slot || site.subType !== 'nominal') return null;
+      const seat = this.settlementById.get(site.protectorId);
+      if (!seat || (site.nominalProtectorUid && site.nominalProtectorUid !== seat.entityUid)) return null;
+      const key = this.getProtectionSponsorKey(seat);
+      if (site.nominalProtectorKey && site.nominalProtectorKey !== key) return null;
+      return key ? { seat, key } : null;
+    }
+
+    getNominalProtectionUsage(key = 'player') {
+      return this.settlements.filter((s) => this.getNominalProtector(s)?.key === key).length;
+    }
+
+    getNominalProtectionCap(key = 'player') {
+      const seats = this.settlements.filter((s) => s.tier >= 4 && this.getProtectionSponsorKey(s) === key);
+      const highest = Math.max(0, ...seats.map((s) => s.tier));
+      if (highest < 4) return 0;
+      const base = highest >= 6 ? 12 : highest === 5 ? 6 : 3;
+      return base + Math.min(3, seats.length - 1);
+    }
+
+    _assignNominalProtection(site, seat) {
+      const key = this.getProtectionSponsorKey(seat);
+      if (!key || this.getNominalProtectionUsage(key) >= this.getNominalProtectionCap(key)) return false;
+      Object.assign(site, {
+        protectorId: seat.id, nominalProtectorUid: seat.entityUid, nominalProtectorKey: key,
+        suzerainId: key === 'player' ? 'player' : null,
+        affiliation: key === 'player' ? 'nominal' : seat.owner,
+        subType: 'nominal', nominalProtectionRequest: null,
+      });
+      this.dirtyTerritory = true;
+      return true;
+    }
+
+    stepVillageProtectionRequests() {
+      if (this.phase !== 'playing') return;
+      const seats = this.settlements.filter((s) => s.tier >= 4 && !s.crisisState && this.getProtectionSponsorKey(s));
+      const approached = new Set();
+      for (const site of this.settlements) {
+        if (!this.isDiplomaticNpc(site) || site.owner !== 'neutral' || site.subType !== 'neutral'
+          || site.protectorId || site.suzerainId || site.suzerainSettlementId || site.tier > 3) continue;
+        if ((site.nominalProtectionRequest?.untilSeason ?? -1) > this.seasonCount) continue;
+        site.nominalProtectionRequest = null;
+        const within = this.bfsGraphDist([site.anchor_id], true, 14);
+        const eligible = seats.filter((s) => within.has(s.anchor_id));
+        const options = eligible.map((s) => ({ s, key: this.getProtectionSponsorKey(s) }))
+          .filter(({ s, key }) => !approached.has(key) && this.getNominalProtectionUsage(key) < this.getNominalProtectionCap(key)
+            && (key === 'player' ? site.discoveredByPlayer && this.canGrantNominalProtection(site).ok : this.getSettlementMaxArmyCap(s) >= 24))
+          .sort((a, b) => within.get(a.s.anchor_id) - within.get(b.s.anchor_id)
+            || this.getSettlementMaxArmyCap(b.s) - this.getSettlementMaxArmyCap(a.s));
+        const best = options[0];
+        if (!best) continue;
+        approached.add(best.key);
+        if (best.key === 'player') {
+          site.nominalProtectionRequest = { untilSeason: this.seasonCount + 2, seatId: best.s.id };
+          if (site.discoveredByPlayer) this.pushEvent(`【村落求庇】${site.name}向${best.s.name}请求名义庇护。`);
+        } else if (this._assignNominalProtection(site, best.s) && site.discoveredByPlayer) {
+          this.pushEvent(`【村落求庇】${site.name}请求庇护，${best.s.name}已经应允。`);
+        }
+      }
     }
 
     canGrantNominalProtection(settlement) {
       const s = this.settlementById.get(typeof settlement === 'string' ? settlement : settlement?.id);
-      const seats = this.getPlayerSeats();
+      const seats = this.getPlayerSeats().filter((seat) => this.getProtectionSponsorKey(seat) === 'player');
       const cap = this.getNominalProtectionCap();
-      const used = this.getPlayerNominalProtections().length;
+      const used = this.getNominalProtectionUsage();
       const view = { cap, used, settlement: s };
       if (this.phase !== 'playing' || !seats.length) return { ...view, ok: false, msg: '须拥有 T4 或以上城镇。' };
       if (!this.isDiplomaticNpc(s) || s.owner !== 'neutral' || s.subType !== 'neutral' || s.tier > 3 ||
@@ -939,11 +1003,7 @@ window.HedongSim = (() => {
       const check = this.canGrantNominalProtection(settlement);
       if (!check.ok) return check;
       const s = check.settlement;
-      s.suzerainId = 'player';
-      s.protectorId = check.seat.id;
-      s.affiliation = 'nominal';
-      s.subType = 'nominal';
-      this.dirtyTerritory = true;
+      this._assignNominalProtection(s, check.seat);
       this.pushEvent(`【名义庇护】${check.seat.name}受理${s.name}的庇护（${check.used + 1}/${check.cap}），和平归附威望门槛 -15。`);
       return { ...check, msg: `已庇护${s.name}。` };
     }
@@ -953,6 +1013,8 @@ window.HedongSim = (() => {
       if (!this.isPlayerNominal(s)) return { ok: false, msg: '该邑暂无我方庇护。' };
       s.suzerainId = null;
       s.protectorId = null;
+      delete s.nominalProtectorUid;
+      delete s.nominalProtectorKey;
       s.affiliation = 'neutral';
       s.subType = 'neutral';
       this.pendingProtectedAttackState = this.pendingProtectedAttackState.filter((notice) => notice.villageId !== s.id);
@@ -1712,6 +1774,7 @@ window.HedongSim = (() => {
 
     _initFrontierOutposts() {
       this.frontierOutposts = [];
+      this.outpostsInitialized = true;
       const specs = [
         { id: 'outpost_jieyi_east', homeId: 'cap_jieyi', owner: 'jieyi', polityKey: 'jieyi', name: '解邑东戍', garrison: 16 },
         { id: 'outpost_quwo_north', homeId: 'town_quwo', owner: 'quwo', polityKey: 'quwo', name: '曲沃北戍', garrison: 18 },
@@ -1723,7 +1786,9 @@ window.HedongSim = (() => {
       const activeCamps = (this.nomadCamps || []).filter((c) => !c.cleared && c.anchor_id);
       const occupied = new Set();
       for (const s of this.settlements || []) {
-        if (!s.is_reserved_slot && s.anchor_id) occupied.add(s.anchor_id);
+        if (!s.is_reserved_slot && s.anchor_id && (s.tier >= 4 || s.kind === 'bandit' || s.owner === 'player')) {
+          occupied.add(s.anchor_id);
+        }
       }
       for (const c of activeCamps) occupied.add(c.anchor_id);
 
@@ -1786,6 +1851,28 @@ window.HedongSim = (() => {
 
     getFrontierOutpostAtTile(tileId) {
       return (this.frontierOutposts || []).find((o) => o.anchor_id === tileId) || null;
+    }
+
+    isOutpostHostileToPlayer(outpost) {
+      if (!outpost || outpost.owner === 'player') return false;
+      const home = this.settlementById.get(outpost.homeSettlementId);
+      return Boolean((home && !home.is_reserved_slot && this.isSettlementHostile(home))
+        || this.isFactionHostile(outpost.owner));
+    }
+
+    removeFrontierOutpost(outpostId, reason) {
+      const index = this.frontierOutposts.findIndex((outpost) => outpost.id === outpostId);
+      if (index < 0) return null;
+      const [outpost] = this.frontierOutposts.splice(index, 1);
+      this.outpostsInitialized = true;
+      if (this.patrolBaseOutpostId === outpost.id) {
+        this.setPatrolBaseOutpost(null);
+        this._actorsMgr?.applyPlayerCustomPatrolRoute();
+      }
+      if (this.caravanHomeOutpostId === outpost.id) this.caravanHomeOutpostId = null;
+      this._actorsMgr?.onFrontierOutpostRemoved(outpost);
+      if (reason) this.pushEvent(reason);
+      return outpost;
     }
 
     getPatrolBaseAnchorId() {
@@ -8352,6 +8439,7 @@ window.HedongSim = (() => {
       this._stepNpcEconomySeason();
       this.stepNomadAllegiances();
       this._stepAiSuzerainDiplomacySeason();
+      this.stepVillageProtectionRequests();
       this.stepIndependentPolitiesExpansionSeason();
 
       const prevHegemonKey = this.hegemonStatus?.polityKey || null;
@@ -9117,6 +9205,23 @@ window.HedongSim = (() => {
       return this.getBridgeResistance(idA, idB) !== null;
     }
 
+    getBridgeOwner(idA, idB) {
+      if (!this.hasBridgeBetween(idA, idB)) return null;
+      return this.builtBridges[this.bridgeEdgeKey(idA, idB)]?.owner || 'player';
+    }
+
+    removeBuiltBridge(idA, idB) {
+      const key = this.bridgeEdgeKey(idA, idB);
+      const resistance = this.getBridgeResistance(idA, idB);
+      if (resistance === null) return null;
+      delete this.builtBridges[key];
+      const before = this.bridgeProjects.length;
+      this.bridgeProjects = this.bridgeProjects.filter((p) => this.bridgeEdgeKey(p.provA, p.provB) !== key);
+      this._passVersion = this.getPassabilityVersion() + 1;
+      this._actorsMgr?.onBridgeRemoved(idA, idB);
+      return { resistance, cancelledWork: before - this.bridgeProjects.length };
+    }
+
     _installPassabilityTracking(map = this.provById) {
       this._passTrackedMap = map;
       this._passVersion = 0;
@@ -9292,11 +9397,9 @@ window.HedongSim = (() => {
         const bankB = this.provById.get(b);
         const stage = Math.max(bankA?.currentFloodStage || 0, bankB?.currentFloodStage || 0);
         if (stage <= resistance) continue;
-        delete this.builtBridges[key];
-        const before = this.bridgeProjects.length;
-        this.bridgeProjects = this.bridgeProjects.filter((p) => this.bridgeEdgeKey(p.provA, p.provB) !== key);
+        const removed = this.removeBuiltBridge(a, b);
         const names = '【' + (bankA?.name || a) + ' ↔ ' + (bankB?.name || b) + '】';
-        const lostWork = this.bridgeProjects.length < before ? '，升级工程同时中止' : '';
+        const lostWork = removed?.cancelledWork ? '，河段工程同时中止' : '';
         this.pushEvent('【汛毁断桥】' + names + this.getBridgeSpec(resistance).name + '被当地 ' + stage + ' 级汛没冲毁' + lostWork + '。');
         this.emitToast?.('汛毁断桥：' + names);
       }
@@ -12988,9 +13091,7 @@ window.HedongSim = (() => {
               continue;
             }
             // 和平纳入名义庇护
-            target.protectorId = origin.id;
-            target.subType = 'nominal';
-            target.affiliation = pKey;
+            if (!this._assignNominalProtection(target, origin)) continue;
             state.stats.protectionGranted += 1;
             state.stats.diploAccepted += 1;
             this.pushEvent(`【边邑纳庇】${ledger.name(pKey)}与${target.name}议定庇护，将之纳入边境羽翼。`);
@@ -13265,6 +13366,7 @@ window.HedongSim = (() => {
       const { owner, relation, affiliation } = dispute.formerProtection;
       Object.assign(village, {
         owner, relation, affiliation, subType: 'nominal', protectorId: origin.id,
+        nominalProtectorUid: origin.entityUid, nominalProtectorKey: this.getProtectionSponsorKey(origin),
         suzerainId: null, suzerainSettlementId: null, suzerainEntityUid: null,
         formerSuzerainId: null, isVassal: false, tributeToPlayer: false, campaignDeclared: false,
       });
@@ -14932,6 +15034,9 @@ window.HedongSim = (() => {
           addons: [...(s.addons || [])],
           flooded: Boolean(s.flooded),
           protectorId: s.protectorId,
+          nominalProtectorUid: s.nominalProtectorUid || null,
+          nominalProtectorKey: s.nominalProtectorKey || null,
+          nominalProtectionRequest: s.nominalProtectionRequest ? { ...s.nominalProtectionRequest } : null,
           hasHunterScout: Boolean(s.hasHunterScout),
           alertedByScout: Boolean(s.alertedByScout),
           tributeToPlayer: Boolean(s.tributeToPlayer),
@@ -14983,6 +15088,7 @@ window.HedongSim = (() => {
           abandonedDay: s.abandonedDay ?? null,
         })),
         nomadDiscovered: this.nomadCamps.map((c) => Boolean(c.discoveredByPlayer)),
+        outpostsInitialized: this.outpostsInitialized,
         frontierOutposts: JSON.parse(JSON.stringify(this.frontierOutposts || [])),
         customPatrolWaypoints: [...(this.customPatrolWaypoints || [])],
         patrolBaseOutpostId: this.patrolBaseOutpostId || null,
@@ -15353,10 +15459,12 @@ window.HedongSim = (() => {
       this.totalWarSeasonsLeft = saved.totalWarSeasonsLeft || 0;
       this.reformCooldown = saved.reformCooldown || 0;
       this.casualtyFifths = Math.max(0, Math.round(Number(saved.casualtyFifths) || 0));
-      this.frontierOutposts = Array.isArray(saved.frontierOutposts)
-        ? JSON.parse(JSON.stringify(saved.frontierOutposts))
-        : [];
-      if (this.frontierOutposts.length === 0) this._initFrontierOutposts();
+      if (Array.isArray(saved.frontierOutposts) && (saved.outpostsInitialized || saved.frontierOutposts.length > 0)) {
+        this.frontierOutposts = JSON.parse(JSON.stringify(saved.frontierOutposts));
+        this.outpostsInitialized = true;
+      } else {
+        this._initFrontierOutposts();
+      }
       this.customPatrolWaypoints = Array.isArray(saved.customPatrolWaypoints)
         ? saved.customPatrolWaypoints.filter((id) => Number.isInteger(Number(id))).map(Number)
         : [];

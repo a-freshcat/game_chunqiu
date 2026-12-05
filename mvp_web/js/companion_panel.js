@@ -29,10 +29,11 @@ window.HedongCompanionPanel = (() => {
     const debug = byId('companion-debug');
     const relationBadges = byId('companion-relation-badges');
     const personaSummary = byId('companion-persona-summary');
+    let currentAgent = agent;
     const spectator = mode === 'spectator';
     const sandbox = mode === 'sandbox_companion';
-    const isBridge = Boolean(sandbox && (campaign?.state?.controlMode === 'bridge' || agent?.isExternalBridge));
-    const hasApiMode = mode === 'companion' || (sandbox && !isBridge);
+    const isBridgeMode = () => Boolean(sandbox && (campaign?.state?.controlMode === 'bridge' || currentAgent?.isExternalBridge));
+    const hasApiModeNow = () => mode === 'companion' || (sandbox && !isBridgeMode());
     const normal = mode === 'solo' || spectator;
     const test = mode === 'test';
     const bridgeBox = byId('companion-bridge-box');
@@ -47,22 +48,23 @@ window.HedongCompanionPanel = (() => {
     byId('companion-log-wrap').hidden = !test;
     byId('companion-side').value = side;
     panel.hidden = !test;
-    byId('companion-api-settings').hidden = !hasApiMode;
-    if (bridgeBox) bridgeBox.hidden = !isBridge;
+    byId('companion-api-settings').hidden = !hasApiModeNow();
+    if (bridgeBox) bridgeBox.hidden = !isBridgeMode();
     main.hidden = normal;
     if (relationBadges?.replaceChildren) relationBadges.replaceChildren();
     else if (relationBadges) relationBadges.innerHTML = '';
     if (personaSummary) personaSummary.hidden = true;
     byId('companion-title').textContent = test ? 'AI 测试面板' : normal ? '战争簿' : (sandbox ? (campaign?.getAiName?.() || 'AI 陪玩') : '汾中盟约');
     byId('btn-companion').textContent = test ? 'AI 测试' : normal ? '战争簿' : (sandbox ? 'AI 陪玩' : '盟约');
-    if (hasApiMode) {
+    function syncApiSettings() {
+      if (!hasApiModeNow()) return;
       if (sandbox) {
         byId('companion-use-api').checked = true;
         byId('companion-use-api').disabled = true;
-        if (agent?.settings) {
-          byId('companion-endpoint').value = agent.settings.endpoint || '';
-          byId('companion-model').value = agent.settings.model || '';
-          byId('companion-thinking').value = agent.settings.thinking || 'deepseek';
+        if (currentAgent?.settings) {
+          byId('companion-endpoint').value = currentAgent.settings.endpoint || '';
+          byId('companion-model').value = currentAgent.settings.model || '';
+          byId('companion-thinking').value = currentAgent.settings.thinking || 'deepseek';
         }
       }
       try {
@@ -74,11 +76,12 @@ window.HedongCompanionPanel = (() => {
           if (mode === 'companion' && record.endpoint && record.model) {
             if (record.key) byId('companion-key').value = record.key;
             byId('companion-use-api').checked = true;
-            agent.configure(record);
+            currentAgent.configure(record);
           }
         }
       } catch {}
     }
+    syncApiSettings();
 
     function show(message) {
       result = message;
@@ -89,7 +92,7 @@ window.HedongCompanionPanel = (() => {
       const receipt = campaign.execute(side, choice);
       show(receipt.message);
       refresh();
-      if (hasApiMode || isBridge) agent?.tick();
+      if (hasApiModeNow() || isBridgeMode()) currentAgent?.tick();
       return receipt;
     }
 
@@ -200,18 +203,20 @@ window.HedongCompanionPanel = (() => {
           : sandbox
             ? (invitation ? 'AI 提议结盟' : 'AI 陪玩')
             : (invitation ? '使者来访' : '盟约');
+      byId('companion-api-settings').hidden = !hasApiModeNow();
+      if (bridgeBox) bridgeBox.hidden = !isBridgeMode();
       if (panel.hidden) return;
       const view = campaign?.observe(side);
       const warView = ledger.view();
       const record = (!normal && campaign?.state.log.slice(-16)) || [];
-      const newSignature = JSON.stringify([view, warView, record, result, agent?.status, Boolean(agent?.pending)]);
-      if (signature === newSignature) return;
+      const newSignature = JSON.stringify([view, warView, record, result, currentAgent?.status, Boolean(currentAgent?.pending), isBridgeMode()]);
+      if (!agentUpdated && signature === newSignature) return;
       signature = newSignature;
-      status.textContent = agent?.pending ? agent.status : result || agent?.status || '';
+      status.textContent = currentAgent?.pending ? currentAgent.status : result || currentAgent?.status || '';
       if (sandbox && view) {
+        const curBridge = isBridgeMode();
         if (bridgeBox) {
-          bridgeBox.hidden = !isBridge;
-          if (isBridge && bridgeMeta) {
+          if (curBridge && bridgeMeta) {
             const br = campaign?.state?.bridge;
             const pendingText = br?.pendingTurn
               ? `等待回复：第 #${br.pendingTurn.turnId} 轮（${br.pendingTurn.reason} · 时钟已暂停）`
@@ -314,7 +319,7 @@ window.HedongCompanionPanel = (() => {
       }
       [...wars.querySelectorAll('article details')].forEach((detail) => { detail.open = openedReports.has(reportKey(detail)); });
       if (!warView.length) wars.append(el('p', '暂无战争记录。'));
-      byId('companion-cancel').disabled = !agent?.pending;
+      byId('companion-cancel').disabled = !currentAgent?.pending;
     }
 
     byId('btn-companion').addEventListener('click', (event) => {
@@ -365,19 +370,19 @@ window.HedongCompanionPanel = (() => {
       show(receipt.message);
       if (receipt.ok) {
         input.value = '';
-        if (hasApiMode || isBridge) agent?.tick();
+        if (hasApiModeNow() || isBridgeMode()) currentAgent?.tick();
       }
     });
     byId('btn-bridge-request-turn')?.addEventListener('click', () => {
-      if (!isBridge || !agent?.requestTurn) return;
-      void agent.requestTurn('manual_wait').then(() => {
+      if (!isBridgeMode() || !currentAgent?.requestTurn) return;
+      void currentAgent.requestTurn('manual_wait').then(() => {
         render(true);
         refresh();
       });
     });
     byId('btn-bridge-copy-state')?.addEventListener('click', async () => {
-      if (!isBridge || !agent?.getLatestStateJson) return;
-      const jsonText = agent.getLatestStateJson();
+      if (!isBridgeMode() || !currentAgent?.getLatestStateJson) return;
+      const jsonText = currentAgent.getLatestStateJson();
       const manualStatus = byId('bridge-manual-status');
       if (!jsonText) {
         if (manualStatus) manualStatus.textContent = '当前暂无待回复的状态包，请先点击「等外部陪玩行动」。';
@@ -391,20 +396,20 @@ window.HedongCompanionPanel = (() => {
       }
     });
     byId('btn-bridge-cancel-wait')?.addEventListener('click', () => {
-      if (!isBridge) return;
-      if (typeof agent?.skipTurn === 'function') {
-        void agent.skipTurn('player_skipped').then((res) => {
-          show(res?.message || agent.status);
+      if (!isBridgeMode()) return;
+      if (typeof currentAgent?.skipTurn === 'function') {
+        void currentAgent.skipTurn('player_skipped').then((res) => {
+          show(res?.message || currentAgent.status);
           render(true);
           refresh();
         });
-      } else if (agent?.cancel?.()) {
-        show(agent.status);
+      } else if (currentAgent?.cancel?.()) {
+        show(currentAgent.status);
         refresh();
       }
     });
     byId('btn-bridge-apply-command')?.addEventListener('click', async () => {
-      if (!isBridge || !agent?.submitCommand) return;
+      if (!isBridgeMode() || !currentAgent?.submitCommand) return;
       const input = byId('bridge-manual-input');
       const manualStatus = byId('bridge-manual-status');
       const raw = input?.value?.trim() || '';
@@ -412,7 +417,7 @@ window.HedongCompanionPanel = (() => {
         if (manualStatus) manualStatus.textContent = '请先粘贴外部陪玩返回的指令 JSON。';
         return;
       }
-      const receipt = await agent.submitCommand(raw);
+      const receipt = await currentAgent.submitCommand(raw);
       if (manualStatus) manualStatus.textContent = receipt.message;
       if (receipt.ok && input) input.value = '';
       render(true);
@@ -475,7 +480,7 @@ window.HedongCompanionPanel = (() => {
         const settings = useApi ? { endpoint: byId('companion-endpoint').value,
           model: byId('companion-model').value, key: byId('companion-key').value,
           thinking: byId('companion-thinking').value } : null;
-        agent.configure(settings);
+        currentAgent?.configure?.(settings);
         if (settings) {
           // 仅存非敏感地址与模型名，密钥留在内存不落盘
           localStorage.setItem(AI_CONFIG, JSON.stringify({
@@ -487,16 +492,16 @@ window.HedongCompanionPanel = (() => {
           localStorage.removeItem(AI_CONFIG);
           byId('companion-key').value = '';
         }
-        show(agent.status);
-        agent.tick(true);
+        show(currentAgent?.status || '');
+        currentAgent?.tick(true);
       } catch (error) { show(error.message); }
     });
     byId('companion-cancel').addEventListener('click', () => {
-      if (agent?.cancel()) show(agent.status);
+      if (currentAgent?.cancel()) show(currentAgent.status);
     });
     byId('companion-retry').addEventListener('click', () => {
       result = '';
-      agent?.tick(true);
+      currentAgent?.tick(true);
       render();
     });
     panel.addEventListener('keydown', (event) => {
@@ -504,7 +509,14 @@ window.HedongCompanionPanel = (() => {
         || event.target instanceof HTMLSelectElement) event.stopPropagation();
     });
 
-    return { render };
+    return {
+      render,
+      setAgent(nextAgent) {
+        currentAgent = nextAgent;
+        syncApiSettings();
+        render(true);
+      },
+    };
   }
 
   return { create };

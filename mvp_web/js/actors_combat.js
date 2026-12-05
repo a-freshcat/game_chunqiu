@@ -1729,6 +1729,159 @@ window.HedongActors = (() => {
       return { ok: true, army, men };
     }
 
+    _outpostReliefRoute(from, to, range = 3) {
+      if (this.sim.provById.get(from)?.isFloodedNow) return null;
+      const paths = new Map([[from, []]]);
+      const queue = [from];
+      for (const id of queue) {
+        const path = paths.get(id);
+        if (id === to) return path;
+        if (path.length >= range) continue;
+        for (const edge of this.sim.provById.get(id)?.neighbors || []) {
+          if (paths.has(edge.id) || !this._canCrossDryEdge(id, edge.id)) continue;
+          paths.set(edge.id, [...path, edge.id]);
+          queue.push(edge.id);
+        }
+      }
+      return null;
+    }
+
+    _outpostReliefRoutes(site) {
+      const protector = this.sim.getNominalProtector(site);
+      if (!protector) return [];
+      const routes = [];
+      for (const op of this.sim.frontierOutposts || []) {
+        const home = this.sim.settlementById.get(op.homeSettlementId);
+        if (!home || home.owner !== op.owner || this.sim.getProtectionSponsorKey(home) !== protector.key) continue;
+        if (this.getCombatAtProv(op.anchor_id)?.enemy.outpostId === op.id) continue;
+        const path = this._outpostReliefRoute(op.anchor_id, site.anchor_id);
+        if (!path) continue;
+        const days = this._estimateActorEtaDays({ provId: op.anchor_id, path, unitKey: 'unit_inf_bronze' });
+        routes.push({ op, home, path, days });
+      }
+      return routes.sort((a, b) => a.days - b.days || b.op.garrisonMen - a.op.garrisonMen);
+    }
+
+    getVillageOutpostSupport(site) {
+      if (this.actors.some((a) => a.role === 'outpost_relief' && !a.returningOutpost
+        && a.reliefSiteId === site.id && a.reliefSiteUid === site.entityUid)) return '前哨已派队驰援';
+      const ready = this._outpostReliefRoutes(site).find(({ op }) => op.garrisonMen > 0);
+      return ready ? ready.op.name + '可驰援' : '暂无驻军可驰援';
+    }
+
+    _outpostThreatSite(threat) {
+      if (threat.role === 'nomad_raider') {
+        const expedition = this.sim.nomadExpeditions.find((e) => e.id === threat.nomadExpeditionId);
+        if (expedition) {
+          const site = this.sim.settlementById.get(expedition.goal.id);
+          return expedition.phase === 'march' && expedition.goal.kind === 'settlement'
+            && site?.entityUid === expedition.goal.uid ? site : null;
+        }
+        if (threat.nomadState !== 'raiding' || threat.royalRaid) return null;
+      }
+      const war = threat.historicalWarId && this.sim.warLedger?.find(threat.historicalWarId);
+      if (war?.status === 'active') {
+        const goal = war.targets.find((target) => target.id === threat.assignedTargetId && target.state === 'pending');
+        const site = this.sim.settlementById.get(goal?.id);
+        if (site && goal.uid === site.entityUid && threat.path?.at(-1) === site.anchor_id) return site;
+      }
+      if (threat.role === 'bandit_raider' && threat.banditState !== 'raiding') return null;
+      const siteId = threat.role === 'roaming_bandit' ? threat.banditTargetId
+        : threat.targetAttackSettlementId || threat.targetSettlementId;
+      const site = this.sim.settlementById.get(siteId);
+      const uid = threat.banditTargetUid ?? threat.targetSettlementUid;
+      return uid != null && (site?.entityUid || site?.id) !== uid ? null : site;
+    }
+
+    _sendOutpostRelief(site, threat) {
+      const protector = this.sim.getNominalProtector(site);
+      if (!protector || site.households <= 0 || threat.hp <= 0 || protector.seat.owner === threat.faction) return;
+      if (this.actors.some((a) => a.role === 'outpost_relief' && !a.returningOutpost && a.reliefSiteUid === site.entityUid)) return;
+      const eta = threat.provId === site.anchor_id ? 0 : this._estimateActorEtaDays(threat);
+      const option = this._outpostReliefRoutes(site).find(({ op, days }) => op.garrisonMen > 0 && (days === 0 || days < eta)
+        && !this.actors.some((a) => a.id === 'outpost_relief_' + op.id));
+      if (!option) return;
+      const { op, home, path } = option;
+      const men = op.garrisonMen;
+      op.garrisonMen = 0;
+      const unit = {
+        id: 'outpost_relief_' + op.id, name: op.name + '戍援', role: 'outpost_relief', faction: op.owner,
+        unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', hp: men, maxHp: men, morale: 75, maxMorale: 75,
+        provId: op.anchor_id, pos_px: [...this.sim.provById.get(op.anchor_id).centroid_px],
+        path, stepProgress: 0, facing: 1, sourceSettlementId: home.id, reliefOutpostId: op.id,
+        reliefSiteId: site.id, reliefSiteUid: site.entityUid, reliefThreatId: threat.id,
+      };
+      this.actors.push(unit);
+      if (site.discoveredByPlayer || op.owner === 'player') this.sim.pushEvent(`【前哨驰援】${op.name}遣 ${men} 人赴${site.name}守村。`);
+    }
+
+    _stepOutpostRelief() {
+      for (const threat of [...this.actors]) {
+        if (threat.hp <= 0 || threat.deployedInCombatId || !['nomad_raider', 'bandit_raider', 'roaming_bandit', 'mercenary_raider',
+          'player_army', 'historical_army', 'hostile', 'town_purge'].includes(threat.role)) continue;
+        this._sendOutpostRelief(this._outpostThreatSite(threat), threat);
+      }
+    }
+
+    _getArrivedOutpostRelief(site, threat) {
+      this._sendOutpostRelief(site, threat);
+      const protector = this.sim.getNominalProtector(site);
+      return protector && this.actors.find((a) => a.role === 'outpost_relief' && !a.returningOutpost && a.hp > 0
+        && a.reliefSiteUid === site.entityUid && a.provId === site.anchor_id && !this.isActorInCombat(a.id)
+        && this.sim.getProtectionSponsorKey(this.sim.settlementById.get(a.sourceSettlementId)) === protector.key);
+    }
+
+    _returnOutpostRelief(unit, liveHp = unit.hp) {
+      unit.hp = Math.max(0, liveHp);
+      unit.deployedInCombatId = null;
+      unit.returningOutpost = true;
+      unit.path = [];
+      unit.stepProgress = 0;
+      this._stepOutpostReliefUnit(unit);
+    }
+
+    _stepOutpostReliefUnit(unit) {
+      const op = this.sim.frontierOutposts.find((p) => p.id === unit.reliefOutpostId && p.owner === unit.faction);
+      if (!op || unit.hp <= 0) {
+        this._removeActor(unit.id);
+        return;
+      }
+      if (!unit.returningOutpost) {
+        const threat = this.actors.find((a) => a.id === unit.reliefThreatId && a.hp > 0);
+        const site = this.sim.settlementById.get(unit.reliefSiteId);
+        if (!threat || this._outpostThreatSite(threat) !== site || site?.entityUid !== unit.reliefSiteUid
+          || this.sim.getNominalProtector(site)?.key !== this.sim.getProtectionSponsorKey(this.sim.settlementById.get(unit.sourceSettlementId))) {
+          this._returnOutpostRelief(unit);
+          return;
+        }
+        if (!unit.path.length && unit.provId !== site.anchor_id) {
+          unit.path = this._outpostReliefRoute(unit.provId, site.anchor_id) || [];
+          if (!unit.path.length) this._returnOutpostRelief(unit);
+        }
+        return;
+      }
+      if (unit.provId === op.anchor_id) {
+        op.garrisonMen = Math.min(op.maxGarrison || Infinity, op.garrisonMen + unit.hp);
+        this._removeActor(unit.id);
+      } else if (!unit.path.length) {
+        unit.path = this.findPathAStar(unit.provId, op.anchor_id, false);
+      }
+    }
+
+    _interceptProtectedRaid(threat, site) {
+      const unit = this._getArrivedOutpostRelief(site, threat);
+      if (!unit) return false;
+      const enemyLoss = Math.min(threat.hp, Math.max(1, Math.round(unit.hp * 0.7)));
+      const guardLoss = Math.min(unit.hp, Math.max(1, Math.round(threat.hp * 0.2)));
+      threat.hp -= enemyLoss;
+      this._returnOutpostRelief(unit, unit.hp - guardLoss);
+      const repelled = threat.hp <= Math.max(5, Math.round((threat.maxHp || 20) * 0.35));
+      if (site.discoveredByPlayer || unit.faction === 'player') {
+        this.sim.pushEvent(`【前哨协防】${unit.name}于${site.name}${repelled ? '击退' : '阻击'}${threat.name}，戍军损 ${guardLoss}，敌军损 ${enemyLoss}。`);
+      }
+      return repelled;
+    }
+
     _checkOutpostInterception(raider) {
       if (!raider || (raider.hp ?? 0) <= 0 || raider.nomadState !== 'raiding') return false;
       const outposts = this.sim.frontierOutposts || [];
@@ -1736,6 +1889,9 @@ window.HedongActors = (() => {
       const nowDay = this.sim.totalDays || 1;
       for (const op of outposts) {
         if (!op || (op.garrisonMen || 0) < 6 || !op.anchor_id) continue;
+        if (this.getCombatAtProv(op.anchor_id)?.enemy.outpostId === op.id) continue;
+        const target = this.sim.settlementById.get(raider.targetSettlementId);
+        if (target?.anchor_id === raider.provId) continue;
         if ((op._lastInterceptDay || 0) === nowDay) continue;
         const dMap = this.sim.bfsGraphDist([op.anchor_id], false, op.alertRadius || 3);
         if (!dMap.has(raider.provId)) continue;
@@ -1761,6 +1917,102 @@ window.HedongActors = (() => {
         return true;
       }
       return false;
+    }
+
+    canAttackOutpost(outpostId, actorId = null) {
+      const outpost = this.sim.frontierOutposts.find((op) => op.id === outpostId);
+      if (this.sim.phase !== 'playing' || !outpost || !this.sim.isExplored(outpost.anchor_id)) {
+        return { ok: false, msg: '此前哨已不存在或尚未探明。' };
+      }
+      if (!this.sim.isOutpostHostileToPlayer(outpost)) return { ok: false, msg: '需先与所属势力交战方可拔除。' };
+      if (this.getCombatAtProv(outpost.anchor_id)?.enemy.outpostId === outpost.id) {
+        return { ok: false, msg: '我军正在攻拔此哨。' };
+      }
+      const group = this.selectedCorpsId || this.selectedCommanderId;
+      const chosen = actorId || this.selectedActorId;
+      const candidates = actorId || (!group && chosen)
+        ? this.actors.filter((a) => a.id === chosen)
+        : group ? this.getCommanderArmies(group) : this.actors;
+      const armies = candidates.filter((a) => a.faction === 'player' && a.role === 'player_army' && a.hp > 0
+        && !a.campaignId && !a.isPatrolGuard && !this._isAllianceUnitLocked(a) && !a.deployedInCombatId && !this.isActorInCombat(a.id));
+      if (!armies.length) return { ok: false, msg: '须选择一支可调遣且未交战的军队。' };
+      if (this.sim.provById.get(outpost.anchor_id)?.isFloodedNow) return { ok: false, msg: '前哨所在处正遭水淹。' };
+      for (const army of armies) {
+        const path = this.findPathAStar(army.provId, outpost.anchor_id, this._actorHasChariot(army));
+        if (path.length || army.provId === outpost.anchor_id) return { ok: true, outpost, army, path };
+      }
+      return { ok: false, msg: '我军没有可通往此前哨的路线。' };
+    }
+
+    orderAttackOutpost(outpostId, actorId = null) {
+      const check = this.canAttackOutpost(outpostId, actorId);
+      if (!check.ok) return check;
+      const { outpost, army, path } = check;
+      const march = this.orderMove(army.id, outpost.anchor_id, { singleOnly: true, precomputedPath: path, quiet: true });
+      if (!march.ok) return { ok: false, msg: march.reason };
+      army.targetOutpostId = outpost.id;
+      this.sim.pushEvent(`【前哨军令】${army.name}奉命拔除【${outpost.name}】。`);
+      this._stepOutpostAssault(army);
+      return { ...march, outpost };
+    }
+
+    _stepOutpostAssault(army) {
+      const outpost = this.sim.frontierOutposts.find((op) => op.id === army.targetOutpostId);
+      if (!this.sim.isOutpostHostileToPlayer(outpost)) {
+        this._clearOutpostAssaultOrder(army);
+        this.sim.pushEvent(`【前哨军令取消】${army.name}的目标已失效或停战。`);
+        return;
+      }
+      if (army.provId !== outpost.anchor_id) {
+        if (!army.path.length) army.path = this.findPathAStar(army.provId, outpost.anchor_id, this._actorHasChariot(army));
+        return;
+      }
+      if (this.sim.provById.get(army.provId)?.isFloodedNow || this.getCombatAtProv(army.provId)) return;
+      if (outpost.garrisonMen <= 0) {
+        // 同格敌军必须先由普通野战处理，空哨不会绕过敌方部队。
+        if (this.actors.some((a) => a.provId === army.provId && this._isFieldHostileActor(a)
+          && !(['roaming_bandit', 'bandit_raider'].includes(a.role) && this._banditKeepsPeaceWithPlayer(a)))) return;
+        this._demolishEnemyOutpost(outpost, true);
+        return;
+      }
+      const defender = {
+        id: 'outpost_garrison_' + outpost.id, name: outpost.name + '守军', role: 'outpost_garrison',
+        faction: outpost.owner, outpostId: outpost.id, sourceSettlementId: outpost.homeSettlementId,
+        unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', provId: outpost.anchor_id,
+        hp: outpost.garrisonMen, maxHp: outpost.garrisonMen, morale: 72, maxMorale: 72, fortMult: 1.18,
+        path: [], stepProgress: 0, facing: -1,
+      };
+      this.actors.push(defender);
+      if (this._startCombat(army, defender, { _fromStep: true })) {
+        this._clearOutpostAssaultOrder(army);
+      } else {
+        this._removeActor(defender.id);
+      }
+    }
+
+    _demolishEnemyOutpost(outpost, wasEmpty) {
+      if (!this.sim.isOutpostHostileToPlayer(outpost)) return false;
+      const msg = wasEmpty ? `我军捣毁敌方空哨【${outpost.name}】` : `我军击破守军并拆除【${outpost.name}】`;
+      if (!this.sim.removeFrontierOutpost(outpost.id, `【拔除敌哨】${msg}，缴获 15 木石、10 财！`)) return false;
+      this.sim.resources.wood += 15;
+      this.sim.resources.wealth += 10;
+      return true;
+    }
+
+    _clearOutpostAssaultOrder(army) {
+      delete army.targetOutpostId;
+      army.path = [];
+      army.stepProgress = 0;
+      army.orderStatusText = '';
+    }
+
+    onFrontierOutpostRemoved(outpost) {
+      this._patrolZoneCache.clear();
+      this._patrolRouteCache.clear();
+      for (const army of this.actors) {
+        if (army.targetOutpostId === outpost.id) this._clearOutpostAssaultOrder(army);
+      }
+      this._removeActorsWhere((a) => a.role === 'outpost_relief' && a.reliefOutpostId === outpost.id && !this.isActorInCombat(a.id));
     }
 
     _removeActor(actorOrId) {
@@ -2006,6 +2258,10 @@ window.HedongActors = (() => {
       const targetNormSid = this._normalizeOriginSid(sourceSid);
       let sum = 0;
       for (const a of this.actors) {
+        if (a.role === 'outpost_relief' && this._matchSourceSid(a.sourceSettlementId, sourceSid)) {
+          sum += Math.max(0, a.hp || 0);
+          continue;
+        }
         if ((a.hp ?? 0) <= 0 || a.deployedInCombatId || inCombatIds.has(a.id)) continue;
         if (isTargetPlayer || a.alliedDeployment) {
           if (a.faction === 'player' && a.role === 'player_army') {
@@ -2142,6 +2398,7 @@ window.HedongActors = (() => {
 
       for (const a of this.actors) {
         if (a.faction !== 'player' || a.role !== 'player_army') continue;
+        if (a.alliedDeployment) continue;
         const origin = (a.originSettlementId || a.sourceSettlementId || 'player_main').replace(/(_split)+$/, '');
         if (origin !== sid) continue;
 
@@ -2597,6 +2854,7 @@ window.HedongActors = (() => {
           oppName: np.name,
           crossing: nb.crossing,
           resistance: this.sim.getBridgeResistance(provId, nb.id),
+          owner: this.sim.getBridgeOwner(provId, nb.id),
         });
       }
       list.sort((a, b) => (a.crossing === 'ford' ? -1 : 1) - (b.crossing === 'ford' ? -1 : 1));
@@ -2615,7 +2873,7 @@ window.HedongActors = (() => {
       if (!p || p.isFloodedNow) return { ok: false, msg: '洪峰淹没地格暂不可架设浮桥。' };
 
       const crossings = this.getFordCrossingAt(a.provId);
-      const activeProj = (this.sim.bridgeProjects || []).find((bp) => bp.armyId === a.id);
+      const activeProj = (this.sim.bridgeProjects || []).find((bp) => bp.armyId === a.id && bp.kind !== 'demolition');
       if (activeProj) return { ok: false, building: true, project: activeProj, crossings };
 
       const findEdgeProject = (c) => (this.sim.bridgeProjects || []).find((p) =>
@@ -2626,7 +2884,9 @@ window.HedongActors = (() => {
         : available.find((c) => c.resistance !== null) || available[0] || crossings[0];
       if (!target) return { ok: false, crossings, msg: '当前河岸没有可施工的对岸。' };
       const result = { crossings, target };
+      if (target.owner && target.owner !== a.faction) return { ...result, ok: false, msg: '先夺取该桥的控制权。' };
       const project = findEdgeProject(target);
+      if (project?.kind === 'demolition') return { ...result, ok: false, msg: '此桥正在拆除。' };
       if (project) return { ...result, ok: false, building: true, project };
       if (target.resistance === 2) {
         return { ...result, ok: false, msg: '已达耐汛上限，可抵御当地 2 级汛没。' };
@@ -2676,12 +2936,108 @@ window.HedongActors = (() => {
       ));
     }
 
+    _areBridgeFactionsHostile(faction, other) {
+      if (other === faction) return false;
+      if (faction === 'player') return this.sim.isFactionHostile(other);
+      if (other === 'player') return this.sim.isFactionHostile(faction);
+      return this.sim.warLedger?.wars.some((war) => war.status === 'active' && war.targets.some((target) =>
+        (war.attacker === faction && target.defender === other) || (war.attacker === other && target.defender === faction))) || false;
+    }
+
+    _hasHostileBridgeGuard(provId, faction) {
+      return this.actors.some((unit) => unit.provId === provId && unit.hp > 0 &&
+        ['player_army', 'patrol', 'hostile', 'town_purge', 'historical_army', 'village_defender', 'outpost_relief',
+          'nomad_raider', 'bandit_raider', 'roaming_bandit'].includes(unit.role) &&
+        (this._areBridgeFactionsHostile(faction, unit.faction) || (faction === 'player' && this._isFieldHostileActor(unit))));
+    }
+
+    getBridgeOperation(actorId = this.selectedActorId, oppProvId = null) {
+      const army = this.actors.find((a) => a.id === actorId && a.hp > 0);
+      if (!army || !['player_army', 'patrol', 'historical_army', 'town_purge', 'hostile'].includes(army.role)) {
+        return { ok: false, msg: '须选择一支驻于桥头的军队。' };
+      }
+      const target = this.getFordCrossingAt(army.provId).find((c) => c.provB === oppProvId && c.resistance !== null);
+      if (!target) return { ok: false, msg: '须选择相邻的人工桥。' };
+      const key = this.sim.bridgeEdgeKey(target.provA, target.provB);
+      const project = this.sim.bridgeProjects.find((p) => this.sim.bridgeEdgeKey(p.provA, p.provB) === key);
+      const read = { target, army, project, days: target.resistance + 1 };
+      if (this.isActorInCombat(army.id) || army.deployedInCombatId || this.sim.provById.get(army.provId)?.isFloodedNow
+        || this._hasHostileBridgeGuard(army.provId, army.faction)) {
+        return { ...read, ok: false, msg: '桥头失控、泛滥或正在交战。' };
+      }
+      const otherProject = this.sim.bridgeProjects.some((p) => p !== project && p.armyId === army.id);
+      const foreign = target.owner !== army.faction;
+      const hostile = !foreign || this._areBridgeFactionsHostile(army.faction, target.owner);
+      if (!hostile || otherProject) return { ...read, ok: false, msg: '未与桥梁所属势力交恶，或该队正在执行其他工程。' };
+      return { ...read, ok: true,
+        canCapture: foreign && !this._hasHostileBridgeGuard(target.provB, army.faction),
+        canDemolish: !project || (project.kind === 'demolition' && project.faction === army.faction) };
+    }
+
+    captureBridge(actorId, oppProvId) {
+      const check = this.getBridgeOperation(actorId, oppProvId);
+      if (!check.canCapture) return { ok: false, msg: check.msg || '须两端均无敌军方可夺桥。' };
+      const { target, army } = check;
+      const key = this.sim.bridgeEdgeKey(target.provA, target.provB);
+      this.sim.builtBridges[key] = { resistance: target.resistance, owner: army.faction };
+      this.sim.bridgeProjects = this.sim.bridgeProjects.filter((p) => p.kind === 'demolition'
+        || this.sim.bridgeEdgeKey(p.provA, p.provB) !== key);
+      this.sim.pushEvent(`【夺取桥梁】${army.name} 控制通往【${target.oppName}】的桥梁。`);
+      return { ok: true };
+    }
+
+    onBridgeRemoved(from, to) {
+      if (this._canCrossDryEdge(from, to)) return;
+      const edgeKey = this.sim.bridgeEdgeKey(from, to);
+      for (const actor of this.actors) {
+        let prev = actor.provId;
+        const affected = actor.path?.some((step) => {
+          const same = this.sim.bridgeEdgeKey(prev, step) === edgeKey;
+          prev = step;
+          return same;
+        });
+        if (!affected) continue;
+        const destination = actor.path.at(-1);
+        const caravan = ['player_caravan', 'seat_caravan'].includes(actor.role);
+        const route = actor.role === 'outpost_relief' && !actor.returningOutpost
+          ? this._outpostReliefRoute(actor.provId, destination) || []
+          : this.findPathAStar(actor.provId, destination, this._actorHasChariot(actor), { isCaravan: caravan });
+        if (route[0] !== actor.path[0]) actor.stepProgress = 0;
+        actor.path = route;
+        if (!route.length && actor.faction === 'player') this.sim.pushEvent(`【前路中断】${actor.name}原路断桥，驻地待命。`);
+      }
+    }
+
+    startBridgeDemolition(actorId, oppProvId) {
+      const check = this.getBridgeOperation(actorId, oppProvId);
+      if (!check.canDemolish) return { ok: false, msg: check.msg || '已存在另一项桥梁工程。' };
+      const { target, army } = check;
+      const project = check.project || { kind: 'demolition', faction: army.faction, progress: 0, totalDays: check.days };
+      Object.assign(project, { armyId: army.id, provA: target.provA, provB: target.provB, oppName: target.oppName, paused: false });
+      if (!check.project) this.sim.bridgeProjects.push(project);
+      army.path = [];
+      army.stepProgress = 0;
+      this.sim.pushEvent(`【拆桥施工】${army.name} 开始拆除通往【${target.oppName}】的桥梁，余 ${project.totalDays - project.progress} 日。`);
+      return { ok: true, project };
+    }
+
     stepBridgeProjectsDay() {
       const list = this.sim.bridgeProjects || [];
       if (list.length === 0) return;
       const keep = [];
       for (const proj of list) {
         const army = this.actors.find((a) => a.id === proj.armyId && (a.hp ?? 0) > 0);
+        if (proj.kind === 'demolition') {
+          if (!this.sim.hasBridgeBetween(proj.provA, proj.provB)) continue;
+          const check = army?.provId === proj.provA ? this.getBridgeOperation(army.id, proj.provB) : null;
+          proj.paused = !check?.canDemolish;
+          if (!proj.paused) proj.progress++;
+          if (proj.progress < proj.totalDays) keep.push(proj);
+          else if (this.sim.removeBuiltBridge(proj.provA, proj.provB)) {
+            this.sim.pushEvent(`【拆桥完成】通往【${proj.oppName}】的人工桥已拆除。`);
+          }
+          continue;
+        }
         if (!army || army.provId !== proj.provA || this.isActorInCombat(army.id)) {
           this.sim.pushEvent(`【架桥中辍】施工部队已离开渡口或陷入接战，通往【${proj.oppName}】的浮桥工程作废！`);
           continue;
@@ -2712,7 +3068,10 @@ window.HedongActors = (() => {
         proj.progress += corveeBridgeStep;
         if (proj.progress >= proj.totalDays) {
           const edgeKey = this.sim.bridgeEdgeKey(proj.provA, proj.provB);
-          this.sim.builtBridges[edgeKey] = { resistance };
+          this.sim.builtBridges[edgeKey] = {
+            resistance, owner: this.sim.getBridgeOwner(proj.provA, proj.provB) || army.faction,
+          };
+          this.sim._passVersion = this.sim.getPassabilityVersion() + 1;
           this.sim.getDryConnectivity?.();
           this.sim.pushEvent('【桥梁告竣】' + army.name + '在【' + proj.oppName + '】建成' + spec.name
             + '（耐汛 ' + resistance + ' 级），过桥免受半渡战力折损。');
@@ -4852,16 +5211,20 @@ window.HedongActors = (() => {
         const res = this.disbandMainLevies();
         return res.ok;
       }
-      const army = this.actors.find((a) => a.id === targetActorId && a.faction === 'player' && a.role === 'player_army' && !a.isPatrolGuard && !a.campaignId);
+      const army = this.getDisbandableUnit(targetActorId);
       if (!army) return false;
-      if (this.isActorInCombat(army.id) || army.deployedInCombatId) return false;
       const oldCid = this._getDefaultCorpsIdForActor(army);
       this._removeActor(army.id);
       this._detachPatrolFromLevyCorpsIfEmpty(oldCid);
       this.syncMobilizedLabor();
-      this.sim.stability = Math.min(100, this.sim.stability + 2);
-      this.sim.pushEvent(`【解甲归农】${army.name} 散归四槽农桑，占役解除，稳定度 +2。`);
+      this.sim.pushEvent(`【分队解甲】${army.name} ${army.hp} 人解甲，归还所属城邑兵额。`);
       return true;
+    }
+
+    getDisbandableUnit(id) {
+      const unit = this.actors.find((a) => a.id === id && a.hp > 0 && a.faction === 'player' && a.role === 'player_army');
+      return unit && !unit.isPatrolGuard && !unit.campaignId && !this._isAllianceUnitLocked(unit)
+        && !unit.deployedInCombatId && !this.isActorInCombat(id) ? unit : null;
     }
 
     disbandCommanderArmies(corpsOrCmdId) {
@@ -6718,6 +7081,12 @@ window.HedongActors = (() => {
       this._checkBanditDemand(band, s);
       const demand = band.banditDemand;
       if (band.provId !== s.anchor_id || demand?.state !== 'fight' || this.getCombatAtProv(band.provId)) return;
+      if (this._interceptProtectedRaid(band, s)) {
+        band.banditRaidCooldowns[s.entityUid || s.id] = sim.totalDays + 30;
+        this._clearBanditOrder(band);
+        if (band.hp <= 0) this._removeActor(band.id);
+        return;
+      }
       const playerArmy = this.actors.find((u) => u.role === 'player_army' && u.faction === 'player' &&
         u.hp > 0 && u.provId === band.provId && !this.isActorInCombat(u.id) && !this._campaignArmyAvoidsCombat(u));
       if (playerArmy && this._banditPolity(s) === 'player') {
@@ -7254,6 +7623,11 @@ window.HedongActors = (() => {
       if (raider.provId === target.anchor_id) {
         if (raider.royalRaid) {
           sim._onRoyalRaidEnded?.(raider.id, false);
+          return;
+        }
+        if (this._interceptProtectedRaid(raider, target)) {
+          if (raider.hp <= 0) this._removeActor(raider.id);
+          else this._returnNomadRaider(raider, camp);
           return;
         }
         const defender = this.actors.find((unit) => unit !== raider && unit.hp > 0
@@ -8704,6 +9078,11 @@ window.HedongActors = (() => {
         if (!actor.path.length) actor.path = this.findPathAStar(actor.provId, village.anchor_id, Boolean(actor.chariot));
         return false;
       }
+      if (this._interceptProtectedRaid(actor, village)) {
+        if (actor.hp <= 0) this._removeActor(actor.id);
+        else this._withdrawProtectedRaid(actor, aggressor);
+        return false;
+      }
       const stock = sim.ensureSettlementStock(village);
       stock.grain -= Math.min(stock.grain, 35);
       stock.wealth -= Math.min(stock.wealth, 15);
@@ -9364,6 +9743,7 @@ window.HedongActors = (() => {
 
     _cleanupOrphanDefenders() {
       const removedIds = this._removeActorsWhere((a) => {
+        if (a.role === 'outpost_garrison') return !this.isActorInCombat(a.id);
         if (a.faction === 'player') return false;
         if (a.role !== 'village_defender' && a.role !== 'hunter_scout') return false;
         const sid = a.homeSettlementId || a.ownerVillageId;
@@ -10815,9 +11195,9 @@ window.HedongActors = (() => {
     hireNomadRaid(campIdx, targetSettlementId) {
       const nc = this.sim.nomadCamps[campIdx];
       const targetS = this.sim.settlementById.get(targetSettlementId);
-      const royalBlock = this.sim.getRoyalCapitalAttackBlock(targetS);
+      const royalBlock = targetS?.discoveredByPlayer && this.sim.getRoyalCapitalAttackBlock(targetS);
       if (royalBlock) return { ok: false, msg: royalBlock };
-      if (!nc || nc.cleared || !targetS || targetS.is_reserved_slot || targetS.owner === 'player') {
+      if (!nc || nc.cleared || !this.canHireNomadRaidAgainst(targetS)) {
         return { ok: false, msg: '须择一已探非己方目标村镇。' };
       }
       if (nc.nomadType === 'nomad_band' || nc.tier === 1) {
@@ -10829,9 +11209,10 @@ window.HedongActors = (() => {
       if (this.sim.resources.grain < grainCost || this.sim.resources.salt < saltCost) {
         return { ok: false, msg: `雇佣【${nc.name}】袭扰需耗 ${grainCost} 粮 + ${saltCost} 盐。` };
       }
+      const path = this.findPathAStar(nc.anchor_id, targetS.anchor_id, false);
+      if (!path.length && nc.anchor_id !== targetS.anchor_id) return { ok: false, msg: '掠队无法抵达目标。' };
       this.sim.resources.grain -= grainCost;
       this.sim.resources.salt -= saltCost;
-      const path = this.findPathAStar(nc.anchor_id, targetS.anchor_id, false);
       const raider = {
         id: `merc_raider_${Date.now().toString(36)}`,
         name: `雇佣${isGreat ? '大部落精骑' : '狄部游骑'}(攻${targetS.name})`,
@@ -10850,14 +11231,21 @@ window.HedongActors = (() => {
         ambushMoving: false,
         facing: 1,
         targetSettlementId: targetS.id,
+        targetSettlementUid: targetS.entityUid,
         path,
         stepProgress: 0,
       };
       this._updateActorFacing(raider);
       this.actors.push(raider);
-      this.sim.pushEvent(`【借刀杀人】耗 60 粮 + 10 盐驱使【${nc.name}】游骑南下袭扰【${targetS.name}】！`);
+      this.sim.pushEvent(`【借刀杀人】耗 ${grainCost} 粮 + ${saltCost} 盐驱使【${nc.name}】游骑南下袭扰【${targetS.name}】！`);
       this.audio?.play('march');
       return { ok: true };
+    }
+
+    canHireNomadRaidAgainst(site) {
+      return Boolean(site?.discoveredByPlayer && !site.is_reserved_slot && site.households > 0 && site.kind !== 'bandit'
+        && !['player', 'player_bandit'].includes(site.owner) && !site.isVassal && !site.isKinBranch
+        && !['cap_jieyi', 'town_quwo'].includes(site.id) && !this.sim.getRoyalCapitalAttackBlock(site));
     }
 
     spawnCrisisRaider(kind = 'di_invasion') {
@@ -11175,6 +11563,7 @@ window.HedongActors = (() => {
       if (existingCombat) {
         return this._joinExistingCombat(existingCombat, attacker, true);
       }
+      const relief = this._getArrivedOutpostRelief(targetSettlement, attacker);
       const spec = this._getSiegeGarrisonSpec(targetSettlement);
       const defHp = spec ? spec.expectedHp : 10;
       const defMor = spec ? spec.morale : 45;
@@ -11217,10 +11606,10 @@ window.HedongActors = (() => {
         historicalWarId: historical?.warId,
         _fromStep: Boolean(historical?.vassalDispute),
       });
-      if (started && attachedPatrols.length > 0) {
+      if (started && (attachedPatrols.length > 0 || relief)) {
         const cb = this.getCombatAtProv(targetSettlement.anchor_id);
         if (cb) {
-          for (const pa of attachedPatrols) {
+          for (const pa of relief ? [...attachedPatrols, relief] : attachedPatrols) {
             this._joinExistingCombat(cb, pa, false, historical?.warId || null);
           }
         }
@@ -11681,6 +12070,7 @@ window.HedongActors = (() => {
         a.targetAttackSettlementId = null;
         a.surpriseAttack = false;
       }
+      delete a.targetOutpostId;
       if (!opts.keepTargetActor) {
         a.targetActorId = null;
       }
@@ -12548,6 +12938,7 @@ window.HedongActors = (() => {
       this._stepHistoricalAllyArmies();
       this._stepNomadExpeditions();
       this._tryNomadExpeditions();
+      this._stepOutpostRelief();
 
       if (typeof this.sim.stepNomadRaidChecks === 'function') {
         const activeNomads = this.actors.filter((a) => a.role === 'nomad_raider' && a.nomadDeployed && !a.nomadExpeditionId && a.hp > 0);
@@ -12743,6 +13134,9 @@ window.HedongActors = (() => {
             a.lastCrossingDay = this.sim.totalDays || 1;
             a.stepProgress -= 1.0;
             a.provId = a.path.shift();
+            if (bridged && a.faction !== 'player' && ['historical_army', 'hostile'].includes(a.role)) {
+              this.captureBridge(a.id, fromId);
+            }
             this._updateActorFacing(a);
             if (a.protectedReportId && !this._stepProtectedScout(a)) {
               if (this.getProtectedAttackNotice()) return;
@@ -12823,6 +13217,10 @@ window.HedongActors = (() => {
             }
           }
         }
+        if (a.role === 'player_army' && a.targetOutpostId) {
+          this._stepOutpostAssault(a);
+          continue;
+        }
         if (a.role === 'roaming_bandit') {
           this._finishRoamingBanditDay(a);
           continue;
@@ -12869,6 +13267,15 @@ window.HedongActors = (() => {
               this._activateOfficialBanditPursuit(a);
             }
             if (ts && !ts.is_reserved_slot && a.provId === ts.anchor_id) {
+              if (this._interceptProtectedRaid(a, ts)) {
+                if (a.hp <= 0) this._removeActor(a.id);
+                else {
+                  a.banditState = 'returning';
+                  a.carryingLoot = null;
+                  a.path = banditS ? this.findPathAStar(a.provId, banditS.anchor_id, false) : [];
+                }
+                continue;
+              }
               const st = this.sim.ensureSettlementStock(ts);
               const gLoot = Math.min(st?.grain || 0, 45);
               const wLoot = Math.min(st?.wealth || 0, 20);
@@ -13147,10 +13554,13 @@ window.HedongActors = (() => {
               if (repathHome.length > 0) a.path = repathHome;
             }
           }
+        } else if (a.role === 'outpost_relief') {
+          this._stepOutpostReliefUnit(a);
         } else if (a.role === 'mercenary_raider') {
           const ts = this.sim.settlementById.get(a.targetSettlementId);
           const isFriendlyToPlayer = Boolean(ts && (ts.owner === 'player' || ts.owner === 'player_bandit' || ts.isVassal || ts.isKinBranch));
-          if (!ts || ts.is_reserved_slot || (ts.households ?? 0) <= 0 || isFriendlyToPlayer) {
+          if (!ts || ts.is_reserved_slot || (ts.households ?? 0) <= 0 || isFriendlyToPlayer
+            || (a.targetSettlementUid != null && ts.entityUid !== a.targetSettlementUid)) {
             this._removeActor(a.id);
             this.sim.pushEvent(
               isFriendlyToPlayer
@@ -13160,6 +13570,10 @@ window.HedongActors = (() => {
             continue;
           }
           if (a.provId === ts.anchor_id) {
+            if (this._interceptProtectedRaid(a, ts)) {
+              this._removeActor(a.id);
+              continue;
+            }
             const beforeHh = Math.max(0, Math.round(ts.households ?? 25));
             this.sim.recordNpcBattleLoss(ts);
             const isGreat = (a.maxHp || 22) >= 30;
@@ -13699,6 +14113,7 @@ window.HedongActors = (() => {
         originSettlementId: unit.originSettlementId || unit.sourceSettlementId || 'player_main',
         leaderId: isPlayerSide ? (unit.leaderId ?? this.corpsLeaders[this._getDefaultCorpsIdForActor(unit)] ?? null) : null,
         isPatrolGuard: Boolean(unit.isPatrolGuard),
+        ...(unit.role === 'outpost_relief' ? { warFaction: unit.faction } : {}),
         isPrimary: false,
       });
       unit.deployedInCombatId = cb.id;
@@ -13801,6 +14216,7 @@ window.HedongActors = (() => {
 
     _distributeEnemyUnitsAfterEnd(cb) {
       if (!cb || !cb.enemy) return;
+      if (cb.enemy.role === 'outpost_garrison') this._formationStats(cb, 'enemy');
       const units = (cb.enemyUnits && cb.enemyUnits.length > 0)
         ? cb.enemyUnits
         : [{ id: cb.enemy.id, name: cb.enemy.name, contributeHp: cb.enemy.hp, origMaxHp: cb.enemy.maxHp || cb.enemy.hp, isPrimary: true }];
@@ -13809,6 +14225,12 @@ window.HedongActors = (() => {
       for (const eu of units) {
         const ea = this.actors.find((a) => a.id === eu.id);
         if (!ea) continue;
+        if (ea.role === 'outpost_garrison') {
+          const outpost = this.sim.frontierOutposts.find((op) => op.id === ea.outpostId);
+          if (outpost) outpost.garrisonMen = Math.max(0, Math.round(eu.liveHp || 0));
+          this._removeActor(ea.id);
+          continue;
+        }
         if (ea.role === 'village_defender') {
           this._removeActor(ea.id);
           continue;
@@ -14331,6 +14753,28 @@ window.HedongActors = (() => {
         this.focusedCombatId = this.combats[0]?.id || null;
         if (!this.focusedCombatId) this.combatDrawerOpen = false;
       }
+      if (c.enemyUnits?.some((entry) => this.actors.some((a) => a.id === entry.id && a.role === 'outpost_relief'))) {
+        this._formationStats(c, 'enemy');
+        for (const entry of c.enemyUnits) {
+          const unit = this.actors.find((a) => a.id === entry.id && a.role === 'outpost_relief');
+          if (unit) this._returnOutpostRelief(unit, entry.liveHp);
+        }
+      }
+
+      if (c.enemy.role === 'outpost_garrison') {
+        const outpost = this.sim.frontierOutposts.find((op) => op.id === c.enemy.outpostId);
+        this._distributeCombatUnitsAfterEnd(c, outcome === 'win');
+        if (outcome === 'win' && this._demolishEnemyOutpost(outpost, false)) {
+          for (const entry of c.enemyUnits) this._removeActor(entry.id);
+          this.sim.flags.hasWonBattle = true;
+          this.audio?.play('found');
+        } else {
+          this._distributeEnemyUnitsAfterEnd(c);
+          if (outpost) this.sim.pushEvent(`【攻哨未克】${outpost.name}仍存，守军余 ${outpost.garrisonMen} 人。`);
+        }
+        this.syncMobilizedLabor();
+        return;
+      }
 
       if (c.historicalWarId) {
         const expedition = this.sim.nomadExpeditions.find((e) => e.warId === c.historicalWarId);
@@ -14338,7 +14782,7 @@ window.HedongActors = (() => {
           this._formationStats(c, side);
           for (const unit of c[side + 'Units']) {
             const actor = this.actors.find((item) => item.id === unit.id);
-            if (!actor) continue;
+            if (!actor || actor.role === 'outpost_relief') continue;
             actor.hp = unit.liveHp;
             if (actor.role === 'village_defender' || unit.liveHp <= 0) this._removeActor(actor.id);
             else {
@@ -14373,7 +14817,8 @@ window.HedongActors = (() => {
       const campaign = this._campaignFor(c.campaignId);
       const sponsor = this._campaignSponsor(campaign);
 
-      const enemyActors = (c.enemyUnits && c.enemyUnits.length > 0) ? c.enemyUnits : [{ id: c.enemy.id }];
+      const enemyActors = (c.enemyUnits && c.enemyUnits.length > 0)
+        ? c.enemyUnits.filter((entry) => !entry.id.startsWith('outpost_relief_')) : [{ id: c.enemy.id }];
 
       if (outcome === 'mutual_wipe') {
         this._distributeCombatUnitsAfterEnd(c, false);
@@ -14801,7 +15246,8 @@ window.HedongActors = (() => {
       this.banditPurgeUntil = { ...(saved.banditPurgeUntil || {}) };
       this.actors = JSON.parse(JSON.stringify(saved.actors));
       for (const actor of this.actors) {
-        if (actor.role === 'nomad_raider' && actor.nomadState === 'raiding' && actor.targetSettlementUid == null) {
+        if ((actor.role === 'mercenary_raider' || (actor.role === 'nomad_raider' && actor.nomadState === 'raiding'))
+          && actor.targetSettlementUid == null) {
           actor.targetSettlementUid = this.sim.settlementById.get(actor.targetSettlementId)?.entityUid ?? null;
         }
       }

@@ -429,6 +429,8 @@ window.HedongWar = (() => {
         const subj = this.sim.settlementById.get(target.contestedSubjectId || target.id);
         if (subj && !subj.is_reserved_slot) {
           subj.protectorId = null;
+          subj.nominalProtectorUid = null;
+          subj.nominalProtectorKey = null;
           subj.suzerainId = null;
           subj.suzerainSettlementId = null;
           subj.suzerainEntityUid = null;
@@ -440,9 +442,7 @@ window.HedongWar = (() => {
           subj.subType = 'neutral';
           subj.affiliation = 'neutral';
           if ((origin.tier || 1) >= 4 && subj.owner === 'neutral' && (subj.tier || 1) <= 3) {
-            subj.protectorId = origin.id;
-            subj.subType = 'nominal';
-            subj.affiliation = origin.owner;
+            this.sim._assignNominalProtection(subj, origin);
           }
           target.releasedProtection = true;
         }

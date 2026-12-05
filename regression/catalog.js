@@ -49,6 +49,7 @@ const groups = {
     check('v71', 'hud'), check('v74'), check('v94_refugee_relief_halfspeed'),
   ],
   nomad: [check('nomad_court'), check('npc_punitive')],
+  outpost: [check('outpost_orders_v014')],
   migration: [
     check('v90_roaming_bandits'), check('v94_refugee_relief_halfspeed'),
     check('refugee_bandit_evolution_v012', 'refugee-settlement', 'camp-lifecycle'),

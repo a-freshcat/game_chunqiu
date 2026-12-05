@@ -165,4 +165,95 @@ function makeWorld() {
   console.log('[PASS] 3. T4 player outpost build, garrison, direct mobilize, patrol base, caravan HQ, custom route & save/load');
 }
 
+// 4. Hostile outpost assault, retreat, and combat save/load
+{
+  const { sim, actors } = makeWorld();
+  const outpost = sim.frontierOutposts.find((o) => o.owner === 'jieyi');
+  assert.ok(outpost);
+  sim.revealAroundProvs([outpost.anchor_id], 2, true);
+  const near = sim.provById.get(outpost.anchor_id).neighbors.find((edge) => actors._canCrossDryEdge(edge.id, outpost.anchor_id));
+  assert.ok(near);
+  const army = { id: 'outpost_test_army', name: '前哨验收军', role: 'player_army', faction: 'player',
+    unitKey: 'unit_inf_bronze', provId: near.id, hp: 220, maxHp: 220, morale: 95, maxMorale: 95,
+    originSettlementId: sim.playerSettlementId, path: [], stepProgress: 0 };
+  const village = sim.settlements.find((s) => !s.is_reserved_slot && s.owner === 'neutral' && s.tier < 3);
+  const tile = sim.provById.get(outpost.anchor_id);
+  Object.assign(village, { anchor_id: tile.id, pos_px: [...tile.centroid_px], pos_200: [...tile.centroid_200] });
+  tile.settlement_id = village.id;
+  const villageBefore = [village.households, village.owner, village.subType];
+  actors.actors = [army];
+  assert.equal(actors.orderAttackOutpost(outpost.id, army.id).ok, false, 'Neutral garrisons may not be attacked');
+  assert.equal(army.targetOutpostId, undefined);
+  sim.diplomacy.jieyi = 'hostile';
+  assert.ok(actors.orderAttackOutpost(outpost.id, army.id).ok);
+  assert.equal(army.targetOutpostId, outpost.id);
+  army.stepProgress = 0.99;
+  actors.stepDay();
+  const firstBattle = actors.getCombatAtProv(outpost.anchor_id);
+  assert.equal(firstBattle?.enemy.role, 'outpost_garrison', JSON.stringify({
+    from: near.id, target: outpost.anchor_id, current: army.provId, path: army.path, order: army.targetOutpostId,
+  }));
+  assert.equal(firstBattle.isVillageAttack, false);
+  firstBattle.enemy.hp -= 2;
+  assert.ok(actors.retreatFromCombat(firstBattle.id, { bypassLock: true }).ok);
+  assert.ok(sim.frontierOutposts.includes(outpost));
+  assert.equal(outpost.garrisonMen, firstBattle.enemy.hp);
+  assert.ok(!actors.actors.some((a) => a.role === 'outpost_garrison'));
+  assert.equal(army.targetOutpostId, undefined);
+
+  sim.totalDays += 2;
+  army.provId = outpost.anchor_id;
+  assert.ok(actors.orderAttackOutpost(outpost.id, army.id).ok);
+  const sim2 = new HedongSim.SimEngine(BALANCE_CONFIG_V5, PROVINCES_V5_META);
+  assert.ok(sim2.importState(sim.exportState()));
+  const actors2 = new HedongActors.ActorsManager(sim2, null);
+  assert.ok(actors2.importActorsState(actors.exportActorsState()));
+  const reopened = actors2.getCombatAtProv(outpost.anchor_id);
+  assert.equal(reopened?.enemy.outpostId, outpost.id);
+  const woodBefore = sim2.resources.wood;
+  const wealthBefore = sim2.resources.wealth;
+  reopened.enemy.morale = 1;
+  reopened.stance = 'assault';
+  actors2._tickCombatDay();
+  assert.ok(!sim2.frontierOutposts.some((o) => o.id === outpost.id),
+    'A winning assault must dismantle the outpost. Guard: ' + sim2.frontierOutposts.find((o) => o.id === outpost.id)?.garrisonMen);
+  assert.equal(sim2.resources.wood, woodBefore + 15);
+  assert.equal(sim2.resources.wealth, wealthBefore + 10);
+  assert.equal(actors2.pendingConquest, null);
+  const sharedTileVillage = sim2.settlementById.get(village.id);
+  assert.deepEqual([sharedTileVillage.households, sharedTileVillage.owner, sharedTileVillage.subType], villageBefore);
+  assert.equal(actors2.orderAttackOutpost(outpost.id, army.id).ok, false);
+  console.log('[PASS] 4. Hostile outpost assault, retreat, battle reload, one-time spoils, and shared village safety');
+}
+
+// 5. Empty outpost removal and initialization migration
+{
+  const { sim, actors } = makeWorld();
+  const outpost = sim.frontierOutposts.find((o) => o.owner === 'jieyi');
+  sim.frontierOutposts = [outpost];
+  sim.diplomacy.jieyi = 'hostile';
+  sim.revealAroundProvs([outpost.anchor_id], 1, true);
+  outpost.garrisonMen = 0;
+  const army = { id: 'outpost_empty_test', name: '前哨验收军', role: 'player_army', faction: 'player',
+    unitKey: 'unit_inf_bronze', provId: outpost.anchor_id, hp: 10, maxHp: 10, morale: 80, maxMorale: 80,
+    originSettlementId: sim.playerSettlementId, path: [], stepProgress: 0 };
+  const relief = { id: 'outpost_old_relief', role: 'outpost_relief', faction: outpost.owner, reliefOutpostId: outpost.id };
+  actors.actors = [army, relief];
+  const woodBefore = sim.resources.wood;
+  assert.ok(actors.orderAttackOutpost(outpost.id, army.id).ok);
+  assert.equal(sim.resources.wood, woodBefore + 15);
+  assert.equal(actors.combats.length, 0);
+  assert.deepEqual(sim.frontierOutposts, []);
+  assert.ok(!actors.actors.includes(relief));
+  const saved = sim.exportState();
+  const restored = new HedongSim.SimEngine(BALANCE_CONFIG_V5, PROVINCES_V5_META);
+  assert.ok(restored.importState(saved));
+  assert.deepEqual(restored.frontierOutposts, [], 'Removed outposts must stay removed after reload');
+  delete saved.frontierOutposts;
+  delete saved.outpostsInitialized;
+  assert.ok(restored.importState(saved));
+  assert.ok(restored.frontierOutposts.length > 0, 'Saves predating the feature receive initial outposts');
+  console.log('[PASS] 5. Empty outpost removal, defense cleanup, and no respawn after reload');
+}
+
 console.log('ALL NOMAD, PATROL ROUTE & T4 FRONTIER OUTPOST CHECKS PASSED!');
