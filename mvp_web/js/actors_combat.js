@@ -1715,7 +1715,6 @@ window.HedongActors = (() => {
       const avail = Math.max(0, Math.round(op.garrisonMen || 0));
       const men = count == null ? avail : Math.min(avail, Math.max(1, Math.round(Number(count) || 0)));
       if (men <= 0) return { ok: false, msg: `「${op.name}」当前无驻扎征召兵可拉出。` };
-      op.garrisonMen = Math.max(0, avail - men);
       const army = this.mobilizeMilitia(op.anchor_id, men, false, {
         sourceSettlementId: this.sim.playerSettlementId,
         originSettlementId: this.sim.playerSettlementId,
@@ -1724,11 +1723,12 @@ window.HedongActors = (() => {
         separate: true,
       });
       if (!army) {
-        op.garrisonMen = avail;
-        return { ok: false, msg: '前哨驻军成编失败。' };
+        return { ok: false, msg: '本邑可征兵额已满，前哨驻军暂无法拉出成编。' };
       }
-      this.sim.pushEvent(`【前哨出兵】自「${op.name}」就地拉出 ${men} 名戍军成编出征（前哨余驻 ${op.garrisonMen} 人）！`);
-      return { ok: true, army, men };
+      const actualMen = Math.max(1, Math.min(avail, Math.round(army.hp || men)));
+      op.garrisonMen = Math.max(0, avail - actualMen);
+      this.sim.pushEvent(`【前哨出兵】自「${op.name}」就地拉出 ${actualMen} 名戍军成编出征（前哨余驻 ${op.garrisonMen} 人）！`);
+      return { ok: true, army, men: actualMen };
     }
 
     _outpostReliefRoute(from, to, range = 3) {

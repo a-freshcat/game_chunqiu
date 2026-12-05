@@ -2685,6 +2685,33 @@ window.HedongHUD = (() => {
         $('inspect-details').replaceChildren();
         $('outpost-inspect-garrison').textContent = `驻军 ${outpost.garrisonMen}/${outpost.maxGarrison}`;
         $('outpost-inspect-owner').textContent = defense;
+        const ownActs = $('outpost-inspect-actions');
+        if (ownActs) {
+          if (outpost.owner === 'player') {
+            const maxG = outpost.maxGarrison || 40;
+            const upCheck = typeof sim.canUpgradeOutpost === 'function'
+              ? sim.canUpgradeOutpost(outpost.id)
+              : { ok: false, msg: '已满级', nextSpec: null };
+            const uc = upCheck.nextSpec?.upgradeCost || null;
+            const isPatBase = sim.patrolBaseOutpostId === outpost.id;
+            const isCarBase = sim.caravanHomeOutpostId === outpost.id;
+            ownActs.innerHTML = `
+              <button class="npc-btn warn" type="button" data-op-act="mobilize" data-op-id="${outpost.id}" ${(outpost.garrisonMen || 0) <= 0 ? 'disabled' : ''}>⚔ 就地拉兵出征</button>
+              <button class="npc-btn" type="button" data-op-act="add10" data-op-id="${outpost.id}" ${(outpost.garrisonMen || 0) >= maxG ? 'disabled' : ''}>+10屯兵</button>
+              <button class="npc-btn" type="button" data-op-act="sub10" data-op-id="${outpost.id}" ${(outpost.garrisonMen || 0) <= 0 ? 'disabled' : ''}>-10撤兵</button>
+              <button class="npc-btn" type="button" data-op-act="fill" data-op-id="${outpost.id}" ${(outpost.garrisonMen || 0) >= maxG ? 'disabled' : ''}>满编</button>
+              ${lv >= 3
+                ? '<button class="npc-btn" type="button" disabled>★ 已满级</button>'
+                : `<button class="npc-btn" type="button" data-op-act="upgrade" data-op-id="${outpost.id}" ${upCheck.ok ? '' : 'disabled'} title="${upCheck.msg || ''}">⬆ 升Lv.${lv + 1}${uc ? `（${uc.wood}木${uc.wealth}财${uc.copper ? `${uc.copper}铜` : ''}）` : ''}</button>`}
+              <button class="npc-btn ${isPatBase ? 'active' : ''}" type="button" data-op-act="patrol_base" data-op-id="${outpost.id}">${isPatBase ? '★ 巡卫基地' : '设巡卫基地'}</button>
+              <button class="npc-btn ${isCarBase ? 'active' : ''}" type="button" data-op-act="caravan_hq" data-op-id="${outpost.id}">${isCarBase ? '★ 商队总部' : '设商队总部'}</button>
+            `;
+            ownActs.hidden = false;
+          } else {
+            ownActs.innerHTML = '';
+            ownActs.hidden = true;
+          }
+        }
         const attack = $('btn-attack-outpost');
         const hint = $('outpost-assault-hint');
         const check = outpost.owner !== 'player' ? actorsMgr.canAttackOutpost(outpost.id) : null;
@@ -6403,7 +6430,7 @@ window.HedongHUD = (() => {
       audio.play('click');
       refreshAll();
     });
-    $('outpost-manage-list')?.addEventListener('click', (e) => {
+    const handleOutpostActionClick = (e) => {
       const btn = e.target.closest?.('button[data-op-act]');
       if (!btn) return;
       audio.unlock();
@@ -6421,8 +6448,14 @@ window.HedongHUD = (() => {
       } else if (act === 'upgrade') {
         res = typeof sim.upgradeOutpost === 'function' ? sim.upgradeOutpost(opId) : { ok: false, msg: '不支持升级。' };
         if (res?.ok && sim.patrolBaseOutpostId === opId) actorsMgr.applyPlayerCustomPatrolRoute?.();
-      } else if (act === 'mobilize') res = actorsMgr.mobilizeFromOutpost(opId);
-      else if (act === 'patrol_base') {
+      } else if (act === 'mobilize') {
+        res = actorsMgr.mobilizeFromOutpost(opId);
+        if (res?.ok && res.army) {
+          selectedActorId = res.army.id;
+          inspectedOutpostId = null;
+          inspectedProvId = res.army.provId;
+        }
+      } else if (act === 'patrol_base') {
         res = sim.setPatrolBaseOutpost(sim.patrolBaseOutpostId === opId ? null : opId);
         actorsMgr.applyPlayerCustomPatrolRoute?.();
       } else if (act === 'caravan_hq') {
@@ -6431,7 +6464,9 @@ window.HedongHUD = (() => {
       if (res && !res.ok && res.msg) sim.emitToast?.(res.msg);
       audio.play(res?.ok ? 'policy' : 'click');
       refreshAll();
-    });
+    };
+    $('outpost-manage-list')?.addEventListener('click', handleOutpostActionClick);
+    $('outpost-inspect-actions')?.addEventListener('click', handleOutpostActionClick);
 
     $('act-relief').addEventListener('click', () => {
       audio.unlock();

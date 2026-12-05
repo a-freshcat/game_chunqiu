@@ -1282,6 +1282,18 @@ window.HedongCompanion = (() => {
             ...(proj.targetKey ? { targetKey: proj.targetKey } : {}),
           });
         }
+        // 2.5 荒滩寻盐（应急采盐 + 解锁土法煎盐，与主玩家同口径，冷却 2 季）
+        const forecastForSalt = this.sim.forecastSeatSeason(ALLY);
+        const saltNeedNow = forecastForSalt?.saltNeed || 10;
+        if ((seat.resources?.salt || 0) < Math.max(30, saltNeedNow * 3) && this.sim.canSeatForageSalt?.(ALLY)?.ok) {
+          choices.push(action(
+            'forage_salt',
+            seat.bitterSaltUnlocked
+              ? '荒滩寻盐（耗 15 粮 8 木，应急采得 14 盐 · 冷却 2 季）'
+              : '荒滩寻盐（耗 15 粮 8 木，采得 14 盐并解锁土法煎盐 · 冷却 2 季）',
+            home.id
+          ));
+        }
         // 3. 劳力调配（单步合法转移，复用引擎规则）
         const arableCap = this.sim.getSettlementArableCap(home);
         const shiftSpecs = [
@@ -1292,6 +1304,13 @@ window.HedongCompanion = (() => {
           ['water', 'farm', 1, '调 1 户水利转回农耕'],
           ['recon', 'farm', 1, '撤回 1 户斥候归农'],
         ];
+        if (seat.bitterSaltUnlocked) {
+          shiftSpecs.unshift(
+            ['farm', 'salt', 1, '调 1 户农耕煎熬苦盐（每季耗 5 木产 6 盐）'],
+            ['craft', 'salt', 1, '调 1 户采伐转入煎熬苦盐（每季耗 5 木产 6 盐）'],
+            ['salt', 'farm', 1, '撤回 1 户煎盐归农']
+          );
+        }
         if (seat.roadProject?.active) {
           shiftSpecs.unshift(['farm', 'road', 1, '调 1 户农耕投入修路'], ['craft', 'road', 1, '调 1 户采伐投入修路']);
         }
@@ -1299,6 +1318,7 @@ window.HedongCompanion = (() => {
           if ((labor[fromSlot] || 0) < count) continue;
           if (toSlot === 'farm' && (labor.farm || 0) + count > arableCap) continue;
           if (toSlot === 'recon' && (labor.recon || 0) + count > 2) continue;
+          if (toSlot === 'salt' && (!seat.bitterSaltUnlocked || (labor.salt || 0) + count > 2)) continue;
           if (toSlot === 'road' && !seat.roadProject?.active) continue;
           choices.push({ id: 'labor_shift', label, target: `${fromSlot}->${toSlot}:${count}`, unitId: null, fromSlot, toSlot, count });
         }
@@ -1509,6 +1529,27 @@ window.HedongCompanion = (() => {
             }))
           : undefined,
         seasonForecast: side === ALLY ? forecast : null,
+        saltStatus: side === ALLY && seat ? (() => {
+          const forageChk = this.sim.canSeatForageSalt?.(ALLY) || { ok: false, msg: '' };
+          const storesSalt = Number((seat.resources?.salt || 0).toFixed(1));
+          const needSalt = forecast?.saltNeed || 0;
+          const gainSalt = forecast?.saltGain || 0;
+          const low = storesSalt < Math.max(15, needSalt * 2);
+          return {
+            stores: storesSalt,
+            seasonNeed: needSalt,
+            seasonGain: gainSalt,
+            bitterSaltUnlocked: Boolean(seat.bitterSaltUnlocked),
+            saltLabor: seat.labor?.salt || 0,
+            forageAvailable: Boolean(forageChk.ok),
+            forageReason: forageChk.ok ? null : (forageChk.msg || null),
+            warning: low
+              ? (seat.bitterSaltUnlocked
+                ? '存盐偏紧：可调拨劳力至 salt 煎熬苦盐（每户每季耗 5 木产 6 盐）、执行 forage_salt 荒滩寻盐，或修通官道后派商队买盐。'
+                : '存盐偏紧：可执行 forage_salt 荒滩寻盐（耗 15 粮 8 木得 14 盐并解锁土法煎盐），或修通官道后派商队买盐。')
+              : null,
+          };
+        })() : undefined,
         ownedUnits: ownUnits,
         visibleUnits,
         visibleSettlements: side === ALLY ? visibleSettlements : undefined,
@@ -1599,6 +1640,9 @@ window.HedongCompanion = (() => {
         case 'labor_shift':
           res = this.sim.shiftSeatLabor(ALLY, choice.fromSlot, choice.toSlot, choice.count);
           if (res.ok) this.syncCompanionScout();
+          break;
+        case 'forage_salt':
+          res = this.sim.executeSeatForageSalt(ALLY);
           break;
         case 'construct':
           res = this.sim.executeSeatConstruction(ALLY, choice.target, choice.targetKey ? { targetKey: choice.targetKey } : {});

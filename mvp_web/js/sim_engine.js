@@ -6864,7 +6864,10 @@ window.HedongSim = (() => {
       if (slot === 'road' && delta > 0 && (!seat.roadProject || !seat.roadProject.active)) {
         return { ok: false, msg: '尚未开工修路，不可调拨筑路民夫。' };
       }
-      if (slot === 'salt' && delta > 0) return { ok: false, msg: '尚未解锁土法煎盐。' };
+      if (slot === 'salt' && delta > 0) {
+        if (!seat.bitterSaltUnlocked) return { ok: false, msg: '尚未解锁土法煎盐（须先执行荒滩寻盐发现碱滩）。' };
+        if ((seat.labor.salt || 0) + delta > 2) return { ok: false, msg: '土法煎盐编制上限为 2 户。' };
+      }
       if (slot === 'farm' && delta > 0) {
         const arableCap = this.getSettlementArableCap(s);
         if ((seat.labor.farm || 0) + delta > arableCap) return { ok: false, msg: `农耕户数已达可耕地上限（${arableCap} 户）。` };
@@ -7205,6 +7208,12 @@ window.HedongSim = (() => {
         + (hh.serf || 0) * (Number(this.keyIndex?.serf_salt_qtr?.['基准数值']) || 0.5);
       const saltNeed = Number((rawSaltNeed * 0.65).toFixed(1));
       const woodGain = Math.round((seat.labor.craft || 0) * 8 * highStabBonusMult);
+      const saltLabor = seat.bitterSaltUnlocked ? Math.max(0, Math.floor(seat.labor.salt || 0)) : 0;
+      const rawSaltWoodCost = saltLabor * 5;
+      const canBoilSalt = saltLabor > 0 && ((seat.resources?.wood || 0) + woodGain) >= rawSaltWoodCost;
+      const saltWoodCost = canBoilSalt ? rawSaltWoodCost : 0;
+      const saltGain = canBoilSalt ? Number((saltLabor * 6).toFixed(1)) : 0;
+      const netSalt = Number((saltGain - saltNeed).toFixed(1));
       const wealthGain = Math.round(freeHh * (seat.taxRate || 0.25) * 3.2 + (seat.labor.trade || 0) * 8);
       return {
         waterDist: wd,
@@ -7217,9 +7226,54 @@ window.HedongSim = (() => {
         civilianGrainNeed,
         netPublicGrain: Math.round(grossPublic - civilianGrainNeed),
         saltNeed,
+        saltGain,
+        saltWoodCost,
+        netSalt,
+        bitterSaltUnlocked: Boolean(seat.bitterSaltUnlocked),
         woodGain,
         wealthGain,
       };
+    }
+
+    canSeatForageSalt(seatId = 'companion') {
+      const seat = this.getSeatState(seatId);
+      const s = this.getSeatSettlement(seatId);
+      if (!seat || !s) return { ok: false, msg: '尚未立邑，无法荒滩寻盐。' };
+      const cdUntil = Number(seat.saltForageCooldownSeason) || 0;
+      if ((this.seasonCount || 0) < cdUntil) {
+        return { ok: false, msg: `荒滩寻盐冷却中（还需 ${cdUntil - (this.seasonCount || 0)} 季）。` };
+      }
+      if ((seat.resources?.grain || 0) < 15 || (seat.resources?.wood || 0) < 8) {
+        return { ok: false, msg: '荒滩寻盐需备 15 粮、8 木石。' };
+      }
+      return { ok: true, msg: '' };
+    }
+
+    executeSeatForageSalt(seatId = 'companion') {
+      const chk = this.canSeatForageSalt(seatId);
+      if (!chk.ok) return chk;
+      const seat = this.getSeatState(seatId);
+      const s = this.getSeatSettlement(seatId);
+      const firstUnlock = !seat.bitterSaltUnlocked;
+      seat.resources.grain = Math.max(0, Math.round((seat.resources.grain || 0) - 15));
+      seat.resources.wood = Math.max(0, Math.round((seat.resources.wood || 0) - 8));
+      const gain = 14;
+      seat.resources.salt = Number(((seat.resources.salt || 0) + gain).toFixed(1));
+      seat.bitterSaltUnlocked = true;
+      seat.saltForageCooldownSeason = (this.seasonCount || 0) + 2;
+      const msg = firstUnlock
+        ? `【荒滩寻盐】${s.name}民户于碱滩刮卤采得 ${gain} 盐（耗 15 粮 8 木），并探明碱地解锁土法煎盐（可调拨 salt 劳力自产苦盐）！`
+        : `【荒滩寻盐】${s.name}民户于碱滩刮卤采得 ${gain} 盐（耗 15 粮 8 木，余盐 ${seat.resources.salt}）。`;
+      this._pushSeatEngineEvent(seat, {
+        type: 'salt_foraged',
+        dedupKey: `salt_foraged:${this.seasonCount}:${this.totalDays}`,
+        day: this.totalDays,
+        gain,
+        unlockedBitterSalt: firstUnlock,
+        summary: msg,
+      });
+      if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
+      return { ok: true, gain, unlockedBitterSalt: firstUnlock, msg };
     }
 
     settleSeatSeason(seatId = 'companion') {
@@ -7230,8 +7284,8 @@ window.HedongSim = (() => {
       const f = this.forecastSeatSeason(seatId);
       if (!f) return null;
       seat.resources.grain = Math.max(0, Math.round((seat.resources.grain || 0) + f.grossPublic - f.civilianGrainNeed));
-      seat.resources.wood = Math.max(0, Math.round((seat.resources.wood || 0) + f.woodGain));
-      seat.resources.salt = Math.max(0, Number(((seat.resources.salt || 0) - f.saltNeed).toFixed(1)));
+      seat.resources.wood = Math.max(0, Math.round((seat.resources.wood || 0) + f.woodGain - (f.saltWoodCost || 0)));
+      seat.resources.salt = Math.max(0, Number(((seat.resources.salt || 0) + (f.saltGain || 0) - f.saltNeed).toFixed(1)));
       seat.resources.wealth = Math.max(0, Math.round((seat.resources.wealth || 0) + f.wealthGain));
       // 稳定度与自然生息（与玩家同口径）
       if (seat.resources.grain <= 0) {

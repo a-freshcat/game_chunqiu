@@ -426,6 +426,65 @@ async function testDiplomacyChatVassalDualBadgesAndSaveLoad(personaCard) {
   assert.equal(reopened.campaign.state.messages.length, campaign.state.messages.length, 'chat history preserved');
 }
 
+async function testCompanionSaltForageAndBoiling(personaCard) {
+  const { sim, campaign } = createSandboxWorld('farm', 'easy', personaCard);
+  const pTile = sim.findBestFoundingCandidate();
+  sim.foundSettlement(pTile, 'player');
+  const aiCand = campaign.actions('companion')[0];
+  assert.ok(aiCand && aiCand.id === 'found_settlement');
+  const founded = campaign.execute('companion', { ...aiCand, customName: '碱滩试邑' });
+  assert.ok(founded.ok);
+
+  const seat = sim.companionSeat;
+  seat.resources.salt = 0;
+  seat.resources.grain = 200;
+  seat.resources.wood = 80;
+
+  // Before forage: saltStatus warning + forage_salt available, but labor->salt NOT yet unlocked
+  const obsBefore = campaign.observe('companion', true);
+  assert.ok(obsBefore.saltStatus && obsBefore.saltStatus.warning, 'Low salt must emit saltStatus.warning for companion');
+  assert.equal(obsBefore.saltStatus.forageAvailable, true);
+  assert.equal(obsBefore.saltStatus.bitterSaltUnlocked, false);
+  const actsBefore = campaign.actions('companion');
+  const forageAct = actsBefore.find((a) => a.id === 'forage_salt');
+  assert.ok(forageAct, 'forage_salt action must be offered when companion salt is low');
+  assert.equal(actsBefore.some((a) => a.id === 'labor_shift' && a.toSlot === 'salt'), false, 'labor->salt locked before forage');
+
+  // Execute forage_salt -> +14 salt, -15 grain, -8 wood, unlocks bitterSaltUnlocked, enters 2-season cooldown
+  const forageRes = campaign.execute('companion', forageAct);
+  assert.ok(forageRes.ok, forageRes.message);
+  assert.equal(seat.resources.salt, 14);
+  assert.equal(seat.resources.grain, 185);
+  assert.equal(seat.resources.wood, 72);
+  assert.equal(seat.bitterSaltUnlocked, true);
+  assert.equal(sim.canSeatForageSalt('companion').ok, false, 'forage_salt must be on cooldown');
+
+  // Now labor_shift -> salt is available
+  const actsAfter = campaign.actions('companion');
+  const shiftSalt = actsAfter.find((a) => a.id === 'labor_shift' && a.toSlot === 'salt');
+  assert.ok(shiftSalt, 'labor_shift to salt must unlock after forage_salt');
+  const shiftRes = campaign.execute('companion', shiftSalt);
+  assert.ok(shiftRes.ok, shiftRes.message);
+  assert.equal(seat.labor.salt, 1);
+
+  // Forecast & season settlement produce +6 salt at cost of 5 wood
+  const fc = sim.forecastSeatSeason('companion');
+  assert.equal(fc.saltGain, 6);
+  assert.equal(fc.saltWoodCost, 5);
+  const saltBeforeSettle = seat.resources.salt;
+  sim.settleSeatSeason('companion');
+  const expectedSalt = Math.max(0, Number((saltBeforeSettle + 6 - fc.saltNeed).toFixed(1)));
+  assert.equal(seat.resources.salt, expectedSalt, 'settleSeatSeason must apply bitter salt production');
+
+  // Save/load preserves bitterSaltUnlocked and salt labor
+  const saved = sim.exportState();
+  const sim2 = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
+  sim2.initCampaign('farm', 'easy');
+  assert.ok(sim2.importState(saved));
+  assert.equal(sim2.companionSeat.bitterSaltUnlocked, true);
+  assert.equal(sim2.companionSeat.labor.salt, 1);
+}
+
 (async () => {
   const personaA = await testPersonaGenerationEditAndNoFallback();
   console.log('[PASS] 1. Persona card AI generation, edit, no-local-fallback & zero key leak in prompts');
@@ -463,6 +522,9 @@ async function testDiplomacyChatVassalDualBadgesAndSaveLoad(personaCard) {
 
   await testDiplomacyChatVassalDualBadgesAndSaveLoad(personaA);
   console.log('[PASS] 4. Neutral chat after contact, verbal!=alliance, formal alliance->盟友, vassal dual tags & save/load round-trip with zero key export');
+
+  await testCompanionSaltForageAndBoiling(personaA);
+  console.log('[PASS] 5. Companion seat forage_salt, bitterSaltUnlocked, labor.salt seasonal output, saltStatus warning & save/load');
 
   console.log('ALL SANDBOX COMPANION ACCEPTANCE CHECKS (MOCKED/CONTROLLED MODEL) PASSED!');
 })().catch((err) => {
