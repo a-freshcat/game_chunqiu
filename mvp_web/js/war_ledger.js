@@ -639,7 +639,10 @@ window.HedongWar = (() => {
       }
       for (const unit of [...(combat.playerUnits || []), ...(combat.enemyUnits || [])]) {
         const actor = this.actors.actors.find((item) => item.id === unit.id);
-        const side = this.side(actor) || unit.warFaction;
+        let side = this.side(actor) || unit.warFaction;
+        if (side === 'neutral') {
+          side = actor?.homeSettlementId || actor?.sourceSettlementId || combat.targetSettlement?.id || war.enemy || side;
+        }
         if (!side) continue;
         unit.warFaction = side;
         if (!entry.participants.includes(side)) entry.participants.push(side);
@@ -713,14 +716,68 @@ window.HedongWar = (() => {
     capture(target, gains) {
       for (const war of this.wars) {
         if (war.campaignKey || war.status !== 'active' || !war.targets.some((item) => item.id === target.id)) continue;
+        const tEntry = war.targets.find((item) => item.id === target.id);
+        if (tEntry) {
+          tEntry.state = target.is_reserved_slot ? 'razed' : 'settled';
+        }
         const battle = [...war.battles].reverse().find((entry) => entry.target === target.id && entry.claimant && !entry.disposition);
-        if (!battle) continue;
-        battle.disposition = target.is_reserved_slot ? '夷平' : '收附';
-        war.participants[battle.claimant] ||= amounts();
-        const stats = war.participants[battle.claimant];
-        for (const key of ['grain', 'wealth', 'salt']) stats[key] += Math.max(0, Number(gains[key]) || 0);
-        if (!target.is_reserved_slot) stats.objectives += 1;
+        if (battle) {
+          battle.disposition = target.is_reserved_slot ? '夷平' : '收附';
+          war.participants[battle.claimant] ||= amounts();
+          const stats = war.participants[battle.claimant];
+          for (const key of ['grain', 'wealth', 'salt']) stats[key] += Math.max(0, Number(gains[key]) || 0);
+          stats.objectives += 1;
+        }
+        this.tryAutoCloseDefeatedWar(war);
       }
+    }
+
+    _enemyStillExists(war) {
+      if (!war || !war.enemy) return false;
+      const byId = this.sim.settlementById.get(war.enemy);
+      const hasSettlement = byId
+        ? (!byId.is_reserved_slot && !['player', 'companion'].includes(byId.owner))
+        : this.sim.settlements.some((s) => !s.is_reserved_slot && s.owner === war.enemy);
+      if (hasSettlement) return true;
+      const hasArmy = this.actors.actors.some((a) => a.hp > 0
+        && ['patrol', 'hostile', 'war_reinforcement', 'town_purge'].includes(a.role)
+        && (a.faction === war.enemy || a.homeSettlementId === war.enemy || a.sourceSettlementId === war.enemy));
+      return hasArmy;
+    }
+
+    tryAutoCloseDefeatedWar(war) {
+      if (!war || war.campaignKey || war.observationOnly || war.status !== 'active') return false;
+      if (this.actors.combats.some((combat) => this.warForCombat(combat) === war)) return false;
+      if (this.actors.pendingConquest && war.targets.some((t) => t.id === this.actors.pendingConquest.settlement?.id)) return false;
+      const allResolved = war.targets.length > 0 && war.targets.every((t) => {
+        const cur = this.sim.settlementById.get(t.id);
+        return this.controlled(t) || t.state === 'razed' || Boolean(cur?.is_reserved_slot);
+      });
+      if (!allResolved || this._enemyStillExists(war)) return false;
+      const allRazed = war.targets.every((t) => {
+        const cur = this.sim.settlementById.get(t.id);
+        return t.state === 'razed' || Boolean(cur?.is_reserved_slot);
+      });
+      war.status = 'closed';
+      war.ended = this.sim.totalDays;
+      for (const t of war.targets) {
+        const cur = this.sim.settlementById.get(t.id);
+        const razed = t.state === 'razed' || Boolean(cur?.is_reserved_slot);
+        t.state = razed ? 'razed' : (this.controlled(t) ? 'settled' : 'unsettled');
+        t.heldAtPeace = this.controlled(t);
+      }
+      const reason = allRazed ? '敌方聚落已被夷平剿灭，战事告结。' : '敌方势力已悉数平定，战事告结。';
+      war.talks.push({ day: war.ended, accepted: true, reason });
+      for (const target of this.sim.settlements) {
+        if (target.owner !== war.enemy && !war.targets.some((entry) => entry.id === target.id)) continue;
+        this.sim.hostileSettlementIds.delete(target.id);
+        if (target.relation === 'hostile') target.relation = 'neutral';
+        delete this.sim.playerOffensiveWars[target.id];
+        for (const pact of Object.values(this.sim.npcAlliances)) if (pact?.wars) delete pact.wars[target.id];
+      }
+      if (this.sim.diplomacy[war.enemy] === 'hostile') this.sim.diplomacy[war.enemy] = 'neutral';
+      this.recordMilestone('peace', war);
+      return true;
     }
 
     controlled(target) {
@@ -826,6 +883,11 @@ window.HedongWar = (() => {
     }
 
     view() {
+      for (const war of this.wars) {
+        if (!war.campaignKey && !war.observationOnly && war.status === 'active') {
+          this.tryAutoCloseDefeatedWar(war);
+        }
+      }
       return this.wars.flatMap((war) => {
         if (war.observationOnly && !this.sim.spectatorMode) return [];
         const show = (target) => !war.campaignKey || war.participants.player
@@ -835,10 +897,17 @@ window.HedongWar = (() => {
         const fullReport = !war.campaignKey || targets.length === war.targets.length;
         return [{ ...clone(war), participants: fullReport ? Object.entries(war.participants).map(([id, value]) =>
           ({ id, name: id === 'coalition' ? '联军共同战果' : this.name(id), ...value })) : [],
-        allianceInvites: (war.allianceInvites || []).filter((invite) => targets.some((target) => target.id === invite.targetId)),
+        allianceInvites: (war.allianceInvites || []).filter((invite) => targets.some((target) => target.targetId === invite.targetId || target.id === invite.targetId)),
         battles: war.battles.filter((battle) => !war.campaignKey || targets.some((target) => target.id === battle.target)),
-        targets: targets.map((target) => ({ ...target, held: target.heldAtPeace ??
-          (war.campaignKey ? target.state === 'occupied' : this.controlled(target)) })) }];
+        targets: targets.map((target) => {
+          const cur = this.sim.settlementById.get(target.id);
+          const razed = !war.campaignKey && (target.state === 'razed' || Boolean(cur?.is_reserved_slot));
+          return {
+            ...target,
+            state: razed ? 'razed' : target.state,
+            held: target.heldAtPeace ?? (war.campaignKey ? target.state === 'occupied' : this.controlled(target)),
+          };
+        }) }];
       });
     }
   }

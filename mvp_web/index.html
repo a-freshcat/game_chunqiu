@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.3 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.4dev2 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -34,7 +34,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.3 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.4dev2 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -66,8 +66,9 @@
       <div class="title-quick-links" aria-label="快捷入口">
         <span class="quick-label">快捷开局</span>
         <button class="title-quick-btn" id="skip-to-sandbox" type="button">直入沙盘</button>
+        <button class="title-quick-btn" id="enter-sandbox-companion" type="button">AI 陪玩</button>
         <button class="title-quick-btn" id="enter-spectator" type="button">AI 观战 · 全图推演</button>
-        <button class="title-quick-btn" id="enter-companion" type="button">AI 陪玩 · 临晋之盟</button>
+        <button class="title-quick-btn" id="enter-companion" type="button">临晋之盟 · 固定剧本</button>
         <button class="title-quick-btn" id="enter-ai-test" type="button">AI 测试 · 固定剧本</button>
       </div>
     </aside>
@@ -139,8 +140,12 @@
 
       <section class="setup-panel" id="setup-panel" hidden>
         <div class="setup-topbar">
-          <span class="kicker">启卷定策 · 选择立足路线与离乡余资</span>
-          <button class="tool-pill" id="btn-setup-watch-prologue" type="button">▸ 观看 30 秒序幕绘卷</button>
+          <span class="kicker" id="setup-topbar-kicker">启卷定策 · 选择立足路线与离乡余资</span>
+          <div class="setup-mode-bar" id="setup-mode-bar" role="group" aria-label="开局模式">
+            <button class="tool-pill setup-mode-btn active" id="btn-setup-mode-solo" type="button" data-play-mode="solo">单人沙盘</button>
+            <button class="tool-pill setup-mode-btn" id="btn-setup-mode-ai" type="button" data-play-mode="sandbox_companion">AI 陪玩</button>
+            <button class="tool-pill" id="btn-setup-watch-prologue" type="button">▸ 观看 30 秒序幕绘卷</button>
+          </div>
         </div>
         <div class="setup-grid">
           <div class="setup-col">
@@ -175,11 +180,68 @@
             </div>
             <button class="enter-world-btn" id="enter-world" type="button">入主河东 · 踏勘立社 ▸</button>
             <div class="companion-entry">
-              <button id="setup-companion" type="button">AI 陪玩</button>
-              <button id="setup-ai-test" type="button">AI 测试</button>
+              <button id="setup-companion" type="button">临晋之盟 · 固定剧本</button>
+              <button id="setup-ai-test" type="button">AI 测试 · 固定剧本</button>
             </div>
           </div>
         </div>
+        <section class="setup-ai-box" id="setup-ai-config-section" aria-label="AI 沙盘陪玩配置" hidden>
+          <div class="setup-source-bar" id="setup-ai-source-bar" role="group" aria-label="陪玩决策来源">
+            <span class="kicker">陪玩决策来源：</span>
+            <button class="tool-pill setup-source-btn active" id="btn-setup-source-api" type="button" data-control-mode="api">模型 API 直连</button>
+            <button class="tool-pill setup-source-btn" id="btn-setup-source-bridge" type="button" data-control-mode="bridge">外部陪玩席位（本地 JSON 桥接）</button>
+          </div>
+          <div class="setup-ai-grid">
+            <div class="setup-ai-col" id="setup-ai-api-col">
+              <p class="kicker">其三 · 外部模型接口（密钥仅留内存，不写入存档、日志或提示词）</p>
+              <div class="setup-ai-form">
+                <label>请求地址 <input id="setup-ai-endpoint" type="url" value="https://api.deepseek.com/chat/completions" placeholder="http://127.0.0.1:11434/v1 或 https://.../chat/completions"></label>
+                <label>模型名称 <input id="setup-ai-model" value="deepseek-chat" placeholder="可先点下方「测试连接并获取模型」自动填充"></label>
+                <label id="setup-ai-model-select-row" hidden>可选模型 <select id="setup-ai-model-select"></select></label>
+                <label>API 密钥 <input id="setup-ai-key" type="password" autocomplete="off" placeholder="本地免密可留空；仅用于请求授权，不写入存档"></label>
+                <label>深度思考 <select id="setup-ai-thinking"><option value="deepseek">关闭（DeepSeek）</option><option value="none">关闭（reasoning_effort）</option><option value="default">接口默认</option></select></label>
+              </div>
+              <div class="setup-persona-actions">
+                <button class="tool-pill primary-pill" id="btn-setup-fetch-models" type="button">测试连接 / 获取模型列表</button>
+              </div>
+              <p class="setup-ai-status" id="setup-ai-api-status" role="status">支持填写基础地址（如 http://127.0.0.1:11434/v1）或完整 /chat/completions 地址。</p>
+              <p class="setup-ai-note">进入沙盘后，先由你择址立社，再由 AI 依据同一地图合法候选自主选址建邑；连接失败可重试，不会静默切换本地脚本。</p>
+            </div>
+            <div class="setup-ai-col" id="setup-ai-bridge-col" hidden>
+              <p class="kicker">其三 · 外部陪玩席位（本地 JSON / HTTP 桥接，无需 API 密钥）</p>
+              <p class="setup-ai-note">适合让聊天窗口中的 <b>ChatGPT</b> 或任意本地外部代理加入你正在玩的同一局：</p>
+              <ul class="setup-bridge-list">
+                <li><b>同局选址</b>：你先确认立社后，游戏自动暂停并写出 <code>bridge/state.json</code>（含局号、决策编号、外部席位可见地图与合法落脚点）。</li>
+                <li><b>指令回传</b>：外部陪玩写出 <code>bridge/command.json</code>（或 POST <code>/api/bridge/command</code>，也可在游戏内手动粘贴 JSON），游戏校验局号与编号去重后立即执行并回写 <code>bridge/receipt.json</code>。</li>
+                <li><b>按需暂停</b>：仅在建邑、来信、外交提议或你点击「等外部陪玩行动」时暂停，不每游戏日卡顿、不抢鼠标。</li>
+              </ul>
+            </div>
+            <div class="setup-ai-col">
+              <p class="kicker">其四 · AI 陪玩人设与角色卡（只影响性格、措辞与决策偏好，不越过游戏规则）</p>
+              <div class="setup-persona-input-row">
+                <textarea id="setup-ai-persona-prompt" rows="2" maxlength="240" placeholder="输入简短人设，例如：重农守信的河东旁支宗主，前期避战积粮、偏好修路固堤，重视书面盟约。"></textarea>
+                <div class="setup-persona-actions">
+                  <button class="tool-pill" id="btn-setup-generate-persona" type="button">由 AI 生成角色卡</button>
+                  <button class="tool-pill" id="btn-setup-edit-persona-manual" type="button">手动预览/编辑</button>
+                </div>
+              </div>
+              <p class="setup-ai-status" id="setup-ai-persona-status" role="status">输入人设后点击「由 AI 生成角色卡」，确认即可保存进本局。</p>
+              <div class="setup-persona-card" id="setup-persona-card-editor" hidden>
+                <div class="setup-card-fields">
+                  <label>势力/人物名号 <input id="setup-card-name" maxlength="24" placeholder="如：汾阳客宗"></label>
+                  <label>性格特质 <input id="setup-card-traits" maxlength="120" placeholder="如：审慎务实、重信守诺"></label>
+                  <label>措辞口吻 <input id="setup-card-speech" maxlength="120" placeholder="如：简明古雅、克制礼敬"></label>
+                  <label>经营与外交偏好 <input id="setup-card-priorities" maxlength="160" placeholder="如：先稳粮储与修路，再图交涉结盟"></label>
+                  <label>忌讳底线 <input id="setup-card-taboos" maxlength="120" placeholder="如：不轻启无名之战"></label>
+                  <label>一句话侧写 <input id="setup-card-summary" maxlength="200"></label>
+                </div>
+                <div class="setup-persona-actions">
+                  <button class="tool-pill primary-pill" id="btn-setup-confirm-persona" type="button">确认并锁定角色卡</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       </section>
     </div>
 
@@ -560,7 +622,38 @@
                           <option value="local">仅限近邻乡聚与戎狄</option>
                         </select>
                       </div>
-                      <div class="trade-status-line stopped" id="auto-trade-status">停运（0户）｜ 公仓红线留底：粮150 · 盐20 · 财30 · 木30</div>
+                      <div class="trade-status-line stopped" id="auto-trade-status">停运（0户）｜ 公仓红线留底：粮200 · 盐25 · 财60 · 木60</div>
+                      <details class="sub-block" id="player-export-policy-box" style="margin-top:6px;padding-top:6px">
+                        <summary class="sub-title"><span>对外交易底线与禁售设置</span><b id="export-policy-summary">超出留底可售</b></summary>
+                        <p class="hint-text" style="margin:4px 0 6px">取消勾选即禁止对外出售（AI/陪玩/自动商队均不可买走）；留底以上部分才可供交易。</p>
+                        <div class="kv-list compact" id="player-export-policy-rows">
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                            <label><input type="checkbox" id="export-allow-grain" data-export-allow="grain" checked> 粮食</label>
+                            <span>留底 <input type="number" id="export-floor-grain" data-export-floor="grain" min="0" step="10" value="200" style="width:64px"></span>
+                            <small id="export-surplus-grain">可售 0</small>
+                          </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                            <label><input type="checkbox" id="export-allow-salt" data-export-allow="salt" checked> 食盐</label>
+                            <span>留底 <input type="number" id="export-floor-salt" data-export-floor="salt" min="0" step="5" value="25" style="width:64px"></span>
+                            <small id="export-surplus-salt">可售 0</small>
+                          </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                            <label><input type="checkbox" id="export-allow-wealth" data-export-allow="wealth" checked> 财货</label>
+                            <span>留底 <input type="number" id="export-floor-wealth" data-export-floor="wealth" min="0" step="10" value="60" style="width:64px"></span>
+                            <small id="export-surplus-wealth">可售 0</small>
+                          </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                            <label><input type="checkbox" id="export-allow-wood" data-export-allow="wood" checked> 木石</label>
+                            <span>留底 <input type="number" id="export-floor-wood" data-export-floor="wood" min="0" step="10" value="60" style="width:64px"></span>
+                            <small id="export-surplus-wood">可售 0</small>
+                          </div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                            <label><input type="checkbox" id="export-allow-copper" data-export-allow="copper" checked> 铜铁</label>
+                            <span>留底 <input type="number" id="export-floor-copper" data-export-floor="copper" min="0" step="5" value="10" style="width:64px"></span>
+                            <small id="export-surplus-copper">可售 0</small>
+                          </div>
+                        </div>
+                      </details>
                     </div>
                   </div>
 
@@ -724,6 +817,9 @@
                       <span id="road-project-title">可修通途：接通官道</span>
                       <button class="road-action-btn" id="btn-road-project" type="button">动工修路（耗20木石）</button>
                     </div>
+                    <div class="npc-inline-row" id="road-route-pick-row" style="margin-top:4px" hidden>
+                      <select id="road-route-select" aria-label="选择修筑官道线路"></select>
+                    </div>
                     <div id="road-progress-wrap" hidden>
                       <div class="bar-track road-track"><div class="bar-fill road" id="road-progress-bar"></div></div>
                       <small class="road-progress-meta" id="road-progress-meta">已通 0/0 格 · 请分配民夫修路</small>
@@ -733,6 +829,16 @@
                     <div class="act-head"><b>跨河架桥与津渡工程</b><span class="badge-tag" id="govern-bridge-badge">待命</span></div>
                     <p class="hint-text" id="govern-bridge-desc">需部队驻守河岸方格并于「方舆 · 军政」动工架桥。</p>
                     <button class="npc-btn" id="btn-goto-bridge" type="button" hidden>赴方舆河津架桥 ▸</button>
+                  </div>
+                  <div class="npc-card" id="govern-outpost-patrol-card">
+                    <div class="act-head"><b>巡逻路线与 T4 边防前哨</b><span class="badge-tag" id="outpost-count-badge">0/2 前哨</span></div>
+                    <p class="hint-text" id="patrol-route-hint">自动护边巡逻（优先：蛮族 → 土匪 → 治政倾向）；点击按钮可在地图选航点自画固定巡逻线。</p>
+                    <div class="exp-action-row" style="margin-bottom:6px">
+                      <button class="npc-btn" id="btn-patrol-route-edit" type="button">🗺 地图画巡逻线</button>
+                      <button class="npc-btn" id="btn-patrol-route-reset" type="button">↺ 恢复自动线</button>
+                    </div>
+                    <button class="npc-btn gold" id="btn-outpost-build-mode" type="button">🏯 地图选点筑前哨（需T4 · 40木30财）</button>
+                    <div id="outpost-manage-list" class="kv-list compact" style="margin-top:6px"></div>
                   </div>
                   <div class="sub-block">
                     <div class="sub-title"><span>防务、堤防与斥候战备</span></div>
@@ -1137,6 +1243,7 @@
                     </div>
                     <div class="hint-text" id="npc-nominal-hint"></div>
                     <div class="npc-vassal-hint" id="npc-vassal-hint" role="note" hidden></div>
+                    <div class="hint-text" id="npc-fabricate-hint" role="note" hidden></div>
                   </div>
                   <div class="npc-card" id="npc-alliance-support" hidden>
                     <div class="npc-subhead">盟友协战</div>
@@ -1167,6 +1274,7 @@
                     <div class="stock-cell" id="npc-stock-copper"><span>铜</span><b>0</b></div>
                   </div>
                   <p class="hint-text" id="npc-market-summary"></p>
+                  <div class="hint-text" id="npc-caravan-inflight" hidden></div>
 
                   <div class="npc-card">
                     <div class="npc-subhead">加派商队（与主邑商队同价同品）</div>
@@ -1399,6 +1507,19 @@
                   <div class="unit-outliner" id="unit-outliner"></div>
                   <div id="scout-action-wrap" hidden>
                     <button class="scout-btn" id="btn-auto-scout" type="button">🧭 遣【村外猎户】自动探查周边迷雾（视野3格·半径14格）</button>
+                    <div class="exp-action-row" id="scout-dir-row" style="margin-top:4px">
+                      <select id="scout-dir-select" aria-label="指定斥候探查方位" style="flex:1">
+                        <option value="N">向北探查</option>
+                        <option value="NE">向东北探查</option>
+                        <option value="E" selected>向东探查</option>
+                        <option value="SE">向东南探查</option>
+                        <option value="S">向南探查</option>
+                        <option value="SW">向西南探查</option>
+                        <option value="W">向西探查</option>
+                        <option value="NW">向西北探查</option>
+                      </select>
+                      <button class="npc-btn" id="btn-scout-dir-go" type="button">🧭 按方位派探</button>
+                    </div>
                     <div class="exp-action-row">
                       <button class="npc-btn gold" id="btn-exp-salt" type="button">🦌 遣猎户荒滩寻盐 (10粮·15日)</button>
                       <button class="npc-btn gold" id="btn-exp-mine" type="button">⛏ 遣猎户山麓勘矿 (10粮·15日)</button>
@@ -1934,10 +2055,14 @@
 
   <section id="companion-panel" class="companion-panel" aria-labelledby="companion-title" hidden>
     <header class="companion-heading">
-      <h2 id="companion-title">盟约</h2>
+      <div class="companion-title-wrap">
+        <h2 id="companion-title">盟约</h2>
+        <div id="companion-relation-badges" class="companion-relation-badges" aria-label="真实外交关系"></div>
+      </div>
       <button id="companion-close" type="button" aria-label="关闭面板">✕</button>
     </header>
     <p id="companion-status" role="status"></p>
+    <div id="companion-persona-summary" class="companion-persona-summary" hidden></div>
     <div class="companion-scroll">
       <div id="companion-main">
         <div id="companion-mode-tools" class="companion-tools" hidden>
@@ -1951,27 +2076,47 @@
         <div id="companion-state"></div>
         <h3>可用行动</h3>
         <div id="companion-commands" class="companion-tools"></div>
-        <section id="companion-chat" hidden aria-label="盟约聊天">
-          <h3>盟约聊天</h3>
+        <section id="companion-chat" hidden aria-label="外交书信">
+          <h3 id="companion-chat-heading">盟约聊天</h3>
           <ol id="companion-messages" class="companion-messages"></ol>
           <form id="companion-chat-form" class="companion-chat-form">
             <input id="companion-message" maxlength="500" required aria-label="发送给盟友的消息" placeholder="例如，我攻城，你能截住援军吗？">
             <button type="submit">发送</button>
           </form>
         </section>
+        <section id="companion-bridge-box" class="companion-bridge-box" hidden aria-label="外部陪玩本地桥接">
+          <h3>外部陪玩桥接（本地 JSON）</h3>
+          <p id="companion-bridge-meta" class="bridge-meta"></p>
+          <div class="companion-tools">
+            <button id="btn-bridge-request-turn" type="button">⏸ 等外部陪玩行动</button>
+            <button id="btn-bridge-copy-state" type="button">📋 复制状态 JSON</button>
+            <button id="btn-bridge-cancel-wait" type="button">⏭ 跳过／继续</button>
+          </div>
+          <details id="bridge-manual-details">
+            <summary>手动粘贴外部指令 JSON（不接连接器也能直接试玩）</summary>
+            <textarea id="bridge-manual-input" rows="4" placeholder='{"sessionId":"...","turnId":1,"action":0,"message":""}'></textarea>
+            <div class="companion-tools">
+              <button id="btn-bridge-apply-command" type="button">执行指令 JSON</button>
+            </div>
+            <p id="bridge-manual-status" class="setup-ai-status" role="status"></p>
+          </details>
+        </section>
         <details id="companion-api-settings" hidden>
           <summary>模型接口</summary>
           <form id="companion-api-form" class="companion-api-form">
             <label><input id="companion-use-api" type="checkbox"> 使用外部 API</label>
-            <label>完整请求地址 <input id="companion-endpoint" type="url" value="https://api.deepseek.com/chat/completions"></label>
+            <label>请求地址 <input id="companion-endpoint" type="url" value="https://api.deepseek.com/chat/completions" placeholder="http://127.0.0.1:11434/v1 或完整 /chat/completions"></label>
             <label>模型 <input id="companion-model" value="deepseek-flash"></label>
-            <label>API 密钥 <input id="companion-key" type="password" autocomplete="off"></label>
+            <label id="companion-model-select-row" hidden>已拉取模型 <select id="companion-model-select"></select></label>
+            <label>API 密钥 <input id="companion-key" type="password" autocomplete="off" placeholder="本地免密可留空"></label>
             <label>深度思考 <select id="companion-thinking"><option value="deepseek">关闭（DeepSeek）</option><option value="none">关闭（reasoning_effort）</option><option value="default">接口默认</option></select></label>
             <div class="companion-tools">
+              <button id="companion-fetch-models" type="button">测试连接 / 获取模型</button>
               <button type="submit">保存模型配置</button>
               <button id="companion-cancel" type="button">取消等待</button>
               <button id="companion-retry" type="button">重新请求</button>
             </div>
+            <p class="setup-ai-status" id="companion-api-test-status" role="status"></p>
           </form>
         </details>
       </div>
