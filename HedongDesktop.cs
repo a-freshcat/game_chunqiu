@@ -13,7 +13,6 @@ namespace HedongDesktop
     {
         private readonly string _rootDir;
         private readonly string _savesDir;
-        private readonly string _bridgeDir;
         private readonly int? _explicitPort;
         private TcpListener _listener;
         private volatile bool _running;
@@ -43,9 +42,7 @@ namespace HedongDesktop
         {
             _rootDir = Path.GetFullPath(rootDir);
             _savesDir = Path.GetFullPath(savesDir);
-            _bridgeDir = Path.Combine(Path.GetDirectoryName(_savesDir) ?? _rootDir, "bridge");
             Directory.CreateDirectory(_savesDir);
-            Directory.CreateDirectory(_bridgeDir);
             _explicitPort = explicitPort;
         }
 
@@ -206,170 +203,6 @@ namespace HedongDesktop
             stream.Write(mna, 0, mna.Length);
         }
 
-        private void HandleBridgeRequest(NetworkStream stream, string method, string subRoute, byte[] bodyBytes)
-        {
-            string key = (subRoute ?? "").Trim().ToLowerInvariant();
-            if (key == "ping")
-            {
-                string escapedDir = _bridgeDir.Replace("\\", "\\\\").Replace("\"", "\\\"");
-                byte[] okBytes = Encoding.UTF8.GetBytes(string.Format("{{\"ok\":true,\"protocol\":\"hedong_external_bridge_v1\",\"bridgeDir\":\"{0}\",\"port\":{1}}}", escapedDir, Port));
-                WriteHeaders(stream, "200 OK", "application/json; charset=utf-8", okBytes.Length, null);
-                stream.Write(okBytes, 0, okBytes.Length);
-                return;
-            }
-            if (key != "state" && key != "command" && key != "receipt")
-            {
-                byte[] bad = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"invalid_bridge_channel\"}");
-                WriteHeaders(stream, "400 Bad Request", "application/json; charset=utf-8", bad.Length, null);
-                stream.Write(bad, 0, bad.Length);
-                return;
-            }
-            Directory.CreateDirectory(_bridgeDir);
-            string targetPath = Path.Combine(_bridgeDir, key + ".json");
-            if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!File.Exists(targetPath))
-                {
-                    WriteHeaders(stream, "204 No Content", "application/json; charset=utf-8", 0, null);
-                    return;
-                }
-                byte[] content = File.ReadAllBytes(targetPath);
-                WriteHeaders(stream, "200 OK", "application/json; charset=utf-8", content.Length, null);
-                stream.Write(content, 0, content.Length);
-                return;
-            }
-            if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) || string.Equals(method, "PUT", StringComparison.OrdinalIgnoreCase))
-            {
-                string tmpPath = targetPath + ".tmp";
-                File.WriteAllBytes(tmpPath, bodyBytes ?? new byte[0]);
-                File.Copy(tmpPath, targetPath, true);
-                try { File.Delete(tmpPath); } catch { }
-                byte[] ok = Encoding.UTF8.GetBytes("{\"ok\":true}");
-                WriteHeaders(stream, "200 OK", "application/json; charset=utf-8", ok.Length, null);
-                stream.Write(ok, 0, ok.Length);
-                return;
-            }
-            if (string.Equals(method, "DELETE", StringComparison.OrdinalIgnoreCase))
-            {
-                if (File.Exists(targetPath))
-                {
-                    try { File.Delete(targetPath); } catch { }
-                }
-                byte[] ok = Encoding.UTF8.GetBytes("{\"ok\":true}");
-                WriteHeaders(stream, "200 OK", "application/json; charset=utf-8", ok.Length, null);
-                stream.Write(ok, 0, ok.Length);
-                return;
-            }
-            byte[] mna = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}");
-            WriteHeaders(stream, "405 Method Not Allowed", "application/json; charset=utf-8", mna.Length, null);
-            stream.Write(mna, 0, mna.Length);
-        }
-
-        private static bool IsPrivateOrLoopbackHost(string host)
-        {
-            if (string.IsNullOrEmpty(host)) return false;
-            string h = host.Trim().ToLowerInvariant();
-            if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]") return true;
-            IPAddress ip;
-            if (IPAddress.TryParse(h, out ip) && ip.AddressFamily == AddressFamily.InterNetwork)
-            {
-                byte[] b = ip.GetAddressBytes();
-                if (b[0] == 127 || b[0] == 10) return true;
-                if (b[0] == 192 && b[1] == 168) return true;
-                if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-            }
-            return false;
-        }
-
-        private void HandleLlmProxyRequest(NetworkStream stream, string targetUrl, string targetMethod, string authHeader, string contentType, byte[] bodyBytes)
-        {
-            try
-            {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
-            }
-            catch { }
-
-            Uri uri;
-            if (string.IsNullOrEmpty(targetUrl) || !Uri.TryCreate(targetUrl, UriKind.Absolute, out uri))
-            {
-                byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"invalid_target_url\"}");
-                WriteHeaders(stream, "400 Bad Request", "application/json; charset=utf-8", err.Length, null);
-                stream.Write(err, 0, err.Length);
-                return;
-            }
-            bool allowed = string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-                || (string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) && IsPrivateOrLoopbackHost(uri.Host));
-            if (!allowed)
-            {
-                byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"disallowed_target_scheme\"}");
-                WriteHeaders(stream, "403 Forbidden", "application/json; charset=utf-8", err.Length, null);
-                stream.Write(err, 0, err.Length);
-                return;
-            }
-            string verb = string.Equals(targetMethod, "GET", StringComparison.OrdinalIgnoreCase) ? "GET" : "POST";
-            try
-            {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(uri);
-                req.Method = verb;
-                req.Timeout = 45000;
-                req.ReadWriteTimeout = 45000;
-                req.AllowAutoRedirect = false;
-                if (IsPrivateOrLoopbackHost(uri.Host)) req.Proxy = null;
-                if (!string.IsNullOrEmpty(authHeader)) req.Headers["Authorization"] = authHeader;
-                if (verb == "POST")
-                {
-                    req.ContentType = string.IsNullOrEmpty(contentType) ? "application/json" : contentType;
-                    byte[] payload = bodyBytes ?? new byte[0];
-                    req.ContentLength = payload.Length;
-                    using (Stream reqStream = req.GetRequestStream())
-                    {
-                        if (payload.Length > 0) reqStream.Write(payload, 0, payload.Length);
-                    }
-                }
-
-                HttpWebResponse resp = null;
-                try
-                {
-                    resp = (HttpWebResponse)req.GetResponse();
-                }
-                catch (WebException wex)
-                {
-                    resp = wex.Response as HttpWebResponse;
-                    if (resp == null)
-                    {
-                        string msg = (wex.Message ?? "upstream_unreachable").Replace("\"", "'");
-                        byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"" + msg + "\"}");
-                        WriteHeaders(stream, "502 Bad Gateway", "application/json; charset=utf-8", err.Length, null);
-                        stream.Write(err, 0, err.Length);
-                        return;
-                    }
-                }
-                using (resp)
-                using (Stream rs = resp.GetResponseStream())
-                using (MemoryStream ms = new MemoryStream())
-                {
-                    if (rs != null)
-                    {
-                        byte[] buf = new byte[16384];
-                        int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
-                    }
-                    byte[] outBytes = ms.ToArray();
-                    string statusLine = string.Format("{0} {1}", (int)resp.StatusCode, resp.StatusDescription ?? "OK");
-                    string respType = string.IsNullOrEmpty(resp.ContentType) ? "application/json; charset=utf-8" : resp.ContentType;
-                    WriteHeaders(stream, statusLine, respType, outBytes.Length, null);
-                    if (outBytes.Length > 0) stream.Write(outBytes, 0, outBytes.Length);
-                }
-            }
-            catch (Exception ex)
-            {
-                string msg = (ex.Message ?? "proxy_error").Replace("\"", "'");
-                byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"" + msg + "\"}");
-                WriteHeaders(stream, "502 Bad Gateway", "application/json; charset=utf-8", err.Length, null);
-                stream.Write(err, 0, err.Length);
-            }
-        }
-
         private void HandleClient(object state)
         {
             TcpClient client = (TcpClient)state;
@@ -405,10 +238,6 @@ namespace HedongDesktop
                         if (lines.Length == 0 || string.IsNullOrEmpty(lines[0])) return;
 
                         string rangeHeader = null;
-                        string targetUrlHeader = null;
-                        string targetMethodHeader = null;
-                        string authHeader = null;
-                        string contentTypeHeader = null;
                         int contentLength = 0;
                         for (int i = 1; i < lines.Length; i++)
                         {
@@ -425,22 +254,6 @@ namespace HedongDesktop
                                     contentLength = Math.Min(parsedLen, 32 * 1024 * 1024);
                                 }
                             }
-                            else if (line.StartsWith("X-Target-URL:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                targetUrlHeader = line.Substring(13).Trim();
-                            }
-                            else if (line.StartsWith("X-Target-Method:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                targetMethodHeader = line.Substring(16).Trim();
-                            }
-                            else if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                authHeader = line.Substring(14).Trim();
-                            }
-                            else if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                contentTypeHeader = line.Substring(13).Trim();
-                            }
                         }
 
                         string[] parts = lines[0].Split(' ');
@@ -451,63 +264,6 @@ namespace HedongDesktop
                         bool noContentIfMissing = qIdx >= 0 && rawUrl.Substring(qIdx + 1) == "empty=204";
                         if (qIdx >= 0) rawUrl = rawUrl.Substring(0, qIdx);
                         string rawPath = Uri.UnescapeDataString(rawUrl).TrimStart('/');
-
-                        if (rawPath.StartsWith("api/bridge/", StringComparison.OrdinalIgnoreCase))
-                        {
-                            byte[] bodyBytes = new byte[contentLength];
-                            int bodyOffset = headerEndIdx + 4;
-                            int alreadyHave = Math.Min(contentLength, rawHeaderData.Length - bodyOffset);
-                            if (alreadyHave > 0)
-                            {
-                                Buffer.BlockCopy(rawHeaderData, bodyOffset, bodyBytes, 0, alreadyHave);
-                            }
-                            int remainingBody = contentLength - alreadyHave;
-                            int pos = alreadyHave;
-                            while (remainingBody > 0)
-                            {
-                                int n = stream.Read(bodyBytes, pos, remainingBody);
-                                if (n <= 0) break;
-                                pos += n;
-                                remainingBody -= n;
-                            }
-                            if (pos < contentLength)
-                            {
-                                byte[] trimmed = new byte[pos];
-                                Buffer.BlockCopy(bodyBytes, 0, trimmed, 0, pos);
-                                bodyBytes = trimmed;
-                            }
-                            string subRoute = rawPath.Substring("api/bridge/".Length);
-                            HandleBridgeRequest(stream, method, subRoute, bodyBytes);
-                            return;
-                        }
-
-                        if (string.Equals(rawPath, "api/llm-proxy", StringComparison.OrdinalIgnoreCase))
-                        {
-                            byte[] bodyBytes = new byte[contentLength];
-                            int bodyOffset = headerEndIdx + 4;
-                            int alreadyHave = Math.Min(contentLength, rawHeaderData.Length - bodyOffset);
-                            if (alreadyHave > 0)
-                            {
-                                Buffer.BlockCopy(rawHeaderData, bodyOffset, bodyBytes, 0, alreadyHave);
-                            }
-                            int remainingBody = contentLength - alreadyHave;
-                            int pos = alreadyHave;
-                            while (remainingBody > 0)
-                            {
-                                int n = stream.Read(bodyBytes, pos, remainingBody);
-                                if (n <= 0) break;
-                                pos += n;
-                                remainingBody -= n;
-                            }
-                            if (pos < contentLength)
-                            {
-                                byte[] trimmed = new byte[pos];
-                                Buffer.BlockCopy(bodyBytes, 0, trimmed, 0, pos);
-                                bodyBytes = trimmed;
-                            }
-                            HandleLlmProxyRequest(stream, targetUrlHeader, targetMethodHeader, authHeader, contentTypeHeader, bodyBytes);
-                            return;
-                        }
 
                         if (rawPath.StartsWith("api/storage/", StringComparison.OrdinalIgnoreCase))
                         {
