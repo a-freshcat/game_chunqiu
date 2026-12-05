@@ -18,16 +18,16 @@ const siteGoal = (site) => ({ kind: 'settlement', id: site.id, uid: site.entityU
 function checkTroopReserve() {
   const { sim, actorsMgr: actors } = game();
   const camp = northCamp(sim);
-  assert.equal(camp.troops, 760);
+  assert.equal(camp.troops, 280);
   assert.ok(sim.ensureNomadStock(camp).grain >= sim.getNomadGrainNeed(camp));
   const first = actors.spawnNomadRaider({ campId: camp.id, men: 40 });
   const second = actors.spawnNomadRaider({ campId: camp.id, men: 40 });
   assert.ok(first && second, 'Large camp can maintain multiple scout-sized raid units.');
   assert.notEqual(first.targetSettlementId, second.targetSettlementId);
-  assert.equal(actors._getNomadAvailableTroops(camp), Math.floor(760 * 0.8) - 80);
+  assert.equal(actors._getNomadAvailableTroops(camp), Math.floor(camp.troops * 0.8) - 80);
   first.hp -= 9;
   actors._removeActor(first.id);
-  assert.equal(camp.troops, 751, 'Only actual losses are debited when the unit leaves the map.');
+  assert.equal(camp.troops, 280 - 9, 'Only actual losses are debited when the unit leaves the map.');
 }
 
 function checkLightRaid() {
@@ -55,6 +55,7 @@ function checkCaptives(fate) {
     provId: target.anchor_id, path: [], stepProgress: 0 };
   actors.actors.push(raider);
   const count = camp.households;
+  const troopsBefore = camp.troops;
   const result = actors._plunderNomadTarget(raider, target, camp);
   assert.equal(result.heavy, true);
   assert.equal(result.collapse, true);
@@ -74,7 +75,7 @@ function checkCaptives(fate) {
     actors._finishNomadRaiderDay(restored);
     assert.equal(camp.households, count + result.captured);
     assert.equal(camp.unsettledHouseholds, result.captured);
-    assert.equal(camp.troops, 760);
+    assert.equal(camp.troops, troopsBefore);
   } else if (fate === 'liberated') {
     const before = refugeeCount();
     actors._removeActor(raider.id);

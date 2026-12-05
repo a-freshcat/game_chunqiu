@@ -22,13 +22,21 @@ window.HedongCompanionPanel = (() => {
     const state = byId('companion-state');
     const commands = byId('companion-commands');
     const chat = byId('companion-chat');
+    const chatHeading = byId('companion-chat-heading');
     const messages = byId('companion-messages');
     const log = byId('companion-log');
     const wars = byId('companion-wars');
     const debug = byId('companion-debug');
+    const relationBadges = byId('companion-relation-badges');
+    const personaSummary = byId('companion-persona-summary');
     const spectator = mode === 'spectator';
+    const sandbox = mode === 'sandbox_companion';
+    const isBridge = Boolean(sandbox && (campaign?.state?.controlMode === 'bridge' || agent?.isExternalBridge));
+    const hasApiMode = mode === 'companion' || (sandbox && !isBridge);
     const normal = mode === 'solo' || spectator;
     const test = mode === 'test';
+    const bridgeBox = byId('companion-bridge-box');
+    const bridgeMeta = byId('companion-bridge-meta');
     let side = test ? 'companion' : 'player';
     let result = '';
     let signature = '';
@@ -39,20 +47,35 @@ window.HedongCompanionPanel = (() => {
     byId('companion-log-wrap').hidden = !test;
     byId('companion-side').value = side;
     panel.hidden = !test;
-    byId('companion-api-settings').hidden = mode !== 'companion';
+    byId('companion-api-settings').hidden = !hasApiMode;
+    if (bridgeBox) bridgeBox.hidden = !isBridge;
     main.hidden = normal;
-    byId('companion-title').textContent = test ? 'AI 测试面板' : normal ? '战争簿' : '汾中盟约';
-    byId('btn-companion').textContent = test ? 'AI 测试' : normal ? '战争簿' : '盟约';
-    if (mode === 'companion') {
+    if (relationBadges?.replaceChildren) relationBadges.replaceChildren();
+    else if (relationBadges) relationBadges.innerHTML = '';
+    if (personaSummary) personaSummary.hidden = true;
+    byId('companion-title').textContent = test ? 'AI 测试面板' : normal ? '战争簿' : (sandbox ? (campaign?.getAiName?.() || 'AI 陪玩') : '汾中盟约');
+    byId('btn-companion').textContent = test ? 'AI 测试' : normal ? '战争簿' : (sandbox ? 'AI 陪玩' : '盟约');
+    if (hasApiMode) {
+      if (sandbox) {
+        byId('companion-use-api').checked = true;
+        byId('companion-use-api').disabled = true;
+        if (agent?.settings) {
+          byId('companion-endpoint').value = agent.settings.endpoint || '';
+          byId('companion-model').value = agent.settings.model || '';
+          byId('companion-thinking').value = agent.settings.thinking || 'deepseek';
+        }
+      }
       try {
         const record = JSON.parse(localStorage.getItem(AI_CONFIG) || 'null');
         if (record) {
-          byId('companion-endpoint').value = record.endpoint;
-          byId('companion-model').value = record.model;
-          byId('companion-key').value = record.key;
-          byId('companion-thinking').value = record.thinking;
-          byId('companion-use-api').checked = true;
-          agent.configure(record);
+          if (!byId('companion-endpoint').value && record.endpoint) byId('companion-endpoint').value = record.endpoint;
+          if (!byId('companion-model').value && record.model) byId('companion-model').value = record.model;
+          if (record.thinking) byId('companion-thinking').value = record.thinking;
+          if (mode === 'companion' && record.endpoint && record.model) {
+            if (record.key) byId('companion-key').value = record.key;
+            byId('companion-use-api').checked = true;
+            agent.configure(record);
+          }
         }
       } catch {}
     }
@@ -66,14 +89,14 @@ window.HedongCompanionPanel = (() => {
       const receipt = campaign.execute(side, choice);
       show(receipt.message);
       refresh();
-      if (mode === 'companion') agent.tick();
+      if (hasApiMode || isBridge) agent?.tick();
       return receipt;
     }
 
     function renderWar(war) {
       const article = el('article', undefined, 'companion-war');
       const targetStatus = { pending: '宣战目标', occupied: '已占领 · 待议和', settled: '已结算',
-        repelled: '守住', changed: '目标易手', unsettled: '未取得' };
+        razed: '已夷平', repelled: '守住', changed: '目标易手', unsettled: '未取得' };
       article.dataset.warId = war.id;
       const statusLabel = war.status === 'cancelled' ? '出征取消'
         : war.observationOnly ? (war.status === 'active' ? '出兵中' : '已结案')
@@ -166,9 +189,17 @@ window.HedongCompanionPanel = (() => {
 
     function render(agentUpdated = false) {
       if (agentUpdated) result = '';
-      const invitation = campaign?.state.offer === 'delivered';
+      const invitation = sandbox
+        ? (campaign?.state.allianceProposal?.status === 'pending' && campaign?.state.allianceProposal?.proposer === 'companion')
+        : (campaign?.state.offer === 'delivered');
       const ongoing = ledger.knownHistoricalWars().filter((war) => war.status === 'active').length;
-      byId('btn-companion').textContent = test ? 'AI 测试' : normal ? '战争簿' + (ongoing ? ' · ' + ongoing : '') : invitation ? '使者来访' : '盟约';
+      byId('btn-companion').textContent = test
+        ? 'AI 测试'
+        : normal
+          ? '战争簿' + (ongoing ? ' · ' + ongoing : '')
+          : sandbox
+            ? (invitation ? 'AI 提议结盟' : 'AI 陪玩')
+            : (invitation ? '使者来访' : '盟约');
       if (panel.hidden) return;
       const view = campaign?.observe(side);
       const warView = ledger.view();
@@ -177,7 +208,69 @@ window.HedongCompanionPanel = (() => {
       if (signature === newSignature) return;
       signature = newSignature;
       status.textContent = agent?.pending ? agent.status : result || agent?.status || '';
-      if (view) {
+      if (sandbox && view) {
+        if (bridgeBox) {
+          bridgeBox.hidden = !isBridge;
+          if (isBridge && bridgeMeta) {
+            const br = campaign?.state?.bridge;
+            const pendingText = br?.pendingTurn
+              ? `等待回复：第 #${br.pendingTurn.turnId} 轮（${br.pendingTurn.reason} · 时钟已暂停）`
+              : `空闲（已完成 ${br?.consumedTurns?.length || 0} 轮）`;
+            bridgeMeta.textContent = `局号：${br?.sessionId || '-'} ｜ ${pendingText} ｜ 桌面端目录：bridge/state.json ↔ bridge/command.json`;
+          }
+          if (byId('btn-bridge-copy-state')) byId('btn-bridge-copy-state').disabled = false;
+          if (byId('btn-bridge-cancel-wait')) byId('btn-bridge-cancel-wait').disabled = !campaign?.state?.bridge?.pendingTurn;
+        }
+        byId('companion-title').textContent = view.aiName || 'AI 陪玩';
+        if (relationBadges) {
+          const tags = view.diplomacy?.tags || [];
+          const nodes = tags.map((t) => {
+            const cls = t.kind === 'vassal' ? 'rel-badge rel-vassal' : `rel-badge rel-${t.key || 'neutral'}`;
+            const badge = el('span', t.text, cls);
+            if (badge.dataset) badge.dataset.badgeKind = t.kind;
+            return badge;
+          });
+          if (typeof relationBadges.replaceChildren === 'function') relationBadges.replaceChildren(...nodes);
+          else relationBadges.textContent = tags.map((t) => t.text).join(' · ');
+        }
+        if (personaSummary) {
+          const card = view.personaCard;
+          if (card) {
+            personaSummary.hidden = false;
+            personaSummary.textContent = `角色卡 · ${card.name}：${card.traits}｜偏好：${card.priorities}`;
+          } else {
+            personaSummary.hidden = true;
+          }
+        }
+        const phaseDesc = view.phase === 'waiting_player_founding'
+          ? '待你先确认立社选址，AI 将随后择址建邑'
+          : (view.phase === 'ai_founding'
+            ? 'AI 正在从合法候选中自主择址建邑'
+            : (view.contact
+              ? (view.home ? `已建邑【${view.home.name}】（T${view.home.tier} · ${view.home.households} 户）` : '已立邑')
+              : 'AI 已在河东某处立邑（尚未建立外交接触，遣斥候探图即可通使）'));
+        const propText = view.allianceProposal?.status === 'pending'
+          ? (view.allianceProposal.proposer === 'player' ? ' · 已提出结盟，等待对方答复' : ' · 对方正式提出结盟，请答复')
+          : '';
+        state.replaceChildren(
+          el('p', `第 ${view.year} 年${view.season} · 第 ${view.day} 日`),
+          el('p', phaseDesc + propText)
+        );
+        commands.replaceChildren(...view.actions.map((choice) => button(choice.label, () => execute(choice), choice.id)));
+        if (!commands.childElementCount) {
+          commands.append(el('p', view.contact ? '当前无待处理正式外交提议，可直接下方书信往来。' : '建立外交接触后可开启书信与正式外交。'));
+        }
+        if (chatHeading) chatHeading.textContent = '外交书信';
+        chat.hidden = !view.contact;
+        const aiLabel = view.aiName || 'AI';
+        messages.replaceChildren(...view.messages.map(({ side: sender, text }) =>
+          el('li', (sender === 'player' ? '宗社' : aiLabel) + ' · ' + text)));
+        messages.scrollTop = messages.scrollHeight;
+      } else if (view) {
+        if (relationBadges?.replaceChildren) relationBadges.replaceChildren();
+    else if (relationBadges) relationBadges.innerHTML = '';
+        if (personaSummary) personaSummary.hidden = true;
+        if (chatHeading) chatHeading.textContent = '盟约聊天';
         state.replaceChildren(el('p', '第 ' + view.day + ' 日 · ' + (view.home || '在野')
           + ' · ' + (view.alliance ? '盟约生效' : invitation ? '使者等候答复' : '正在接触')));
         const deployment = view.ownedUnits.map((unit) => {
@@ -272,19 +365,125 @@ window.HedongCompanionPanel = (() => {
       show(receipt.message);
       if (receipt.ok) {
         input.value = '';
-        if (mode === 'companion') agent.tick();
+        if (hasApiMode || isBridge) agent?.tick();
+      }
+    });
+    byId('btn-bridge-request-turn')?.addEventListener('click', () => {
+      if (!isBridge || !agent?.requestTurn) return;
+      void agent.requestTurn('manual_wait').then(() => {
+        render(true);
+        refresh();
+      });
+    });
+    byId('btn-bridge-copy-state')?.addEventListener('click', async () => {
+      if (!isBridge || !agent?.getLatestStateJson) return;
+      const jsonText = agent.getLatestStateJson();
+      const manualStatus = byId('bridge-manual-status');
+      if (!jsonText) {
+        if (manualStatus) manualStatus.textContent = '当前暂无待回复的状态包，请先点击「等外部陪玩行动」。';
+        return;
+      }
+      try {
+        await navigator.clipboard?.writeText?.(jsonText);
+        if (manualStatus) manualStatus.textContent = '已复制当前轮次状态 JSON，可直接发给聊天中的艾豆/GPT。';
+      } catch {
+        if (manualStatus) manualStatus.textContent = '剪贴板写入受限，请直接读取游戏目录下 bridge/state.json。';
+      }
+    });
+    byId('btn-bridge-cancel-wait')?.addEventListener('click', () => {
+      if (!isBridge) return;
+      if (typeof agent?.skipTurn === 'function') {
+        void agent.skipTurn('player_skipped').then((res) => {
+          show(res?.message || agent.status);
+          render(true);
+          refresh();
+        });
+      } else if (agent?.cancel?.()) {
+        show(agent.status);
+        refresh();
+      }
+    });
+    byId('btn-bridge-apply-command')?.addEventListener('click', async () => {
+      if (!isBridge || !agent?.submitCommand) return;
+      const input = byId('bridge-manual-input');
+      const manualStatus = byId('bridge-manual-status');
+      const raw = input?.value?.trim() || '';
+      if (!raw) {
+        if (manualStatus) manualStatus.textContent = '请先粘贴外部陪玩返回的指令 JSON。';
+        return;
+      }
+      const receipt = await agent.submitCommand(raw);
+      if (manualStatus) manualStatus.textContent = receipt.message;
+      if (receipt.ok && input) input.value = '';
+      render(true);
+      refresh();
+    });
+    byId('companion-model-select')?.addEventListener('change', (event) => {
+      const val = event.target?.value || '';
+      if (val && byId('companion-model')) byId('companion-model').value = val;
+    });
+    byId('companion-fetch-models')?.addEventListener('click', async () => {
+      if (!hasApiMode) return;
+      const btn = byId('companion-fetch-models');
+      const testStatus = byId('companion-api-test-status');
+      const endpoint = byId('companion-endpoint')?.value?.trim() || '';
+      const key = byId('companion-key')?.value?.trim() || '';
+      const thinking = byId('companion-thinking')?.value || 'deepseek';
+      if (!endpoint) {
+        if (testStatus) testStatus.textContent = '请先填写请求地址。';
+        return;
+      }
+      if (btn) btn.disabled = true;
+      if (testStatus) testStatus.textContent = '正在测试连接并获取模型列表…';
+      try {
+        const res = await window.HedongCompanionAgent.fetchModelList({ endpoint, key, thinking });
+        const selRow = byId('companion-model-select-row');
+        const sel = byId('companion-model-select');
+        const modelInput = byId('companion-model');
+        if (sel && selRow) {
+          sel.innerHTML = '';
+          for (const m of res.models) {
+            const opt = document.createElement('option');
+            opt.value = m;
+            opt.textContent = m;
+            sel.appendChild(opt);
+          }
+          selRow.hidden = res.models.length === 0;
+          if (res.models.length > 0 && modelInput) {
+            const cur = modelInput.value.trim();
+            if (!cur || !res.models.includes(cur)) modelInput.value = res.models[0];
+            sel.value = modelInput.value;
+          }
+        }
+        const proxyNote = res.viaProxy ? '（桌面端同源转发）' : '';
+        if (testStatus) {
+          testStatus.textContent = res.models.length > 0
+            ? `连接成功${proxyNote}：获取到 ${res.models.length} 个模型，点击「保存模型配置」生效。`
+            : `连接成功${proxyNote}，未返回模型列表，请手动填写模型名。`;
+        }
+      } catch (error) {
+        if (testStatus) testStatus.textContent = error.message || '连接失败。';
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
     byId('companion-api-form').addEventListener('submit', (event) => {
       event.preventDefault();
-      if (mode !== 'companion') return;
+      if (!hasApiMode) return;
       try {
-        const settings = byId('companion-use-api').checked ? { endpoint: byId('companion-endpoint').value,
+        const useApi = sandbox ? true : byId('companion-use-api').checked;
+        const settings = useApi ? { endpoint: byId('companion-endpoint').value,
           model: byId('companion-model').value, key: byId('companion-key').value,
           thinking: byId('companion-thinking').value } : null;
         agent.configure(settings);
-        if (settings) localStorage.setItem(AI_CONFIG, JSON.stringify(settings));
-        else {
+        if (settings) {
+          // 仅存非敏感地址与模型名，密钥留在内存不落盘
+          localStorage.setItem(AI_CONFIG, JSON.stringify({
+            endpoint: settings.endpoint,
+            model: settings.model,
+            thinking: settings.thinking,
+          }));
+        } else {
           localStorage.removeItem(AI_CONFIG);
           byId('companion-key').value = '';
         }
