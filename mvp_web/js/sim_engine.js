@@ -363,6 +363,7 @@ window.HedongSim = (() => {
       this.taxRate = 0.25;
       this.households = { core: 5, inlaw: 4, external: 0, serf: 6 };
       this.labor = { farm: 10, water: 2, craft: 1, guard: 2, road: 0, trade: 0, salt: 0, recon: 0, patrol: 0 };
+      this.laborTargets = {};
       this.tradeConfig = {
         buyGoal: 'smart',
         sellCargo: 'smart',
@@ -3116,6 +3117,7 @@ window.HedongSim = (() => {
       this.taxRate = Number(this.keyIndex.default_tax_rate['基准数值']) || 0.25;
       this.households = { core: 5, inlaw: 4, external: 0, serf: 6 };
       this.labor = { farm: 10, water: 2, craft: 1, guard: 2, road: 0, trade: 0, salt: 0, recon: 0, patrol: 0 };
+      this.laborTargets = {};
       this.tradeConfig = {
         buyGoal: 'smart',
         sellCargo: 'smart',
@@ -3624,9 +3626,9 @@ window.HedongSim = (() => {
           let r = 2;
           let permanent = a.role === 'player_scout';
           if (a.role === 'player_scout') {
-            r = reconSpec.vision + extraVision;
+            r = Math.max(4, (reconSpec.vision || 3) + 1) + extraVision;
           } else if (a.role === 'hunter_scout') {
-            r = 3 + extraVision;
+            r = 4 + extraVision;
           } else if (a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') {
             r = 4 + extraVision;
             permanent = true;
@@ -4236,7 +4238,7 @@ window.HedongSim = (() => {
       const total = this.totalHouseholds();
       const psMain = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
       const cap = psMain ? this.getSettlementPopCap(psMain) : 20000;
-      const order = ['trade', 'salt', 'recon', 'farm', 'craft', 'water', 'road', 'patrol', 'guard'];
+      const order = ['farm', 'water', 'road', 'craft', 'recon', 'salt', 'trade', 'patrol', 'guard'];
       this.mobilizedHouseholds = Math.max(0, Math.round(Number(this.mobilizedHouseholds) || 0));
       this.expeditionLaborLocked = Math.max(0, Math.round(Number(this.expeditionLaborLocked) || 0));
       // V7.1：征兵出征不拆动原有四季人力槽，改由 getWorkEfficiency() 对产粮/采伐/水利/修路/煎盐按比例折减效率
@@ -4312,7 +4314,7 @@ window.HedongSim = (() => {
         this.labor.guard += takeIdle;
         need -= takeIdle;
         if (need > 0) {
-          for (const src of ['trade', 'salt', 'recon', 'road', 'craft', 'water', 'farm']) {
+          for (const src of ['farm', 'water', 'road', 'craft', 'recon', 'salt', 'trade']) {
             if (need <= 0) break;
             const take = Math.min(this.labor[src], need);
             this.labor[src] -= take;
@@ -4324,6 +4326,8 @@ window.HedongSim = (() => {
         this.labor.guard = minGuard;
       }
       this._clampLaborToTotalHouseholds();
+      this._restoreLaborTargetsFromIdle();
+      if (this.roadProject?.active) this._autoAssignIdleToRoad();
       const prevPatrolState = this.patrolGuardState || {};
       const patUnlocked = Boolean(psMain && (psMain.tier || 1) >= 4);
       const nextPatrolHp = patUnlocked ? Math.max(0, Math.round(Number(this.labor.patrol) || 0)) : 0;
@@ -4567,20 +4571,60 @@ window.HedongSim = (() => {
       return this.newPopDefaultSlot;
     }
 
+    _restoreLaborTargetsFromIdle() {
+      if (!this.laborTargets || typeof this.laborTargets !== 'object') return 0;
+      const total = this.totalHouseholds();
+      const maxAvail = Math.max(0, total - (this.expeditionLaborLocked || 0));
+      let used = LABOR_SLOTS.reduce((acc, k) => acc + (this.labor[k] || 0), 0);
+      let idle = Math.max(0, maxAvail - used);
+      if (idle <= 0) return 0;
+      let restored = 0;
+      for (const slot of ['salt', 'trade', 'craft', 'recon', 'water']) {
+        if (idle <= 0) break;
+        const target = Math.max(0, Math.round(Number(this.laborTargets[slot]) || 0));
+        if (target <= 0) continue;
+        if (slot === 'salt' && !this.bitterSaltUnlocked) continue;
+        const cap = slot === 'recon' ? 2 : target;
+        const want = Math.min(target, cap);
+        const cur = this.labor[slot] || 0;
+        if (cur >= want) continue;
+        const add = Math.min(idle, want - cur);
+        this.labor[slot] = cur + add;
+        idle -= add;
+        restored += add;
+      }
+      return restored;
+    }
+
+    _autoAssignIdleToRoad() {
+      if (!this.roadProject || !this.roadProject.active) return 0;
+      const total = this.totalHouseholds();
+      const maxAvail = Math.max(0, total - (this.expeditionLaborLocked || 0));
+      const used = LABOR_SLOTS.reduce((acc, k) => acc + (this.labor[k] || 0), 0);
+      const idle = Math.max(0, maxAvail - used);
+      if (idle <= 0) return 0;
+      this.labor.road = (this.labor.road || 0) + idle;
+      return idle;
+    }
+
     _assignNewHouseholdsToDefaultSlot(addedCount) {
       const add = Math.max(0, Math.round(Number(addedCount) || 0));
       if (add <= 0) return 0;
+      const restored = this._restoreLaborTargetsFromIdle();
+      const toRoad = this.roadProject?.active ? this._autoAssignIdleToRoad() : 0;
+      const remAdd = Math.max(0, add - restored - toRoad);
+      if (remAdd <= 0) return restored + toRoad;
       const targetSlot = this.newPopDefaultSlot || 'farm';
-      if (!['farm', 'craft', 'water'].includes(targetSlot)) return 0;
+      if (!['farm', 'craft', 'water'].includes(targetSlot)) return restored + toRoad;
       const total = this.totalHouseholds();
       const maxAvail = Math.max(0, total - (this.expeditionLaborLocked || 0));
       const used = LABOR_SLOTS.reduce((acc, k) => acc + (this.labor[k] || 0), 0);
       const freeIdle = Math.max(0, maxAvail - used);
-      const put = Math.min(add, freeIdle);
+      const put = Math.min(remAdd, freeIdle);
       if (put > 0) {
         this.labor[targetSlot] = (this.labor[targetSlot] || 0) + put;
       }
-      return put;
+      return restored + toRoad + put;
     }
 
     _deductBranchPopHh(s, count) {
@@ -6373,6 +6417,7 @@ window.HedongSim = (() => {
       newObj.lastNpcWarSeason = null;
       if (opts.initialStock) newObj.stock = { ...opts.initialStock };
       this.ensureSettlementStock(newObj);
+      this._actorsMgr?.rematchNearbyRefugees?.(newObj.anchor_id, newObj);
 
       if (opts.isCompanionMain) {
         this.pushEvent(`【诸方新立】远方新立一邑【${sName}】（${claimed.length} 细地），虚实尚待斥候探明。`);
@@ -6439,6 +6484,10 @@ window.HedongSim = (() => {
       if (delta > 0 && used + delta - releasableGuard > maxAvail) return false;
       if (delta < 0 && (this.labor[slot] || 0) + delta < 0) return false;
       this.labor[slot] = (this.labor[slot] || 0) + delta;
+      if (['salt', 'trade', 'craft', 'recon', 'water'].includes(slot)) {
+        this.laborTargets ||= {};
+        this.laborTargets[slot] = this.labor[slot];
+      }
       if (slot === 'patrol' && releasableGuard > 0) {
         this.labor.guard = Math.max(0, (this.labor.guard || 0) - releasableGuard);
       }
@@ -6662,8 +6711,10 @@ window.HedongSim = (() => {
         totalTiles: plan.pendingIds.length,
         stalledReason: null,
       };
-      this.pushEvent(`【动工筑路】开启「${plan.title}」（共 ${plan.pendingIds.length} 细地，耗 20 木石）；请于「人力调度」调拨民夫（人越多修越快）。`);
-      return { ok: true, msg: '官道工程已立项（默认 0 户，请在人力调度加派筑路民夫）。', project: this.roadProject };
+      const autoRoad = this._autoAssignIdleToRoad();
+      const autoTxt = autoRoad > 0 ? `已自动调派 ${autoRoad} 户空闲民夫投入筑路。` : '当前无空余闲户，可于「人力调度」调拨民夫。';
+      this.pushEvent(`【动工筑路】开启「${plan.title}」（共 ${plan.pendingIds.length} 细地，耗 20 木石）；${autoTxt}`);
+      return { ok: true, msg: `官道工程已立项，${autoTxt}`, project: this.roadProject, autoRoad };
     }
 
     cancelRoadProject() {
@@ -8637,26 +8688,37 @@ window.HedongSim = (() => {
         });
       }
 
-      // V6.3 模块六：破村掳口所得「纳室广嗣」自然繁育本族自由户（不缺粮不缺盐时每季消耗储备增 1-2 户，受聚落人口上限约束）
+      // V6.3 模块六：破村掳口所得「纳室广嗣」自然繁育本族自由户（小邑低速，大邑按可用自由户、人口空位与粮盐承载并行消化）
       let concubineGain = 0;
       if ((this.concubineGrowthPool || 0) > 0 && this.resources.grain > 0 && this.resources.salt > 0) {
         const room = this.getPlayerPopRoom();
         if (room > 0) {
-          concubineGain = Math.min(room, this.concubineGrowthPool >= 4 ? 2 : 1);
-          this.concubineGrowthPool = Math.max(0, this.concubineGrowthPool - concubineGain);
-          if (concubineGain >= 2) {
-            this.households.core += 1;
-            this.households.inlaw += 1;
-          } else {
-            this.households.inlaw += 1;
+          concubineGain = this.computeConcubineGrowthStep(this.concubineGrowthPool, { room });
+          if (concubineGain > 0) {
+            this.concubineGrowthPool = Math.max(0, this.concubineGrowthPool - concubineGain);
+            const coreAdd = Math.floor(concubineGain / 2);
+            const inlawAdd = concubineGain - coreAdd;
+            this.households.core += coreAdd;
+            this.households.inlaw += inlawAdd;
+            this.reconcileHouseholdsAndLabor();
+            this._assignNewHouseholdsToDefaultSlot(concubineGain);
+            this.pushEvent(`【纳室广嗣添丁】被掳内眷安居孕育，本季主邑本族自然增长 +${concubineGain} 户自由户（广嗣储备余 ${this.concubineGrowthPool} 点）。`);
           }
-          this.reconcileHouseholdsAndLabor();
-          this._assignNewHouseholdsToDefaultSlot(concubineGain);
-          this.pushEvent(`【纳室广嗣添丁】被掳内眷安居孕育，本季主邑本族自然增长 +${concubineGain} 户自由户（广嗣储备余 ${this.concubineGrowthPool} 点）。`);
         }
       }
 
       this._settlePlayerNaturalGrowth();
+
+      // 斥候/猎户中后期常驻职能：林野渔猎补贴少量口粮与毛皮财货（每户每季 +6粮 +4财，冬季 +4粮 +3财）
+      const activeRecon = Math.max(0, Math.floor(this.labor?.recon || 0));
+      if (activeRecon > 0 && !this.scoutExpedition) {
+        const isWin = this.seasonIndex === 3;
+        const huntGrain = activeRecon * (isWin ? 4 : 6);
+        const huntWealth = activeRecon * (isWin ? 3 : 4);
+        this.resources.grain = Number(((this.resources.grain || 0) + huntGrain).toFixed(1));
+        this.resources.wealth = Number(((this.resources.wealth || 0) + huntWealth).toFixed(1));
+        this.pushEvent(`【斥候渔猎补贴】${activeRecon} 户斥候兼巡林野，本季捕猎补粮 +${huntGrain}、皮毛换财 +${huntWealth}。`);
+      }
 
       // 科技树季度研究推进
       const techGain = this.getSeasonalTechOutput();
@@ -9324,17 +9386,65 @@ window.HedongSim = (() => {
       }
     }
 
+    computeConcubineGrowthStep(poolInput, opts = {}) {
+      const pool = Math.max(0, Math.floor(Number(poolInput) || 0));
+      if (pool <= 0) return 0;
+      const room = Number.isFinite(opts.room) ? Math.max(0, Math.floor(opts.room)) : this.getPlayerPopRoom();
+      if (room <= 0) return 0;
+      const grain = Number.isFinite(opts.grain) ? opts.grain : (this.resources?.grain || 0);
+      const salt = Number.isFinite(opts.salt) ? opts.salt : (this.resources?.salt || 0);
+      if (grain <= 0 || salt <= 0) return 0;
+      const freeHh = Number.isFinite(opts.freeHh)
+        ? Math.max(1, Math.floor(opts.freeHh))
+        : Math.max(1, (this.households?.core || 0) + (this.households?.inlaw || 0) + (this.households?.external || 0));
+      // 小邑保持低速（1-2户/季）；大邑按可用自由户、储备平滑节奏、粮盐承载与人口空位并行消化（单季上限 40 户，不瞬兑）
+      const baseLow = pool >= 4 ? 2 : 1;
+      if (freeHh <= 40) return Math.min(pool, room, baseLow);
+      const freeCap = Math.max(2, Math.floor(freeHh * 0.045));
+      const poolPace = Math.max(2, Math.ceil(pool * 0.06));
+      const supplyCap = Math.max(1, Math.min(Math.floor(grain / 15), Math.floor(salt / 2)));
+      const step = Math.min(pool, room, Math.min(freeCap, poolPace), supplyCap, 40);
+      return Math.max(1, step);
+    }
+
     getConcubineGrowthPreview() {
-      const pool = Math.max(0, this.concubineGrowthPool || 0);
+      const pool = Math.max(0, Math.floor(this.concubineGrowthPool || 0));
       if (pool <= 0) {
         return { active: false, pool: 0, seasonsLeft: 0, nextGain: 0, text: '' };
       }
-      const nextGain = pool >= 4 ? 2 : 1;
-      const seasonsLeft = Math.ceil(pool / 2);
-      const hasSupply = this.resources.grain > 0 && this.resources.salt > 0;
-      const text = hasSupply
-        ? `纳室广嗣：余 ${seasonsLeft} 季（储备 ${pool}），下季预计增 +${nextGain} 户本族自由户`
-        : `纳室广嗣：余 ${seasonsLeft} 季（储备 ${pool}），须公仓不缺粮盐方能育丁`;
+      const roomNow = this.getPlayerPopRoom();
+      const freeNow = Math.max(1, (this.households?.core || 0) + (this.households?.inlaw || 0) + (this.households?.external || 0));
+      const f = this.phase === 'playing' ? this.forecastSeason() : null;
+      const grainProj = f
+        ? Math.max(0, (this.resources?.grain || 0) + (f.netPublicGrain || 0))
+        : (this.resources?.grain || 0);
+      const saltProj = f
+        ? Math.max(0, (this.resources?.salt || 0) + (f.saltGain || 0) - (f.saltNeed || 0))
+        : (this.resources?.salt || 0);
+      const hasSupply = grainProj > 0 && saltProj > 0 && roomNow > 0;
+      const nextGain = hasSupply
+        ? this.computeConcubineGrowthStep(pool, { room: roomNow, freeHh: freeNow, grain: grainProj, salt: saltProj })
+        : 0;
+      // 用与实际季结一致的步进公式推算剩余季数（粮盐或空位暂满时按当前容量口径估算）
+      let simPool = pool;
+      let simFree = freeNow;
+      let simRoom = Math.max(roomNow, pool);
+      const simGrain = Math.max(grainProj, 600);
+      const simSalt = Math.max(saltProj, 80);
+      let seasonsLeft = 0;
+      while (simPool > 0 && seasonsLeft < 400) {
+        const step = this.computeConcubineGrowthStep(simPool, { room: simRoom, freeHh: simFree, grain: simGrain, salt: simSalt });
+        if (step <= 0) break;
+        simPool -= step;
+        simFree += step;
+        simRoom = Math.max(1, simRoom - step);
+        seasonsLeft += 1;
+      }
+      const text = roomNow <= 0
+        ? `纳室广嗣：储备 ${pool}（主邑户籍已满，扩建城阶腾出空位后继续育丁）`
+        : (hasSupply
+          ? `纳室广嗣：余 ${seasonsLeft} 季（储备 ${pool}），下季预计增 +${nextGain} 户本族自由户`
+          : `纳室广嗣：余 ${seasonsLeft} 季（储备 ${pool}），须公仓不缺粮盐方能育丁`);
       return { active: true, pool, seasonsLeft, nextGain, okNextSeason: hasSupply, text };
     }
 
@@ -11155,12 +11265,20 @@ window.HedongSim = (() => {
       return { ok: true, finishDay, prob, techId: picked.key_id };
     }
 
+    getMarriagePactDaysRemaining(settlementId) {
+      return Math.max(0, (this.marriagePacts[settlementId] || 0) - this.totalDays);
+    }
+
+    _marriagePactDurationDays() {
+      return (this.daysPerSeason || DAYS_PER_SEASON) * 4 * 5;
+    }
+
     canMarryWithVillage(settlementId) {
       const s = this.settlementById.get(settlementId);
       if (!this.isDiplomaticNpc(s) || this.isSettlementHostile(s)) return { ok: false, msg: '只能与关系未破裂的 NPC 聚落联姻。' };
       const relation = this.getSettlementRelScore(s.id);
       if (relation < 25) return { ok: false, msg: '联姻需要好感 25，当前为 ' + relation + '。' };
-      const remaining = (this.marriagePacts[s.id] || 0) - this.totalDays;
+      const remaining = this.getMarriagePactDaysRemaining(s.id);
       if (remaining > 0) return { ok: false, msg: '两家已有婚约，距可再次议亲还有 ' + remaining + ' 日。' };
       const quote = this.quotePublicTransfer({ wealth: 35, grain: 30 }, ['wealth', 'grain']);
       return { ...quote, target: s };
@@ -11174,9 +11292,9 @@ window.HedongSim = (() => {
       this.resources.grain -= check.transfer.grain;
       const before = this.getSettlementRelScore(s.id);
       const relation = this.adjustSettlementRelScore(s.id, 30);
-      this.marriagePacts[s.id] = this.totalDays + 600;
+      this.marriagePacts[s.id] = this.totalDays + this._marriagePactDurationDays();
       this.flags.kinExtMarriages = (this.flags.kinExtMarriages || 0) + 1;
-      this.pushEvent('【联姻结亲】与【' + s.name + '】结亲，好感 +' + (relation - before) + '（当前 ' + relation + '）。');
+      this.pushEvent('【联姻结亲】与【' + s.name + '】结亲，外交婚约为期五年，好感 +' + (relation - before) + '（当前 ' + relation + '）。');
       return { ok: true, relation };
     }
 
@@ -11190,6 +11308,17 @@ window.HedongSim = (() => {
       const hasExternalSuzerain = Boolean((s?.protectorId && !this.isPlayerNominal(s)) || s?.suzerainSettlementId || (s?.suzerainId && !this.isPlayerNominal(s)));
       return pact?.wars && this.isDiplomaticNpc(s) && !hasExternalSuzerain &&
         (s.entityUid || s.id) === pact.uid && s.owner === pact.owner && !this.isSettlementHostile(s) ? pact : null;
+    }
+
+    dissolveNpcAlliance(settlementId) {
+      const s = this.settlementById.get(settlementId);
+      if (this.phase !== 'playing' || !this.getNpcAlliance(settlementId)) {
+        return { ok: false, msg: '与该邑没有可解除的正式盟约。' };
+      }
+      delete this.npcAlliances[settlementId];
+      const msg = `已解除与【${s.name}】的盟约，停止盟友支援。`;
+      this.pushEvent('【解除盟约】' + msg);
+      return { ok: true, msg };
     }
 
     getAllianceTruceDays(s) {
@@ -11710,6 +11839,109 @@ window.HedongSim = (() => {
       return { ok: true, settlement: s, prestigeNet, saltGain, wealthGain, grainGain };
     }
 
+    getCapitalRelocationPreview(settlementId, { capture = false } = {}) {
+      const previous = this.settlementById.get(this.playerSettlementId);
+      const target = this.settlementById.get(settlementId);
+      const city = Boolean(target && ((target.tier || 1) >= 4 || ['town', 'city', 'capital'].includes(target.hierarchy)));
+      const fail = (reason) => ({ city, ok: false, reason });
+      if (!city || target.is_reserved_slot) return fail('只有已攻克的城镇可立为主邑。');
+      if (this.phase !== 'playing' || !previous || previous.is_reserved_slot || previous.id === target.id) {
+        return fail('无可用的原主邑，或此城已是主邑。');
+      }
+      if (!capture && (target.owner !== 'player' || target.isVassal || target.isKinBranch || target.suzerainSettlementId)) {
+        return fail('须先由我方直领此城。');
+      }
+      if (capture && target.owner === 'player') return fail('此城已归我方，请从已有城邑办理迁都。');
+
+      const keys = ['core', 'inlaw', 'external', 'serf'];
+      const original = Object.fromEntries(keys.map((k) => [k, Math.max(0, Math.round(Number(this.households[k]) || 0))]));
+      const residents = this._peekKinBranchPop(target);
+      const oldTotal = keys.reduce((sum, k) => sum + original[k], 0);
+      const capacity = this.getSettlementPopCap(target);
+      const residentsTotal = keys.reduce((sum, k) => sum + residents[k], 0);
+      const room = Math.max(0, capacity - residentsTotal);
+      // 旧邑至少保留一户宗亲和五户人口，不跌破普通分邑解体线。宗亲先迁，姻亲其次。
+      const leaveCore = Math.min(3, Math.max(1, Math.floor((original.core - 1) / 2)));
+      const core = Math.max(0, Math.min(original.core - leaveCore, room, oldTotal - 5));
+      const inlaw = Math.max(0, Math.min(original.inlaw, room - core, oldTotal - 5 - core));
+      if (!core || (original.core > 2 && core * 2 <= original.core)) {
+        return fail(room < Math.max(1, Math.floor(original.core / 2) + 1)
+          ? '新城人口空额不足，无法迁入大半宗亲。'
+          : '原主邑人丁不足，须先能留至少一户宗亲及五户守邑。');
+      }
+      if (original.inlaw > 0 && inlaw === 0) {
+        return fail('迁入宗亲后没有空额可接纳姻亲，或旧邑将不足五户。');
+      }
+      const originPop = { ...original, core: original.core - core, inlaw: original.inlaw - inlaw };
+      const capitalPop = { ...residents, core: residents.core + core, inlaw: residents.inlaw + inlaw };
+      return {
+        city, ok: true, previous, target, originPop, capitalPop, core, inlaw,
+        residentsTotal, originalTotal: oldTotal, remaining: oldTotal - core - inlaw,
+        capacity, occupied: residentsTotal + core + inlaw, movementLimited: inlaw < original.inlaw,
+      };
+    }
+
+    relocatePlayerCapital(settlementId, opts = {}) {
+      const plan = this.getCapitalRelocationPreview(settlementId, opts);
+      if (!plan.ok) return { ok: false, msg: plan.reason };
+      const { previous, target } = plan;
+      const formerOwner = target.owner || 'neutral';
+      if (opts.capture) {
+        const formerSuz = target.suzerainSettlementId || (target.subType === 'direct' ? target.protectorId : null);
+        if (formerSuz) this.recordFormalVassalLoss(target, formerSuz);
+        if (this.isOriginalMajorTown(target)) {
+          this.flags.quwoConquered = true;
+          this.diplomacy.quwo = 'conquered';
+        }
+        this.annexedVillages += 1;
+      }
+
+      Object.assign(previous, {
+        owner: 'player', affiliation: 'player', relation: 'player', subType: 'kin_branch',
+        isVassal: false, isKinBranch: true, tributeToPlayer: true, protectorId: null,
+        suzerainSettlementId: null, suzerainEntityUid: null,
+        branchPop: plan.originPop, households: plan.remaining, buildFocus: 'agri',
+        vassalLoyalty: this._playerSubjectStartingLoyalty(92), stability: this.stability,
+      });
+      Object.assign(target, {
+        owner: 'player', affiliation: 'player', relation: 'player', subType: 'direct',
+        isVassal: false, isKinBranch: false, tributeToPlayer: false, protectorId: null,
+        suzerainId: null, suzerainSettlementId: null, suzerainEntityUid: null, campaignDeclared: false,
+        branchPop: null, households: plan.occupied, discoveredByPlayer: true, preSiegeHouseholds: null,
+      });
+      for (const tileId of target.tiles) {
+        const tile = this.provById.get(tileId);
+        if (tile) tile.owner = 'player';
+      }
+      for (const child of this.getIndirectVassals(target)) {
+        this._setIndirectAffiliation(child, 'player', false);
+        this._onSettlementSubjectReleased?.(child.id);
+      }
+      this.hostileSettlementIds.delete(target.id);
+      this.settlementRelations[target.id] = 100;
+      if (opts.capture) this.recordTownConquest('player', target, { originalOwner: formerOwner });
+      this.playerSettlementId = target.id;
+      if (this.playerState.founded) this.playerState.capitalId = target.id;
+      if (this.hegemonState?.incumbent?.polityKey === 'player') {
+        Object.assign(this.hegemonState.incumbent, { capitalId: target.id, name: target.name });
+      }
+      if (this.hegemonStatus?.polityKey === 'player') {
+        Object.assign(this.hegemonStatus, { capitalId: target.id, name: target.name });
+      }
+      this.households = plan.capitalPop;
+      this.reconcileHouseholdsAndLabor();
+      this._assignNewHouseholdsToDefaultSlot(plan.residentsTotal);
+      this.reconcileHouseholdsAndLabor();
+      this._actorsMgr?.onPlayerCapitalRelocated?.(previous, target);
+      this.dirtyTerritory = true;
+      this.revealAroundProvs(target.tiles, 3);
+      this.pushEvent('【迁都立邑】以【' + target.name + '】为主邑，移入宗亲 ' + plan.core + ' 户、姻亲 '
+        + plan.inlaw + ' 户。原邑【' + previous.name + '】仍属本宗，余 ' + plan.remaining + ' 户留守。');
+      if (opts.capture) this.warLedger?.capture(target, {});
+      return { ok: true, mode: 'capital', settlement: target, core: plan.core, inlaw: plan.inlaw,
+        priorSettlement: previous, remaining: plan.remaining, occupied: plan.occupied };
+    }
+
     computeRazePlunderPreview(settlementOrId) {
       const s = typeof settlementOrId === 'string' ? this.settlementById.get(settlementOrId) : settlementOrId;
       if (!s) {
@@ -11761,6 +11993,10 @@ window.HedongSim = (() => {
     resolveConquestChoice(settlementId, mode, opts = {}) {
       const s = this.settlementById.get(settlementId);
       if (!s || s.is_reserved_slot || s.owner === 'player') return { ok: false, msg: '无效聚落对象。' };
+
+      if (mode === 'capital') return opts.autonomous
+        ? { ok: false, msg: '只有玩家能决定迁都。' }
+        : this.relocatePlayerCapital(settlementId, { capture: true });
 
       if (mode !== 'subvassal' && this.isOriginalMajorCapital(s)) {
         return this.conquerJieyiCapital();
@@ -14174,6 +14410,12 @@ window.HedongSim = (() => {
 
     stepDailyTimers() {
       this.stepGrainShipmentsDay();
+      for (const [id, until] of Object.entries(this.marriagePacts)) {
+        if (until > this.totalDays) continue;
+        delete this.marriagePacts[id];
+        const s = this.settlementById.get(id);
+        if (s && !s.is_reserved_slot) this.pushEvent(`【婚约期满】与【${s.name}】的五年外交婚约已到期，可另行议亲。`);
+      }
       if (this.companionSeat?.roadProject?.active) {
         this.stepSeatRoadProjectDay('companion');
       }
@@ -15768,6 +16010,7 @@ window.HedongSim = (() => {
         taxRate: this.taxRate,
         households: { ...this.households },
         labor: { ...this.labor },
+        laborTargets: { ...(this.laborTargets || {}) },
         mobilizedHouseholds: this.mobilizedHouseholds || 0,
         expeditionLaborLocked: this.expeditionLaborLocked || 0,
         wealthGiftSeasonCounts: { ...(this.wealthGiftSeasonCounts || {}) },
@@ -15833,6 +16076,7 @@ window.HedongSim = (() => {
         playerState: { ...this.playerState },
         pendingProtectedAttackState: this.pendingProtectedAttackState.map((item) => ({ ...item })),
         settlementRelations: { ...this.settlementRelations },
+        marriagePactDurationVersion: 1,
         marriagePacts: { ...this.marriagePacts },
         npcAlliances: JSON.parse(JSON.stringify(this.npcAlliances)),
         polityRelations: { ...(this.polityRelations || {}) },
@@ -16239,6 +16483,9 @@ window.HedongSim = (() => {
         patrol: legacyPatrolHp,
         ...(saved.labor || {}),
       };
+      this.laborTargets = saved.laborTargets && typeof saved.laborTargets === 'object'
+        ? { ...saved.laborTargets }
+        : {};
       this.mobilizedHouseholds = saved.mobilizedHouseholds || 0;
       this.expeditionLaborLocked = saved.expeditionLaborLocked || 0;
       this.wealthGiftSeasonCounts = { ...(saved.wealthGiftSeasonCounts || {}) };
@@ -16354,7 +16601,13 @@ window.HedongSim = (() => {
             && settlementRecords.has(item.aggressorId) && ["travel", "notice"].includes(item.status)).map((item) => ({ ...item }))
         : [];
       this.settlementRelations = { ...(saved.settlementRelations || {}) };
-      this.marriagePacts = { ...(saved.marriagePacts || {}) };
+      this.marriagePacts = {};
+      // 老存档记录的是 600 日婚约的截止日，保留原结亲日而非在每次读档时续约。
+      const legacyMarriageDays = saved.marriagePactDurationVersion ? 0 : this._marriagePactDurationDays() - 600;
+      for (const [id, savedUntil] of Object.entries(saved.marriagePacts || {})) {
+        const until = Number(savedUntil) + legacyMarriageDays;
+        if (Number.isFinite(until) && Number(savedUntil) > 0 && until > this.totalDays) this.marriagePacts[id] = until;
+      }
       this.npcAlliances = JSON.parse(JSON.stringify(saved.npcAlliances || {}));
       this.polityRelations = saved.polityRelations && typeof saved.polityRelations === 'object'
         ? { ...saved.polityRelations }

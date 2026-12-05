@@ -458,6 +458,7 @@ window.HedongCompanion = (() => {
           choices.push(action('join', '接受参战邀请', war.id), action('decline_war', '暂缓参战', war.id));
         }
       } else {
+        if (state.alliance && this.sim.getNpcAlliance(HOME)) choices.push(action('dissolve_alliance', '解除盟约'));
         if (state.offer === 'delivered' && !state.alliance) {
           choices.push(action('accept', '接受盟约'), action('defer', '暂缓答复'), action('decline', '拒绝盟约'));
         }
@@ -615,6 +616,15 @@ window.HedongCompanion = (() => {
           this.state.alliance = true;
           this.state.offer = 'accepted';
           this.post(ALLY, '汾中愿与宗社为盟。若有共同目标，遣信与我商量。');
+          break;
+        }
+        case 'dissolve_alliance': {
+          result = this.sim.dissolveNpcAlliance(HOME);
+          if (!result.ok) return fail(result.msg);
+          this.state.alliance = false;
+          this.state.offer = 'deferred';
+          this.state.reofferDay = this.sim.totalDays + 30;
+          if (this.state.warOffer?.status === 'pending') this.state.warOffer = null;
           break;
         }
         case 'defer':
@@ -1409,6 +1419,7 @@ window.HedongCompanion = (() => {
       }
 
       // 人类玩家席位在陪玩面板中的正式外交按钮
+      if (home && this.sim.getNpcAlliance(home.id)) choices.push(action('dissolve_alliance', '解除盟约', home.id));
       if (this.state.allianceProposal?.status === 'pending' && this.state.allianceProposal.proposer === ALLY) {
         if (home && this.sim.canFormNpcAlliance(home.id, { acceptedContact: true }).ok) {
           choices.push(action('accept_alliance', '接受结盟', home.id));
@@ -1580,10 +1591,10 @@ window.HedongCompanion = (() => {
       return false;
     }
 
-    markDecisionCycle(waitDays = 30) {
+    markDecisionCycle(waitDays = 30, seenPlayerMessageId = null) {
       const clamped = Math.max(10, Math.min(90, Math.round(Number(waitDays) || 30)));
-      const lastPlayerMsg = this.state.messages.findLast((m) => m.side === 'player');
-      if (lastPlayerMsg) this.state.lastHandledMessageId = Math.max(this.state.lastHandledMessageId || 0, lastPlayerMsg.id);
+      const handledId = seenPlayerMessageId ?? this.state.messages.findLast((m) => m.side === 'player')?.id ?? 0;
+      this.state.lastHandledMessageId = Math.max(this.state.lastHandledMessageId || 0, handledId);
       this.state.acknowledgedAlertSeq = Math.max(this.state.acknowledgedAlertSeq || 0, this.state.lastAlertSeq || 0);
       this.state.lastDecidedSeason = this.sim.seasonCount || 0;
       this.state.nextDecisionDay = this.sim.totalDays + clamped;
@@ -1710,6 +1721,16 @@ window.HedongCompanion = (() => {
           this.state.allianceProposal = { ...(this.state.allianceProposal || {}), status: 'accepted', decidedDay: this.sim.totalDays };
           this.state.lastAlertSeq += 1;
           res = { ok: true, msg: `双方正式缔结盟约，【${home.name}】已成为盟友。` };
+          break;
+        }
+        case 'dissolve_alliance': {
+          if (side !== 'player') { res = { ok: false, msg: '只有玩家可从此处解除盟约。' }; break; }
+          res = this.sim.dissolveNpcAlliance(choice.target);
+          if (res.ok) {
+            this.state.alliance = false;
+            this.state.allianceProposal = { ...(this.state.allianceProposal || {}), status: 'broken', brokenDay: this.sim.totalDays };
+            this.state.lastAlertSeq += 1;
+          }
           break;
         }
         case 'decline_alliance': {

@@ -335,6 +335,7 @@ Math.random = () => {
   vassal.subType = 'vassal';
   vassal.isVassal = true;
   vassal.vassalLoyalty = 80;
+  vassal.stability = 0;
   vassal.households = 30;
   sim.reconcileHouseholdsAndLabor();
   sim.revealAroundProvs([vassal.anchor_id], 1, true);
@@ -342,6 +343,9 @@ Math.random = () => {
   ctrl.renderer.cb.onLeftClick(sim.provById.get(vassal.anchor_id), null);
   assert.equal(ctrl.getUiState().activeSubTabs.inspect, 'military', 'Switching to direct subject falls back to military');
   assert.equal(dom.els.get('vassal-manage-wrap').hidden, false);
+  assert.match(dom.els.get('inspect-sticky-stab').textContent, /稳定 0\/100/);
+  assert.match(dom.els.get('vassal-stability-value').textContent, /属邑稳定：0 \/ 100/);
+  assert.match(dom.els.get('vassal-loyalty-label').textContent, /80 \/ 100/);
 
   // Preserve drafts when switching sub-tabs on the same target
   dom.els.get('subject-aid-grain').value = '35';

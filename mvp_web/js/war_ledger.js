@@ -1,5 +1,6 @@
 window.HedongWar = (() => {
   const clone = (value) => JSON.parse(JSON.stringify(value));
+  const WAR_HISTORY_LIMIT = 100;
   const amounts = () => ({ losses: 0, inflicted: 0, grain: 0, wealth: 0, salt: 0, objectives: 0 });
   const historicalNames = { quwo: '晋（曲沃）', jin_yi: '晋（翼城）', jieyi: '解邑', state_yu: '虞', state_guo: '虢',
     state_geng: '耿', state_huo: '霍', state_wei: '魏', state_qin: '秦', state_zhou: '东周', state_liang: '梁', state_rui: '芮' };
@@ -20,9 +21,51 @@ window.HedongWar = (() => {
       this.sequence = Number.isSafeInteger(saved?.sequence) ? saved.sequence : 0;
       this.milestones = [];
       this.milestoneSequence = 0;
+      this.archivedTruces = new Map();
+      if (Array.isArray(saved?.archivedTruces)) {
+        for (const record of saved.archivedTruces) {
+          if (!Array.isArray(record)) continue;
+          this._rememberArchivedTruce(record[0], record[1]);
+        }
+      }
+      this.archivedHistoricalCampaigns = new Set(Array.isArray(saved?.archivedHistoricalCampaigns)
+        ? saved.archivedHistoricalCampaigns.filter((key) => typeof key === 'string' && key.length) : []);
+      this.trimWarHistory();
     }
 
-    export() { return clone({ wars: this.wars, sequence: this.sequence }); }
+    _rememberArchivedTruce(enemy, until) {
+      if (typeof enemy !== 'string' || !enemy.length || !Number.isFinite(until) || until <= (this.sim?.totalDays || 0)) return;
+      this.archivedTruces.set(enemy, Math.max(until, this.archivedTruces.get(enemy) || 0));
+    }
+
+    trimWarHistory() {
+      const today = this.sim?.totalDays || 0;
+      for (const [enemy, until] of this.archivedTruces) {
+        if (until <= today) this.archivedTruces.delete(enemy);
+      }
+      const ended = this.wars.filter((war) => war.status === 'closed' || war.status === 'cancelled');
+      if (ended.length <= WAR_HISTORY_LIMIT) return;
+      const date = (war) => Number.isFinite(war.ended) ? war.ended : Number.isFinite(war.started) ? war.started : -Infinity;
+      const serial = (war) => Number(/^war_(\d+)$/.exec(war.id || '')?.[1]) || 0;
+      // Preserve list order in the ledger; use conclusion date (not declaration date) to decide what to discard.
+      ended.sort((a, b) => (date(b) - date(a) || serial(b) - serial(a)));
+      const overflow = new Set(ended.slice(WAR_HISTORY_LIMIT));
+      for (const war of overflow) {
+        this._rememberArchivedTruce(war.enemy, war.truceUntil);
+        // Retain only the one-shot event key, not the report itself. Dynamic wars bypass openHistorical.
+        if (!war.previousWarId && typeof war.campaignKey === 'string'
+            && (war.warKind === 'historical' || /^HIST_/.test(war.campaignKey))) {
+          this.archivedHistoricalCampaigns.add(war.campaignKey);
+        }
+      }
+      this.wars = this.wars.filter((war) => !overflow.has(war));
+    }
+
+    export() {
+      this.trimWarHistory();
+      return clone({ wars: this.wars, sequence: this.sequence, archivedTruces: [...this.archivedTruces],
+        archivedHistoricalCampaigns: [...this.archivedHistoricalCampaigns] });
+    }
 
     recordMilestone(type, war) {
       const day = this.sim.totalDays;
@@ -30,6 +73,7 @@ window.HedongWar = (() => {
       if (this.milestones.length > 32) this.milestones.shift();
       this.sim.flags.lastWarEventDay = day;
       this.sim.flags.lastWarEventType = type;
+      if (type === 'peace' || type === 'conclude') this.trimWarHistory();
     }
 
     recordJinStrifeDeparture(army, yi) {
@@ -115,7 +159,8 @@ window.HedongWar = (() => {
 
     openHistorical(options) {
       const { campaignKey } = options;
-      if (this.wars.some((war) => war.campaignKey === campaignKey && !war.previousWarId)) return null;
+      if (this.archivedHistoricalCampaigns.has(campaignKey) ||
+          this.wars.some((war) => war.campaignKey === campaignKey && !war.previousWarId)) return null;
       return this._declareHistorical(options);
     }
 
@@ -151,6 +196,7 @@ window.HedongWar = (() => {
       }
       this.wars.unshift(war);
       if (war.status === 'active') this.recordMilestone('declare', war);
+      else this.trimWarHistory();
       return war;
     }
 
@@ -879,7 +925,8 @@ window.HedongWar = (() => {
       if (!target || target.owner === 'player') return 0;
       const side = this.opponent(target);
       return this.wars.reduce((days, war) => Math.max(days, war.enemy === side
-        ? (war.truceUntil || 0) - this.sim.totalDays : 0), 0);
+        ? (war.truceUntil || 0) - this.sim.totalDays : 0),
+      Math.max(0, (this.archivedTruces.get(side) || 0) - this.sim.totalDays));
     }
 
     view() {

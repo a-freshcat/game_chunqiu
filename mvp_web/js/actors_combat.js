@@ -3601,12 +3601,13 @@ window.HedongActors = (() => {
           this.orderMove(scout.id, ps.anchor_id, { keepAuto: false, quiet: true });
         }
         let msg;
+        scout.scoutMode = 'frontier_watch';
         if (scout.reconTier === 'hunter') {
-          msg = '【猎户】已探明方圆 14 格周边地域，点亮《斥候烽火与山地战法》（tech_pol_2）解锁「宗社斥候」后方可远探河东（35 格）';
+          msg = '【前沿警戒】猎户已探明方圆 14 格，转入前沿警戒与林野捕猎（视野 4 格、识破 3 格内伏兵、每季补贴粮财）；点亮《斥候烽火与山地战法》可解锁远探。';
         } else if (Number.isFinite(scout.maxExploreRadius)) {
-          msg = `【宗社斥候】已探明方圆 ${scout.maxExploreRadius} 格远野地域，筑城立邑（T5）或向外分封附庸后方可继续远探！`;
+          msg = `【前沿警戒】宗社斥候已探明方圆 ${scout.maxExploreRadius} 格，转入前沿警戒与林野捕猎（视野 4 格、识破伏兵、每季补贴粮财）；升城或分封可继续远探。`;
         } else {
-          msg = '【河东探明】河东疆域已尽数探明，宗社斥候正返回主邑待命！';
+          msg = '【河东探明 · 前沿警戒】疆域已尽数探明，宗社斥候转入前沿警戒与林野捕猎（视野 4 格、识破 3 格内伏兵、每季补贴粮财）！';
         }
         this.sim.pushEvent(msg);
         this.sim.emitToast(msg);
@@ -5574,16 +5575,30 @@ window.HedongActors = (() => {
       return 0.45 * speed * (prov?.is_official_road ? 1.35 : 1) * REFUGEE_SPEED_MULT;
     }
 
-    _getRefugeeAsylumStock(s, sourceId) {
+    _getRefugeeAsylumStock(s, sourceId, sourceUid = null) {
       const sim = this.sim;
-      if (!s || s.id === sourceId || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') return null;
+      if (!s || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') return null;
+      const sameSourceEntity = s.id === sourceId && (!sourceUid || !s.entityUid || s.entityUid === sourceUid);
+      if (sameSourceEntity) return null;
       const anchor = sim.provById.get(s.anchor_id);
       if (!anchor?.passable || anchor.isFloodedNow) return null;
-      const isPlayer = s.id === sim.playerSettlementId;
-      if (isPlayer ? !sim.canPlayerAcceptRefugeeCandidate().ok
-        : s.owner === 'player' || s.owner === 'player_bandit' || sim.isSettlementHostile(s) ||
-          (s.households || 0) >= sim.getSettlementPopCap(s)) return null;
-      const stock = isPlayer ? sim.resources : sim.ensureSettlementStock(s);
+      const isPlayerMain = s.id === sim.playerSettlementId;
+      if (isPlayerMain) {
+        if (!sim.canPlayerAcceptRefugeeCandidate().ok) return null;
+        const stock = sim.resources;
+        return stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40 ? stock : null;
+      }
+      if (s.owner === 'player_bandit' || sim.isSettlementHostile(s)) return null;
+      if ((s.households || 0) >= sim.getSettlementPopCap(s)) return null;
+      if (s.owner === 'player') {
+        // 玩家自有分邑/附庸村：允许接收（非拒收政策）、未满且有自身补给或主邑后勤托底
+        if (sim.refugeePolicy === 'reject') return null;
+        const stock = sim.ensureSettlementStock(s);
+        const ownReady = Boolean(stock && stock.grain >= 40 && stock.salt >= 4);
+        const mainBacked = Boolean(stock && stock.grain >= 15 && sim.resources && sim.resources.grain >= 150 && sim.resources.salt >= 15);
+        return (ownReady || mainBacked) ? stock : null;
+      }
+      const stock = sim.ensureSettlementStock(s);
       return stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40 ? stock : null;
     }
 
@@ -5625,7 +5640,7 @@ window.HedongActors = (() => {
         } else {
           for (const s of this.sim.settlements) {
             if (s.anchor_id !== a.provId || s.id === excludedId || blocked?.has(s.anchor_id)) continue;
-            const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId);
+            const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId, a.sourceSettlementUid);
             if (!stock || !this._canUseRefugeeAsylum(a, s, 0)) continue;
             if (anyMatch) return { settlement: s, path: [], stepProgress: 0, eta: 0, score: 0 };
             const score = stock.grain * 3 + stock.salt * 2 + Number(stock.wealth);
@@ -5653,7 +5668,7 @@ window.HedongActors = (() => {
               && conn.footId[s.anchor_id] !== startComp) {
             continue;
           }
-          const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId);
+          const stock = this._getRefugeeAsylumStock(s, a.sourceSettlementId, a.sourceSettlementUid);
           if (!stock || !this._canUseRefugeeAsylum(a, s, 0)) continue;
           candidates.push({ s, stock });
         }
@@ -5871,11 +5886,11 @@ window.HedongActors = (() => {
       this._syncRefugeeCohorts(a);
     }
 
-    _makeRefugeeActor(id, start, households, sourceName, sourceId, provisions) {
+    _makeRefugeeActor(id, start, households, sourceName, sourceId, provisions, sourceUid = null) {
       const today = this.sim.totalDays;
       const a = {
         id, faction: 'neutral', role: 'refugee', refugeeMode: 'stranded', provId: start,
-        sourceName, sourceSettlementId: sourceId, lastRationDay: today,
+        sourceName, sourceSettlementId: sourceId, sourceSettlementUid: sourceUid, lastRationDay: today,
         refugeeCohorts: [{
           households,
           departedDay: today,
@@ -5900,8 +5915,10 @@ window.HedongActors = (() => {
         : roll < 0.95 ? { rations: 10 + Math.floor(this.sim.random() * 5), cash: 2 + Math.floor(this.sim.random() * 4) }
           : { rations: 18 + Math.floor(this.sim.random() * 7), cash: 6 + Math.floor(this.sim.random() * 5) });
       const sourceId = info.sourceId || this.sim.provById.get(info.anchorId)?.settlement_id || null;
+      const sourceObj = sourceId ? this.sim.settlementById.get(sourceId) : null;
+      const sourceUid = info.sourceUid || sourceObj?.entityUid || null;
       const id = `ref_npc_${Date.now().toString(36)}_${this.sim.random().toString(36).slice(2, 7)}`;
-      const a = this._makeRefugeeActor(id, info.anchorId, households, info.sourceName || info.villageName || '邻村', sourceId, provisions);
+      const a = this._makeRefugeeActor(id, info.anchorId, households, info.sourceName || info.villageName || '邻村', sourceId, provisions, sourceUid);
       a.sourceNomadCampId = info.sourceCampId || null;
       a.nomadRefugeeRegion = info.nomadRegion || null;
       this.sim.recordMigrationMetric?.('refugeesSpawned', 1);
@@ -5941,19 +5958,9 @@ window.HedongActors = (() => {
       if (this._canFinanceRefugeeVillage(a, 0)) return true;
       const candidateAnchors = new Set();
       for (const s of this.sim.settlements) {
-        if (!s || s.id === a.sourceSettlementId || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') continue;
+        if (!s || s.is_reserved_slot || s.crisisState || s.kind === 'bandit') continue;
         if (blocked?.has(s.anchor_id)) continue;
-        const anchor = this.sim.provById.get(s.anchor_id);
-        if (!anchor?.passable) continue;
-        const isPlayer = s.id === this.sim.playerSettlementId;
-        if (isPlayer) {
-          if (!this.sim.canPlayerAcceptRefugeeCandidate().ok) continue;
-        } else if (s.owner === 'player' || s.owner === 'player_bandit' || this.sim.isSettlementHostile(s) ||
-          (s.households || 0) >= this.sim.getSettlementPopCap(s)) {
-          continue;
-        }
-        const stock = isPlayer ? this.sim.resources : this.sim.ensureSettlementStock(s);
-        if (stock && stock.grain >= 150 && stock.salt >= 15 && stock.wealth >= 40) {
+        if (this._getRefugeeAsylumStock(s, a.sourceSettlementId, a.sourceSettlementUid)) {
           candidateAnchors.add(s.anchor_id);
         }
       }
@@ -6028,7 +6035,7 @@ window.HedongActors = (() => {
       let validIntent = false;
       switch (a.refugeeMode) {
         case 'asylum':
-          validIntent = this._getRefugeeAsylumStock(host, a.sourceSettlementId) && this._canUseRefugeeAsylum(a, host, eta);
+          validIntent = this._getRefugeeAsylumStock(host, a.sourceSettlementId, a.sourceSettlementUid) && this._canUseRefugeeAsylum(a, host, eta);
           break;
         case 'nomad_asylum':
           validIntent = campHost?.anchor_id === a.targetSlotId && this._nomadRefugeeRoom(campHost) > 0 && eta <= a.refugeeRationDays;
@@ -6119,7 +6126,7 @@ window.HedongActors = (() => {
       } else if (a.refugeeMode === 'asylum') {
         const s = sim.settlementById.get(a.asylumSettlementId);
         let accepted = 0;
-        if (this._getRefugeeAsylumStock(s, a.sourceSettlementId)) {
+        if (this._getRefugeeAsylumStock(s, a.sourceSettlementId, a.sourceSettlementUid)) {
           if (s.id === sim.playerSettlementId) {
             const reception = sim.evaluatePlayerRefugeeReception(a.households, this._getRefugeePaidMeans(a));
             if (reception.accept) {
@@ -6134,8 +6141,11 @@ window.HedongActors = (() => {
               }
             }
           } else {
-            accepted = Math.min(a.households, Math.max(0, sim.getSettlementPopCap(s) - s.households));
-            s.households += accepted;
+            accepted = Math.min(a.households, Math.max(0, sim.getSettlementPopCap(s) - (s.households || 0)));
+            if (accepted > 0) {
+              if (s.branchPop) s.branchPop.external = (s.branchPop.external || 0) + accepted;
+              s.households = (s.households || 0) + accepted;
+            }
           }
         }
         if (accepted > 0) {
@@ -6173,6 +6183,31 @@ window.HedongActors = (() => {
       }
     }
 
+    rematchNearbyRefugees(anchorId, newSettlement = null, opts = {}) {
+      if (anchorId == null) return 0;
+      const radius = opts.radius ?? 14;
+      const near = this.sim.bfsGraphDist([anchorId], true, radius);
+      const blocked = this._getHostileRedZoneTiles();
+      let rematched = 0;
+      const refugees = this.actors.filter((a) => (
+        a && a.role === 'refugee' && (a.households || 0) > 0 && !a.isPioneerParty
+        && (a.provId === anchorId || near.has(a.provId))
+        && (a.refugeeMode === 'stranded' || a.refugeeMode === 'merge_rally' || a.provId === anchorId)
+      ));
+      for (const a of refugees) {
+        if (!a.households) continue;
+        a.pathBlockedUntilDay = 0;
+        this._planRefugeeTravel(a, blocked);
+        if (a.refugeeMode === 'asylum') {
+          rematched += 1;
+          if (a.provId === a.targetSlotId) {
+            this._finishRefugeeArrival(a);
+          }
+        }
+      }
+      return rematched;
+    }
+
     _areStrandedGroupsAdjacent(a, b) {
       return a.provId === b.provId || this._canCrossDryEdge(a.provId, b.provId);
     }
@@ -6183,20 +6218,30 @@ window.HedongActors = (() => {
       const bands = this.actors.filter((a) => a.role === 'roaming_bandit' && a.hp > 0 && !this.isActorInCombat(a.id));
       const destitute = (group) => group.cash < 6;
       const isDistressReady = (group) => (group.rations || 0) <= 0 && (group.distressDays || 0) >= 7;
+      const isStarveReady = (group) => (group.rations || 0) <= 0 && (group.distressDays || 0) >= 14;
+      const blocked = this._getHostileRedZoneTiles();
+
+      // 0. 先安置，再判绝境：优先让滞留流民匹配有空位、愿接收的村镇（含新建分邑），同格零路程直接入籍
       for (const a of groups) {
         this._ensureRefugeeProvisions(a);
-        if (a.refugeeMode !== 'stranded' || a.floodDelayed) continue;
-        const band = bands.find((b) => b.banditHouseholds < 15 && this._areStrandedGroupsAdjacent(a, b));
-        if (band) {
-          const joined = this._takeRefugeeHouseholds(a, 15 - band.banditHouseholds, isDistressReady);
-          if (joined > 0) {
-            band.banditHouseholds += joined;
-            band.hp += joined * 2;
-            band.maxHp = band.banditHouseholds * 2;
-            this.sim.pushEvent(`【流民落草】${joined} 户流民加入【${band.name}】，现有 ${band.hp} 人。`);
+        if (!a.households || a.floodDelayed || a.isPioneerParty) continue;
+        if (a.refugeeMode === 'stranded' || a.refugeeMode === 'merge_rally') {
+          const sameTileHost = this.sim.settlements.find((s) => (
+            s && s.anchor_id === a.provId && !blocked?.has(s.anchor_id)
+            && this._getRefugeeAsylumStock(s, a.sourceSettlementId, a.sourceSettlementUid)
+            && this._canUseRefugeeAsylum(a, s, 0)
+          ));
+          if (sameTileHost) {
+            a.refugeeMode = 'asylum';
+            a.asylumSettlementId = sameTileHost.id;
+            a.targetSlotId = sameTileHost.anchor_id;
+            a.path = [];
+            a.stepProgress = 0;
+            this._finishRefugeeArrival(a);
           }
         }
       }
+
       // 1b. 相近无着落流民小队允许会合（合并户数与钱粮，凑足人手与粮资后可立村或结伙）
       const isStrandedLike = (u) => u.refugeeMode === 'stranded' || u.refugeeMode === 'merge_rally';
       const strandedAll = groups.filter((a) => isStrandedLike(a) && !a.floodDelayed && a.households > 0);
@@ -6214,12 +6259,10 @@ window.HedongActors = (() => {
             a.mergeTargetActorId = null;
           }
           this.sim.recordMigrationMetric?.('refugeesMerged', 1);
-          // 合并后若满足独立立村或入籍条件，立即重新规划定居
           if (a.households >= 5) {
-            this._planRefugeeTravel(a, this._getHostileRedZoneTiles());
+            this._planRefugeeTravel(a, blocked);
           }
         }
-        // 若仍为未满 5 户的困滞小队，主动向 14 格内邻近困滞小队靠拢会合（使用 merge_rally 模式避免次日重算清掉路径）
         if (a.households > 0 && a.households < 5 && a.refugeeMode === 'stranded' && (!a.path || a.path.length === 0)) {
           const nearReach = this.sim.bfsGraphDist([a.provId], true, 14);
           const nearbyMate = strandedAll.find((b) => b !== a && b.households > 0 && a.households + b.households <= 20
@@ -6260,6 +6303,7 @@ window.HedongActors = (() => {
         }
       }
 
+      // 2. 独立落草（每 7 天复算，基础概率 65%，触发时取绝境户 20% 向下取整且至少 5 户；优先补附近已有匪队至 15 户/30 人，余者同批最多新建 2 队）
       const isolated = groups.filter((a) => isStrandedLike(a) && !a.floodDelayed && a.households > 0 &&
         a.refugeeCohorts.every(destitute));
       for (const a of isolated) {
@@ -6272,19 +6316,103 @@ window.HedongActors = (() => {
           this._syncRefugeeCohorts(a);
           this._syncRefugeeCohorts(b);
         }
-        if (a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0) >= 5) {
-          this._takeRefugeeHouseholds(a, 5, isDistressReady);
-          this._spawnRoamingBandit(a.provId, today);
+        const readyCount = a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0);
+        const batchReady = a.lastBanditBatchDay == null || (today - a.lastBanditBatchDay) >= 7;
+        if (readyCount >= 5 && batchReady) {
+          a.lastBanditBatchDay = today;
+          if (this.sim.random() < 0.65) {
+            let quota = Math.max(5, Math.floor(readyCount * 0.20));
+            let totalTurned = 0;
+            for (const band of bands) {
+              if (quota <= 0) break;
+              if ((band.banditHouseholds || 0) >= 15 || !this._areStrandedGroupsAdjacent(a, band)) continue;
+              const room = 15 - (band.banditHouseholds || 0);
+              const joined = this._takeRefugeeHouseholds(a, Math.min(room, quota), isDistressReady);
+              if (joined > 0) {
+                band.banditHouseholds += joined;
+                band.hp += joined * 2;
+                band.maxHp = band.banditHouseholds * 2;
+                quota -= joined;
+                totalTurned += joined;
+              }
+            }
+            let spawnedBands = 0;
+            while (quota >= 5 && spawnedBands < 2) {
+              const takeHh = Math.min(15, quota);
+              const taken = this._takeRefugeeHouseholds(a, takeHh, isDistressReady);
+              if (taken < 5) break;
+              const nb = this._spawnRoamingBandit(a.provId, today);
+              if (nb) {
+                nb.banditHouseholds = taken;
+                nb.hp = taken * 2;
+                nb.maxHp = taken * 2;
+                bands.push(nb);
+              }
+              quota -= taken;
+              totalTurned += taken;
+              spawnedBands += 1;
+            }
+            if (totalTurned > 0) {
+              this.sim.pushEvent(`【流民分批落草】${a.sourceName}绝境流民本批落草 ${totalTurned} 户（合 ${totalTurned * 2} 人，新建 ${spawnedBands} 队），余 ${a.households} 户仍滞留。`);
+            }
+          }
         }
       }
+
+      // 3. 独立「人相食」惨剧（绝境户 >= 10，每 7 天复算，概率 35%：折损 ~18% 绝境户，换取余下 ~45% 刷新 6 日饥饿续命，并冲击周边 3 格村镇稳定 -3）
+      for (const a of groups) {
+        if (!a.households || a.floodDelayed) continue;
+        const readyNow = a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0);
+        const canCheck = a.lastCannibalCheckDay == null || (today - a.lastCannibalCheckDay) >= 7;
+        if (readyNow >= 10 && canCheck) {
+          a.lastCannibalCheckDay = today;
+          if (this.sim.random() < 0.35) {
+            const sacrificed = Math.max(2, Math.floor(readyNow * 0.18));
+            const lost = this._takeRefugeeHouseholds(a, sacrificed, isDistressReady);
+            const remReady = a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0);
+            const toRefresh = Math.max(1, Math.floor(remReady * 0.45));
+            const refreshed = this._takeRefugeeHouseholds(a, toRefresh, isDistressReady);
+            if (refreshed > 0) {
+              a.refugeeCohorts.push({
+                households: refreshed,
+                departedDay: today,
+                rations: 6,
+                cash: 0,
+                distressDays: 0,
+                lastDistressDay: today,
+              });
+              this._syncRefugeeCohorts(a);
+            }
+            const ring3 = this.sim.bfsGraphDist([a.provId], false, 3);
+            const affectedNames = [];
+            for (const s of this.sim.settlements || []) {
+              if (!s || s.is_reserved_slot || s.kind === 'bandit' || !ring3.has(s.anchor_id)) continue;
+              if (s.id === this.sim.playerSettlementId) {
+                this.sim.stability = Math.max(0, Number(((this.sim.stability || 0) - 3).toFixed(1)));
+              } else if (this.sim.isDiplomaticNpc(s)) {
+                this.sim.applyNpcStabilityShock?.(s, 3, { reason: '流民人相食', markWar: false });
+              }
+              affectedNames.push(s.name);
+            }
+            const shockTxt = affectedNames.length > 0 ? `，周边【${affectedNames.slice(0, 3).join('、')}】人心惶惶（稳定 -3）` : '';
+            this.sim.pushEvent(`【荒年人相食】${a.sourceName}绝境流民爆发易子而食惨剧：折损 ${lost} 户，换得 ${refreshed} 户苟延续命（刷新 6 日饥饿）${shockTxt}，余 ${a.households} 户滞留。`);
+          }
+        }
+      }
+
+      // 4. 独立每日饿死（断粮满 7 天后每日折损约 5% 绝境户，至少 1 户；已刷新饥饿的幸存户暂免饿死）
       for (const a of groups) {
         if (!a.households) {
           this._removeActor(a.id);
           continue;
         }
         if (a.floodDelayed) continue;
-        const starved = this._takeRefugeeHouseholds(a, a.households, isDistressReady);
-        if (starved) this.sim.pushEvent(`【流民粮绝】${starved} 户流民未能安身，断粮而亡。`);
+        const readyNow = a.refugeeCohorts.reduce((sum, group) => sum + (isDistressReady(group) ? group.households : 0), 0);
+        if (readyNow > 0) {
+          const dailyDeath = readyNow <= 3 ? readyNow : Math.max(1, Math.round(readyNow * 0.05));
+          const starved = this._takeRefugeeHouseholds(a, dailyDeath, isDistressReady);
+          if (starved) this.sim.pushEvent(`【流民饿毙】${a.sourceName}绝境流民本日饿毙 ${starved} 户，余 ${a.households} 户滞留。`);
+        }
         if (!a.households) this._removeActor(a.id);
       }
     }
@@ -9680,6 +9808,57 @@ window.HedongActors = (() => {
       return summoned;
     }
 
+    _stepScoutFrontierWatch() {
+      const sim = this.sim;
+      const scouts = this.actors.filter((a) => (
+        a && a.faction === 'player' && (a.role === 'player_scout' || a.role === 'hunter_scout') && (a.hp ?? 0) > 0
+      ));
+      if (!scouts.length) return 0;
+      let revealed = 0;
+      for (const sc of scouts) {
+        const ring = sim.bfsGraphDist([sc.provId], false, 3);
+        for (const u of this.actors) {
+          if (!u || (u.hp ?? 0) <= 0 || u.faction === 'player' || !u.ambush) continue;
+          if (!ring.has(u.provId)) continue;
+          u.ambush = false;
+          u.ambushDaysLeft = 0;
+          revealed += 1;
+          sim.pushEvent(`【斥候破伏】${sc.name}前沿警戒识破伏兵【${u.name}】（${u.hp}人），敌军已无所遁形！`);
+        }
+      }
+      return revealed;
+    }
+
+    _stepOutOfCombatMoraleRecovery() {
+      const sim = this.sim;
+      const playerHasGrain = (sim.resources?.grain || 0) > 0;
+      const nonMilitary = new Set(['refugee', 'player_caravan', 'seat_caravan', 'player_scout', 'hunter_scout', 'roaming_bandit']);
+      for (const a of this.actors) {
+        if (!a || (a.hp ?? 0) <= 0 || a.deployedInCombatId || nonMilitary.has(a.role)) continue;
+        if (this.isActorInCombat(a.id)) continue;
+        const cap = Number.isFinite(a.maxMorale) && a.maxMorale > 0 ? a.maxMorale : 0;
+        const cur = Number.isFinite(a.morale) ? a.morale : cap;
+        if (cap <= 0 || cur >= cap) continue;
+
+        const prov = sim.provById.get(a.provId);
+        if (a.faction === 'player') {
+          if (!playerHasGrain) continue;
+          const atFriendlySeat = Boolean(prov?.settlement_id && sim.settlementById.get(prov.settlement_id)?.owner === 'player');
+          const atFriendlyOutpost = Boolean((sim.frontierOutposts || []).some((op) => op.owner === 'player' && op.anchor_id === a.provId));
+          const inFriendlyTile = prov?.owner === 'player';
+          const isStationary = !a.path || a.path.length === 0;
+          let gain = 2;
+          if (atFriendlySeat || atFriendlyOutpost) gain = 5;
+          else if (a.isPatrolGuard || inFriendlyTile || isStationary) gain = 4;
+          a.morale = Math.min(cap, Math.round(cur + gain));
+        } else {
+          const inOwnTile = Boolean(prov?.owner && prov.owner === a.faction);
+          const gain = inOwnTile ? 3 : ((sim.totalDays || 0) % 2 === 0 ? 2 : 1);
+          a.morale = Math.min(cap, Math.round(cur + gain));
+        }
+      }
+    }
+
     _stepSuzerainRallyGroups() {
       const groups = new Map();
       for (const a of this.actors) {
@@ -11280,6 +11459,26 @@ window.HedongActors = (() => {
         this.audio?.play('march');
       }
       return { ok: true, levyCount, frontCount, archerCount, woodCost: chk.woodCost, wealthCost: chk.wealthCost, armyHp: army.hp, loyNet, army, frontArmy, archerArmy };
+    }
+
+    onPlayerCapitalRelocated(previous, target) {
+      this.syncPlayerReconUnits({ quiet: true });
+      this.syncMobilizedLabor();
+      this.applyPlayerCustomPatrolRoute();
+      // 以旧主邑为发车地的在途商队改投新主邑；指定了前哨基地的路线保持原配置。
+      for (const caravan of this.actors) {
+        if (caravan.role !== 'player_caravan' || caravan._settled || caravan.homeSettlementId !== previous.id
+            || (caravan.homeAnchorId != null && caravan.homeAnchorId !== previous.anchor_id)) continue;
+        caravan.homeSettlementId = target.id;
+        caravan.homeAnchorId = target.anchor_id;
+        if (caravan.caravanState === 'returning') {
+          const avoid = caravan.isAutoCaravan ? this._getHostileRedZoneTiles() : null;
+          caravan.path = this._findPackCaravanPath(caravan.provId, target.anchor_id, avoid, { strictAvoid: Boolean(caravan.isAutoCaravan) });
+          caravan.stepProgress = 0;
+          caravan.blockedDays = 0;
+          this._updateActorFacing(caravan);
+        }
+      }
     }
 
     resolvePendingConquest(mode, opts = {}) {
@@ -13526,6 +13725,8 @@ window.HedongActors = (() => {
         for (const info of warList) this.dispatchAiSuzerainExpedition(info);
       }
       this._stepSuzerainRallyGroups();
+      this._stepOutOfCombatMoraleRecovery();
+      this._stepScoutFrontierWatch();
       this._stepTownPatrolInterceptAI();
       this._stepBanditTownPurge();
       this._stepTownPurgeAI();
@@ -13955,9 +14156,12 @@ window.HedongActors = (() => {
             if (!liveValid) {
               a.abortedRefund = true;
               a.caravanState = 'returning';
-              a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              a.path = this._findPackCaravanPath(a.provId, homeReturnAnchor, avoidTiles, { strictAvoid: useStrict });
+              if (!a.path.length && a.provId !== hs.anchor_id) {
+                a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              }
               this._updateActorFacing(a);
-              this.sim.pushEvent(`【商路中断折返】${a.name} 原定目标【${destName}】已失效，携原货急返主邑！`);
+              this.sim.pushEvent(`【商路中断折返】${a.name} 原定目标【${destName}】已失效，携原货急返本邑！`);
             } else if (destAnchor && a.provId === destAnchor) {
               const tradeRes = this._applyCaravanArrivalStockTrade(a, a.targetKind === 'nomad' ? ncTarget : ts, a.targetKind === 'nomad');
               a.caravanState = 'returning';
@@ -13976,11 +14180,14 @@ window.HedongActors = (() => {
               } else {
                 a.abortedRefund = true;
                 a.caravanState = 'returning';
-                a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+                a.path = this._findPackCaravanPath(a.provId, homeReturnAnchor, avoidTiles, { strictAvoid: useStrict });
+                if (!a.path.length && a.provId !== hs.anchor_id) {
+                  a.path = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+                }
               }
             }
           } else if (a.caravanState === 'returning' && hs) {
-            if (a.provId === homeReturnAnchor) {
+            if (a.provId === homeReturnAnchor || a.provId === hs.anchor_id) {
               a._settled = true;
               const spec = a.tradeSpec;
               if (a.abortedRefund && spec) {
@@ -14044,10 +14251,21 @@ window.HedongActors = (() => {
                 this._refreshAutoTradeStatus();
               }
             } else {
-              const repathHome = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              let repathHome = this._findPackCaravanPath(a.provId, homeReturnAnchor, avoidTiles, { strictAvoid: useStrict });
+              if (!repathHome.length && homeReturnAnchor !== hs.anchor_id) {
+                repathHome = this._findPackCaravanPath(a.provId, hs.anchor_id, avoidTiles, { strictAvoid: useStrict });
+              }
+              if (!repathHome.length && useStrict) {
+                repathHome = this._findPackCaravanPath(a.provId, homeReturnAnchor, null, { strictAvoid: false });
+              }
               if (repathHome.length > 0) {
                 a.path = repathHome;
                 a.blockedDays = 0;
+              } else {
+                a.blockedDays = (a.blockedDays || 0) + 1;
+                if (a.blockedDays >= 8) {
+                  this._abortStrandedCaravan(a, hs, '返程商道久阻，弃车保货归仓');
+                }
               }
             }
           }
@@ -15500,7 +15718,10 @@ window.HedongActors = (() => {
               survivingHouseholds: survivingHh,
             };
             this.sim.speed = 0;
-            this.sim.pushEvent(`【攻克【${ts.name}】 · 请择处置】守军已溃散归降（战前 ${preSiegeHh} 户 · 战损 -${siegeLostHh} 户 · 现存 ${survivingHh} 户）！请宗主在「纳为外姓附庸 / 破村掳口」间择一定夺！`);
+            const disposition = this.sim.getCapitalRelocationPreview(ts.id, { capture: true }).city
+              ? '可收附、迁宗立为主邑，或掳口；请核对各项战后处置。'
+              : '请宗主在「纳为外姓附庸 / 破村掳口」间择一定夺！';
+            this.sim.pushEvent(`【攻克【${ts.name}】 · 请择处置】守军已溃散归降（战前 ${preSiegeHh} 户 · 战损 -${siegeLostHh} 户 · 现存 ${survivingHh} 户）！${disposition}`);
             this.audio?.play('found');
           }
         } else if (defeatedRoamingBandit) {

@@ -217,7 +217,7 @@ namespace HedongDesktop
                 stream.Write(okBytes, 0, okBytes.Length);
                 return;
             }
-            if (key != "state" && key != "command" && key != "receipt")
+            if (key != "state" && key != "command" && key != "receipt" && key != "presence" && key != "control")
             {
                 byte[] bad = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"invalid_bridge_channel\"}");
                 WriteHeaders(stream, "400 Bad Request", "application/json; charset=utf-8", bad.Length, null);

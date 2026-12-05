@@ -488,6 +488,9 @@ window.HedongCompanionAgent = (() => {
       this.notify();
       const settings = this.settings;
       let reaskFounding = false;
+      let pendingFollowup = false;
+      const readMessageId = view.messages.findLast((item) => item.side === 'player')?.id || 0;
+      const inputProposal = state.allianceProposal;
       pending.promise = Promise.race([
         interrupted,
         this.requestSandbox(view, settings, controller.signal),
@@ -533,10 +536,14 @@ window.HedongCompanionAgent = (() => {
           this.campaign.state.lastDecidedSeason = this.campaign.sim.seasonCount || 0;
           this.campaign.state.nextDecisionDay = this.campaign.sim.totalDays + Math.max(10, Math.min(90, answer.waitDays || 15));
         } else {
-          this.campaign.markDecisionCycle(answer.waitDays || 30);
+          this.campaign.markDecisionCycle(answer.waitDays || 30, readMessageId);
         }
+        const newMessageId = state.messages.findLast((item) => item.side === 'player')?.id || 0;
+        const newProposal = state.allianceProposal;
+        pendingFollowup = newMessageId > readMessageId ||
+          (newProposal !== inputProposal && newProposal?.status === 'pending' && newProposal.proposer === 'player');
         this.status = result?.message || (answer.message ? '已回信' : '本轮观望待时');
-        state.lastDecisionKey = this.sandboxDecisionKey(this.campaign.observe(SIDE, true));
+        state.lastDecisionKey = pendingFollowup ? key : this.sandboxDecisionKey(this.campaign.observe(SIDE, true));
       }).catch((error) => {
         if (this.pending !== pending) return;
         this.failedKey = key;
@@ -548,7 +555,7 @@ window.HedongCompanionAgent = (() => {
         if (this.pending !== pending) return;
         this.pending = null;
         this.notify();
-        if (reaskFounding) this._tickSandbox(false);
+        if ((reaskFounding || pendingFollowup) && this.campaign.state === state) this._tickSandbox(false);
       });
       return pending.promise;
     }
@@ -641,6 +648,8 @@ window.HedongCompanionAgent = (() => {
       this._polling = false;
       this._bridgeAvailable = null;
       this._lastRejectedKey = '';
+      this._presence = null;
+      this._presenceRequest = null;
     }
 
     configure() {}
@@ -656,6 +665,7 @@ window.HedongCompanionAgent = (() => {
       if (!this._canCallLocalBridge()) return { available: false, status: 0, data: null };
       try {
         const opts = { method, credentials: 'omit' };
+        if (channel === 'presence' && typeof globalThis.AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3500);
         if (bodyObj !== null && method !== 'GET') {
           opts.headers = { 'Content-Type': 'application/json' };
           opts.body = JSON.stringify(bodyObj, null, 2);
@@ -674,6 +684,45 @@ window.HedongCompanionAgent = (() => {
       } catch {
         return { available: false, status: 0, data: null };
       }
+    }
+
+    refreshPresence() {
+      if (!this._presenceRequest) {
+        this._presenceRequest = this._bridgeReq('presence').then((res) => {
+          if (res.available && (res.status === 200 || res.status === 204)) this._presence = res.data;
+        }).finally(() => { this._presenceRequest = null; });
+      }
+      return this._presenceRequest;
+    }
+
+    async setConnectionAllowed(allowed) {
+      const bridge = this.campaign?.state?.bridge;
+      if (!bridge?.sessionId) return false;
+      const control = { protocol: 'hedong_external_bridge_v1', sessionId: bridge.sessionId,
+        stopRequested: !allowed, updatedAt: new Date().toISOString() };
+      const response = await this._bridgeReq('control', 'POST', control);
+      if (!response.ok || this.campaign.state.bridge !== bridge) return false;
+      bridge.playerDisconnected = !allowed;
+      if (allowed) {
+        this._presence = null;
+        this._startPolling();
+      } else {
+        this._stopPolling();
+      }
+      this.notify();
+      return true;
+    }
+
+    connectionStatus(now = Date.now()) {
+      if (this.campaign?.state?.bridge?.playerDisconnected) return 'stopped';
+      const presence = this._presence;
+      const sessionId = this.campaign?.state?.bridge?.sessionId;
+      if (!sessionId || presence?.protocol !== 'hedong_external_bridge_v1' ||
+          presence.sessionId !== sessionId || presence.method !== 'local_http') return 'awaiting';
+      const time = typeof presence.seenAt === 'string' ? Date.parse(presence.seenAt) : NaN;
+      if (!Number.isFinite(time) || time > now + 5000) return 'awaiting';
+      if (presence.active === false || now - time >= 45000) return 'disconnected';
+      return presence.active === true ? 'connected' : 'awaiting';
     }
 
     _startPolling() {
@@ -726,6 +775,19 @@ window.HedongCompanionAgent = (() => {
         this.notify();
       }
       return packet;
+    }
+
+    async resumeAfterLoad() {
+      const bridge = this.campaign?.state?.bridge;
+      const turn = bridge?.pendingTurn;
+      if (!turn) return null;
+      this._lastRejectedKey = '';
+      if (turn.blocking && bridge.pausedByBridge) this.campaign.sim.setSpeed(0);
+      this.status = turn.blocking ? '等待外部陪玩回复' : '已通知外部陪玩';
+      this._startPolling();
+      const packet = this.campaign.getCurrentBridgePacket();
+      await this._bridgeReq('state', 'POST', packet);
+      return this.campaign.state.bridge === bridge && bridge.pendingTurn === turn ? this.pollOnce() : null;
     }
 
     async skipTurn(reason = 'player_skipped') {
@@ -817,11 +879,22 @@ window.HedongCompanionAgent = (() => {
     }
 
     async pollOnce() {
-      if (this._polling || !this.campaign?.state?.bridge?.pendingTurn) return null;
+      const bridge = this.campaign?.state?.bridge;
+      const turn = bridge?.pendingTurn;
+      if (this._polling || !turn) return null;
       this._polling = true;
       try {
+        const control = await this._bridgeReq('control');
+        if (this.campaign.state.bridge !== bridge || bridge.pendingTurn !== turn) return null;
+        if (control.ok && control.data?.protocol === 'hedong_external_bridge_v1' && control.data.sessionId === bridge.sessionId
+            && typeof control.data.stopRequested === 'boolean') bridge.playerDisconnected = control.data.stopRequested;
+        if (bridge.playerDisconnected) {
+          this._stopPolling();
+          this.notify();
+          return null;
+        }
         const res = await this._bridgeReq('command', 'GET');
-        if (!res.available || !res.data) return null;
+        if (!res.available || !res.data || this.campaign.state.bridge !== bridge || bridge.pendingTurn !== turn || bridge.playerDisconnected) return null;
         const rejectKey = `${res.data.sessionId || ''}:${res.data.turnId ?? ''}`;
         if (rejectKey === this._lastRejectedKey) return null;
         const receipt = await this.submitCommand(res.data);
@@ -839,6 +912,7 @@ window.HedongCompanionAgent = (() => {
         this.status = '等待玩家先确认立邑选址';
         return;
       }
+      if (this.campaign.state.bridge?.playerDisconnected) return;
       if (retry) {
         return this.requestTurn('manual_wait', { blocking: true });
       }

@@ -14,6 +14,15 @@ window.HedongCompanionPanel = (() => {
     return node;
   };
   const AI_CONFIG = 'hedong_companion_api_v1';
+  const RECENT_WARS = 5;
+  const ARCHIVE_PAGE = 8;
+  const BATTLE_PAGE = 8;
+  function partitionWarRecords(records) {
+    const sorted = records.slice().reverse().sort((a, b) => (b.ended ?? b.started ?? 0) - (a.ended ?? a.started ?? 0));
+    const finished = sorted.filter((war) => war.status !== 'active');
+    return { active: sorted.filter((war) => war.status === 'active'), recent: finished.slice(0, RECENT_WARS),
+      archive: finished.slice(RECENT_WARS) };
+  }
 
   function create({ campaign, ledger, agent, mode, advance, reloadFixture, replay, refresh }) {
     const panel = byId('companion-panel');
@@ -38,10 +47,18 @@ window.HedongCompanionPanel = (() => {
     const test = mode === 'test';
     const bridgeBox = byId('companion-bridge-box');
     const bridgeMeta = byId('companion-bridge-meta');
+    const bridgeConnection = byId('companion-bridge-connection');
+    const bridgeHint = byId('companion-bridge-hint');
+    const bridgeTurn = byId('companion-bridge-turn');
+    const bridgeClock = byId('companion-bridge-clock');
+    let bridgeConnectionTimer = null;
+    let disposed = false;
     let side = test ? 'companion' : 'player';
     let result = '';
     let signature = '';
     let focusOnClose = null;
+    let archiveOpen = false;
+    let archivePage = 0;
 
     byId('companion-mode-tools').hidden = !test;
     byId('companion-debug-wrap').hidden = !test;
@@ -89,6 +106,7 @@ window.HedongCompanionPanel = (() => {
     }
 
     function execute(choice) {
+      if (choice.id === 'dissolve_alliance' && !window.confirm('确定解除盟约？本盟约的互不侵犯与盟友支援将结束，其他条约不变。')) return;
       const receipt = campaign.execute(side, choice);
       show(receipt.message);
       refresh();
@@ -104,7 +122,13 @@ window.HedongCompanionPanel = (() => {
       const statusLabel = war.status === 'cancelled' ? '出征取消'
         : war.observationOnly ? (war.status === 'active' ? '出兵中' : '已结案')
           : war.status === 'active' ? '交战中' : war.sharedVictory ? '共同胜利' : '已停战';
-      article.append(el('h3', (war.title || '对' + war.name + '之战') + ' · ' + statusLabel));
+      article.dataset.warState = war.status;
+      const headerRow = el('div', undefined, 'war-card-header');
+      headerRow.append(el('h3', war.title || '对' + war.name + '之战'), el('span', statusLabel, 'war-status-badge'));
+      article.append(headerRow);
+      const dates = [war.started != null ? '第 ' + war.started + ' 日开战' : '',
+        war.ended != null ? '第 ' + war.ended + ' 日结束' : ''].filter(Boolean);
+      if (dates.length) article.append(el('p', dates.join(' · '), 'war-card-dates'));
       article.append(el('p', war.targets.map((target) => target.name + ' · '
         + (targetStatus[target.state] || (target.held ? '已掌握' : '未取得'))).join('　')));
       if (war.twoArmies && war.status !== 'cancelled') {
@@ -152,12 +176,28 @@ window.HedongCompanionPanel = (() => {
         battles.dataset.reportKind = 'battles';
         battles.append(el('summary', '战报 · ' + war.battles.length));
         const list = el('ul');
-        for (const battle of war.battles) {
-          const losses = Object.entries(battle.losses).map(([side, count]) => ledger.name(side) + ' ' + count + ' 人');
-          list.append(el('li', '第 ' + battle.day + ' 日 · ' + battle.place + ' · ' + battle.result
-            + (losses.length ? ' · 阵亡 ' + losses.join('，') : '') + (battle.disposition ? ' · ' + battle.disposition : '')));
-        }
+        const nav = el('div', undefined, 'war-pager');
+        const battleTotal = Math.ceil(war.battles.length / BATTLE_PAGE);
+        let battlePage = 0;
+        const updateBattles = () => {
+          const end = war.battles.length - battlePage * BATTLE_PAGE;
+          list.replaceChildren(...war.battles.slice(Math.max(0, end - BATTLE_PAGE), end).reverse().map((battle) => {
+            const losses = Object.entries(battle.losses).map(([side, count]) => ledger.name(side) + ' ' + count + ' 人');
+            return el('li', '第 ' + battle.day + ' 日 · ' + battle.place + ' · ' + battle.result
+              + (losses.length ? ' · 阵亡 ' + losses.join('，') : '') + (battle.disposition ? ' · ' + battle.disposition : ''));
+          }));
+          previous.disabled = battlePage === 0;
+          next.disabled = battlePage >= battleTotal - 1;
+          label.textContent = (battlePage + 1) + ' / ' + battleTotal;
+        };
+        const previous = button('较新', () => { if (battlePage > 0) { battlePage--; updateBattles(); } });
+        const next = button('较早', () => { if (battlePage < battleTotal - 1) { battlePage++; updateBattles(); } });
+        const label = el('span');
+        label.setAttribute('aria-live', 'polite');
+        nav.append(previous, label, next);
         battles.append(list);
+        if (battleTotal > 1) battles.append(nav);
+        updateBattles();
         article.append(battles);
       }
       const lastTalk = war.talks.at(-1);
@@ -190,7 +230,42 @@ window.HedongCompanionPanel = (() => {
       return article;
     }
 
+    function renderBridgeConnection() {
+      if (disposed || !bridgeConnection || panel.hidden || !isBridgeMode()) return;
+      const connection = currentAgent?.connectionStatus?.() || 'awaiting';
+      const label = connection === 'connected' ? '已连接' : connection === 'disconnected' ? '连接中断'
+        : connection === 'stopped' ? '已主动断开' : '未接入';
+      const hint = connection === 'connected' ? '外部助手正在监听本局。'
+        : connection === 'disconnected' ? '可让外部助手重连，或使用手动方式。'
+        : connection === 'stopped' ? '本局已停止自动接入，重新允许后可继续陪玩。'
+        : '在外部助手里发起连接，或使用手动方式。';
+      const disconnect = byId('btn-bridge-disconnect');
+      const reconnect = byId('btn-bridge-reconnect');
+      if (disconnect) disconnect.hidden = !['connected', 'disconnected'].includes(connection);
+      if (reconnect) reconnect.hidden = connection !== 'stopped';
+      bridgeConnection.dataset.state = connection;
+      if (bridgeConnection.textContent !== label) bridgeConnection.textContent = label;
+      if (bridgeHint && bridgeHint.textContent !== hint) bridgeHint.textContent = hint;
+    }
+
+    function syncBridgeConnectionWatch() {
+      if (disposed || !bridgeConnection || panel.hidden || !isBridgeMode()) {
+        if (bridgeConnectionTimer !== null) clearInterval(bridgeConnectionTimer);
+        bridgeConnectionTimer = null;
+        return;
+      }
+      if (bridgeConnectionTimer !== null) return;
+      const update = () => {
+        if (panel.hidden || !isBridgeMode()) { syncBridgeConnectionWatch(); return; }
+        renderBridgeConnection();
+        void currentAgent?.refreshPresence?.().then(renderBridgeConnection);
+      };
+      bridgeConnectionTimer = setInterval(update, 3000);
+      update();
+    }
+
     function render(agentUpdated = false) {
+      if (disposed) return;
       if (agentUpdated) result = '';
       const invitation = sandbox
         ? (campaign?.state.allianceProposal?.status === 'pending' && campaign?.state.allianceProposal?.proposer === 'companion')
@@ -205,6 +280,7 @@ window.HedongCompanionPanel = (() => {
             : (invitation ? '使者来访' : '盟约');
       byId('companion-api-settings').hidden = !hasApiModeNow();
       if (bridgeBox) bridgeBox.hidden = !isBridgeMode();
+      syncBridgeConnectionWatch();
       if (panel.hidden) return;
       const view = campaign?.observe(side);
       const warView = ledger.view();
@@ -212,19 +288,31 @@ window.HedongCompanionPanel = (() => {
       const newSignature = JSON.stringify([view, warView, record, result, currentAgent?.status, Boolean(currentAgent?.pending), isBridgeMode()]);
       if (!agentUpdated && signature === newSignature) return;
       signature = newSignature;
-      status.textContent = currentAgent?.pending ? currentAgent.status : result || currentAgent?.status || '';
+      const statusText = currentAgent?.pending ? currentAgent.status : result || currentAgent?.status || '';
+      status.hidden = Boolean(isBridgeMode() && currentAgent?.pending && /^(等待外部陪玩回复|已通知外部陪玩)/.test(statusText));
+      status.textContent = status.hidden ? '' : statusText;
       if (sandbox && view) {
         const curBridge = isBridgeMode();
         if (bridgeBox) {
+          const waiting = curBridge ? campaign?.state?.bridge?.pendingTurn : null;
           if (curBridge && bridgeMeta) {
-            const br = campaign?.state?.bridge;
-            const pendingText = br?.pendingTurn
-              ? `等待回复：第 #${br.pendingTurn.turnId} 轮（${br.pendingTurn.reason} · 时钟已暂停）`
-              : `空闲（已完成 ${br?.consumedTurns?.length || 0} 轮）`;
-            bridgeMeta.textContent = `局号：${br?.sessionId || '-'} ｜ ${pendingText} ｜ 桌面端目录：bridge/state.json ↔ bridge/command.json`;
+            bridgeMeta.textContent = waiting ? `第 #${waiting.turnId} 轮 · 待回复` : '暂无待回复回合';
+            if (bridgeTurn) bridgeTurn.dataset.state = waiting ? (waiting.blocking ? 'paused' : 'waiting') : 'idle';
+            if (bridgeClock) {
+              bridgeClock.hidden = !waiting;
+              bridgeClock.textContent = waiting ? (waiting.blocking ? '时钟已暂停' : '游戏继续运行') : '';
+            }
           }
-          if (byId('btn-bridge-copy-state')) byId('btn-bridge-copy-state').disabled = false;
-          if (byId('btn-bridge-cancel-wait')) byId('btn-bridge-cancel-wait').disabled = !campaign?.state?.bridge?.pendingTurn;
+          const requestBtn = byId('btn-bridge-request-turn');
+          const skipBtn = byId('btn-bridge-cancel-wait');
+          const copyBtn = byId('btn-bridge-copy-state');
+          if (requestBtn) requestBtn.hidden = Boolean(waiting || campaign?.state?.bridge?.playerDisconnected);
+          if (skipBtn) {
+            skipBtn.hidden = !waiting;
+            skipBtn.disabled = !waiting;
+            skipBtn.textContent = waiting?.blocking ? '跳过并继续' : '跳过这轮';
+          }
+          if (copyBtn) copyBtn.disabled = !waiting;
         }
         byId('companion-title').textContent = view.aiName || 'AI 陪玩';
         if (relationBadges) {
@@ -310,12 +398,54 @@ window.HedongCompanionPanel = (() => {
       }
       const reportKey = (detail) => detail.closest('article').dataset.warId + ':' + detail.dataset.reportKind;
       const openedReports = new Set([...wars.querySelectorAll('article details[open]')].map(reportKey));
-      const ownWars = spectator ? warView
-        : warView.filter((war) => !war.campaignKey || war.participants.some((entry) => entry.id === 'player'));
-      const otherWars = warView.filter((war) => !ownWars.includes(war));
-      wars.replaceChildren(...ownWars.map(renderWar));
-      if (otherWars.length) {
-        wars.append(el('h3', '其他战争 · ' + otherWars.length), ...otherWars.map(renderWar));
+      const records = partitionWarRecords(warView);
+      const card = (war) => {
+        const element = renderWar(war);
+        if (!spectator && war.campaignKey && !war.participants.some((entry) => entry.id === 'player')) {
+          element.classList.add('war-card-observed');
+          element.querySelector('.war-card-header')?.append(el('span', '其他势力', 'war-scope-badge'));
+        }
+        return element;
+      };
+      const group = (title, entries) => {
+        const region = el('div', undefined, 'war-record-group');
+        region.append(el('h4', title + ' · ' + entries.length), ...entries.map(card));
+        return region;
+      };
+      wars.replaceChildren();
+      if (records.active.length) wars.append(group('进行中', records.active));
+      if (records.recent.length) wars.append(group('最近结案', records.recent));
+      if (records.archive.length) {
+        const archive = el('details', undefined, 'war-archive');
+        archive.open = archiveOpen;
+        archive.append(el('summary', '历史档案 · ' + records.archive.length + ' 场'));
+        const list = el('div', undefined, 'war-record-group');
+        const nav = el('div', undefined, 'war-pager');
+        const total = Math.ceil(records.archive.length / ARCHIVE_PAGE);
+        const label = el('span');
+        label.setAttribute('aria-live', 'polite');
+        const updateArchive = () => {
+          if (!archive.open) return;
+          archivePage = Math.max(0, Math.min(archivePage, total - 1));
+          const from = archivePage * ARCHIVE_PAGE;
+          list.replaceChildren(...records.archive.slice(from, from + ARCHIVE_PAGE).map(card));
+          previous.disabled = archivePage === 0;
+          next.disabled = archivePage >= total - 1;
+          label.textContent = (archivePage + 1) + ' / ' + total;
+        };
+        const previous = button('上一页', () => { if (archivePage > 0) { archivePage--; updateArchive(); } });
+        const next = button('下一页', () => { if (archivePage < total - 1) { archivePage++; updateArchive(); } });
+        nav.append(previous, label, next);
+        archive.append(list);
+        if (total > 1) archive.append(nav);
+        archive.addEventListener('toggle', () => {
+          if (!archive.isConnected) return;
+          archiveOpen = archive.open;
+          if (archiveOpen && !list.childElementCount) updateArchive();
+          if (!archiveOpen) list.replaceChildren();
+        });
+        wars.append(archive);
+        updateArchive();
       }
       [...wars.querySelectorAll('article details')].forEach((detail) => { detail.open = openedReports.has(reportKey(detail)); });
       if (!warView.length) wars.append(el('p', '暂无战争记录。'));
@@ -330,6 +460,7 @@ window.HedongCompanionPanel = (() => {
     });
     byId('companion-close').addEventListener('click', () => {
       panel.hidden = true;
+      syncBridgeConnectionWatch();
       focusOnClose?.focus();
     });
     byId('companion-side').addEventListener('change', (event) => {
@@ -380,6 +511,17 @@ window.HedongCompanionPanel = (() => {
         refresh();
       });
     });
+    for (const [id, allowed] of [['btn-bridge-disconnect', false], ['btn-bridge-reconnect', true]]) {
+      byId(id)?.addEventListener('click', async (event) => {
+        if (!isBridgeMode() || !currentAgent?.setConnectionAllowed) return;
+        const control = event.currentTarget;
+        control.disabled = true;
+        try {
+          if (!await currentAgent.setConnectionAllowed(allowed)) show('连接控制未生效，请确认打开的是最新版桌面端。');
+          renderBridgeConnection();
+        } finally { control.disabled = false; }
+      });
+    }
     byId('btn-bridge-copy-state')?.addEventListener('click', async () => {
       if (!isBridgeMode() || !currentAgent?.getLatestStateJson) return;
       const jsonText = currentAgent.getLatestStateJson();
@@ -511,7 +653,13 @@ window.HedongCompanionPanel = (() => {
 
     return {
       render,
+      destroy() {
+        disposed = true;
+        syncBridgeConnectionWatch();
+      },
       setAgent(nextAgent) {
+        if (bridgeConnectionTimer !== null) clearInterval(bridgeConnectionTimer);
+        bridgeConnectionTimer = null;
         currentAgent = nextAgent;
         syncApiSettings();
         render(true);
@@ -519,5 +667,5 @@ window.HedongCompanionPanel = (() => {
     };
   }
 
-  return { create };
+  return { create, partitionWarRecords };
 })();

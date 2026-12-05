@@ -311,7 +311,7 @@ function startMockLlmServer() {
       document.getElementById('companion-chat-form').requestSubmit();
     })()`);
     for (let i = 0; i < 40; i++) {
-      const replied = await evaluate(`window.__chunqiuApp.campaign.state.messages.some((m) => m.side === 'companion')`);
+      const replied = await evaluate(`window.__chunqiuApp.campaign.state.messages.some((m) => m.side === 'companion' && m.text.includes('愿与你结盟'))`);
       if (replied) break;
       await wait(120);
     }
@@ -323,7 +323,7 @@ function startMockLlmServer() {
     }))()`);
     assert.deepEqual(afterVerbal.badges, ['中立']);
     assert.equal(afterVerbal.alliance, false);
-    assert.ok(afterVerbal.msgs.some((t) => t.includes('愿与你结盟')));
+    assert.ok(afterVerbal.msgs.some((t) => t.includes('愿与你结盟')), JSON.stringify({ afterVerbal, status: await evaluate('window.__chunqiuApp.companionAgent.status') }));
 
     // 7. Click formal 「提出结盟」 -> AI formally accepts -> badge changes to 盟友
     await evaluate(`document.querySelector('#companion-commands button[data-command="propose_alliance"]').click()`);

@@ -15,9 +15,9 @@ loadGameScripts([
 ]);
 
 function createBridgeMockTransport() {
-  const store = { state: null, command: null, receipt: null };
+  const store = { state: null, command: null, receipt: null, presence: null, control: null };
   const transport = async (url, opts = {}) => {
-    const m = String(url).match(/\/api\/bridge\/(state|command|receipt|ping)$/);
+    const m = String(url).match(/\/api\/bridge\/(state|command|receipt|presence|control|ping)$/);
     if (!m) return { ok: false, status: 404, text: async () => '' };
     const ch = m[1];
     const method = (opts.method || 'GET').toUpperCase();
@@ -81,6 +81,30 @@ function createBridgeMockTransport() {
     assert.equal(sim.speed, 0, 'clock automatically paused at external decision point');
     assert.ok(store.state && store.state.protocol === 'hedong_external_bridge_v1');
     const sid = store.state.sessionId;
+    const now = Date.now();
+    const presence = { protocol: 'hedong_external_bridge_v1', sessionId: sid, method: 'local_http', active: true,
+      seenAt: new Date(now).toISOString() };
+    await agent.refreshPresence();
+    assert.equal(agent.connectionStatus(now), 'awaiting');
+    store.presence = { ...presence, sessionId: 'different_session' };
+    await agent.refreshPresence();
+    assert.equal(agent.connectionStatus(now), 'awaiting');
+    store.presence = presence;
+    await agent.refreshPresence();
+    assert.equal(agent.connectionStatus(now + 44000), 'connected');
+    assert.equal(agent.connectionStatus(now + 45000), 'disconnected');
+    assert.equal(agent.connectionStatus(now - 6000), 'awaiting');
+    store.presence = { ...presence, active: false };
+    await agent.refreshPresence();
+    assert.equal(agent.connectionStatus(now), 'disconnected');
+    assert.equal(await agent.setConnectionAllowed(false), true);
+    assert.equal(agent.connectionStatus(now), 'stopped');
+    assert.equal(store.control.stopRequested, true);
+    store.command = { sessionId: sid, turnId: 1, action: 0, message: '' };
+    assert.equal(await agent.pollOnce(), null, 'a stopped connection must not apply a queued command');
+    store.command = null;
+    assert.equal(await agent.setConnectionAllowed(true), true);
+    assert.equal(store.control.stopRequested, false);
     assert.equal(store.state.turnId, 1);
     assert.equal(store.state.view.phase, 'ai_founding');
     assert.ok(store.state.view.actions.length >= 2);
@@ -172,6 +196,8 @@ function createBridgeMockTransport() {
     localStorage.setItem('hedong_v5_sandbox_companion_save_1', JSON.stringify({
       ...saved, events: events.exportState(), warLedger: ledger.export(),
     }));
+    const priorFetch = window.fetch;
+    window.fetch = transport;
     const rejoined = window.HedongHUD.createGameController('farm', 'easy', 'sandbox_companion', { controlMode: 'api' });
     try {
       assert.equal(rejoined.campaign.state.controlMode, 'api');
@@ -182,9 +208,27 @@ function createBridgeMockTransport() {
       assert.equal(rejoined.campaign.state.bridge.sessionId, sid);
       assert.equal(rejoined.companionAgent.isExternalBridge, true);
       assert.equal(document.getElementById('companion-bridge-box').hidden, false);
+      assert.equal(document.getElementById('companion-bridge-connection').dataset.state, 'awaiting');
+      assert.equal(document.getElementById('btn-bridge-request-turn').hidden, false);
+      assert.equal(document.getElementById('btn-bridge-cancel-wait').hidden, true);
       assert.equal(document.getElementById('companion-api-settings').hidden, true);
+      await agent.requestTurn('manual_wait');
+      const waiting = campaign.state.bridge.pendingTurn;
+      const loadedTurn = { sim: sim.exportState(), actors: actors.exportActorsState(),
+        companion: campaign.export(), events: events.exportState(), warLedger: ledger.export() };
+      localStorage.setItem('hedong_v5_sandbox_companion_save_2', JSON.stringify(loadedTurn));
+      store.command = { sessionId: sid, turnId: waiting.turnId, action: null, message: '', waitDays: 30 };
+      assert.equal(rejoined.loadSlot('2'), true);
+      for (let tries = 0; tries < 12 && store.receipt?.turnId !== waiting.turnId; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(store.receipt.turnId, waiting.turnId);
+      assert.equal(store.receipt.code, 'applied');
+      assert.equal(rejoined.campaign.state.bridge.pendingTurn, null);
     } finally {
       rejoined.destroy();
+      window.fetch = priorFetch;
+      localStorage.removeItem('hedong_v5_sandbox_companion_save_2');
       localStorage.removeItem('hedong_v5_sandbox_companion_save_1');
     }
 

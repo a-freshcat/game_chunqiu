@@ -4,7 +4,7 @@
 /**
  * 《河东残鼎》现役回归测试一键入口
  * 用法：
- *   node run_regression.js          # 运行现役核心回归套件（21 项）
+ *   node run_regression.js          # 运行现役核心回归套件（24 项）
  *   node run_regression.js --e2e    # 追加运行无头浏览器 E2E 验收
  */
 
@@ -16,6 +16,9 @@ const CORE_SUITES = [
   'verify_nomad_patrol_outpost.js',
   'verify_real_trade_and_seat_caravan.js',
   'verify_external_bridge.js',
+  'verify_war_history_cap.js',
+  'verify_v0145_diplomacy.js',
+  'verify_capital_relocation_v0145.js',
   'verify_sandbox_companion.js',
   'verify_ui_sidebar_v96.js',
   'verify_title_menu.js',

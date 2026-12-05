@@ -304,6 +304,7 @@ function makeWorld() {
   const vassalFar = sim.bfsGraphDist([distantNeutral.anchor_id], false, 14);
   const distantForeign = sim.settlements.find((s) => (
     !s.is_reserved_slot && s.owner && s.owner !== 'player' && s.owner !== 'neutral' && s.kind !== 'bandit'
+    && sim.isDiplomaticNpc(s) && !sim.isSettlementHostile(s) && !s.protectorId && !s.suzerainId && !s.suzerainSettlementId
     && !mainDist.has(s.anchor_id) && !vassalFar.has(s.anchor_id)
   ));
   assert.ok(distantForeign, 'Expected a distant foreign settlement');

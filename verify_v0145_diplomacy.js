@@ -1,0 +1,74 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { loadHeadlessHud, loadGameScripts } = require('./regression/headless');
+loadHeadlessHud();
+loadGameScripts(['data/companion_start.js', 'js/war_ledger.js', 'js/companion_campaign.js']);
+
+function makeSim(sandbox = false) {
+  const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
+  if (sandbox) {
+    sim.initCampaign('farm', 'easy', { companionSandbox: true });
+    assert.ok(sim.foundSettlement(sim.findBestFoundingCandidate(), 'player'));
+  }
+  return sim;
+}
+const sim = makeSim(true);
+const actors = new window.HedongActors.ActorsManager(sim, null);
+const events = new window.HedongEvents.EventEngine(sim, actors, null);
+const ledger = new window.HedongWar.WarLedger(sim, actors);
+sim.warLedger = ledger;
+const npc = sim.settlements.find((s) => s.owner !== 'companion' && sim.canFormNpcAlliance(s.id, { acceptedContact: true }).ok);
+assert.ok(npc, 'need independent diplomatic NPC');
+sim.totalDays = 1010;
+sim.adjustSettlementRelScore(npc.id, 100);
+sim.resources.wealth = 2000;
+sim.resources.grain = 2000;
+assert.ok(sim.marryWithVillage(npc.id).ok);
+const duration = sim.daysPerSeason * 4 * 5;
+const until = sim.totalDays + duration;
+assert.equal(sim.marriagePacts[npc.id], until);
+assert.equal(sim.getMarriagePactDaysRemaining(npc.id), duration);
+assert.equal(sim.canMarryWithVillage(npc.id).ok, false);
+assert.ok(sim.formNpcAlliance(npc.id, { acceptedContact: true }).ok);
+const independentTruce = sim.getPolityKeyForSettlement(npc);
+assert.notEqual(independentTruce, 'player');
+sim.setPolityTruce('player', independentTruce, 33);
+const treatyDays = sim.getPolityTruceDays('player', independentTruce);
+const kin = sim.flags.kinExtMarriages;
+assert.ok(sim.dissolveNpcAlliance(npc.id).ok);
+assert.equal(sim.getNpcAlliance(npc.id), null);
+assert.equal(sim.dissolveNpcAlliance(npc.id).ok, false);
+assert.equal(sim.marriagePacts[npc.id], until);
+assert.equal(sim.getPolityTruceDays('player', independentTruce), treatyDays);
+const current = sim.exportState();
+const legacy = structuredClone(current);
+delete legacy.marriagePactDurationVersion;
+legacy.marriagePacts[npc.id] = sim.totalDays + 600;
+const loaded = makeSim();
+assert.equal(loaded.importState(legacy), true);
+assert.equal(loaded.marriagePacts[npc.id], until, 'old deadline keeps original ceremony date');
+assert.equal(loaded.importState(loaded.exportState()), true);
+assert.equal(loaded.marriagePacts[npc.id], until, 'migration is idempotent');
+loaded.totalDays = until - 1;
+loaded.stepDailyTimers();
+assert.equal(loaded.getMarriagePactDaysRemaining(npc.id), 1);
+loaded.totalDays++;
+loaded.stepDailyTimers();
+assert.equal(Object.hasOwn(loaded.marriagePacts, npc.id), false);
+assert.ok(loaded.canMarryWithVillage(npc.id).ok);
+assert.equal(loaded.flags.kinExtMarriages, kin, 'expiry must not erase completed marriages');
+
+const campaign = new window.HedongCompanion.SandboxCompanionCampaign(sim, actors, events, ledger, { controlMode: 'bridge' });
+const founding = campaign.actions('companion').find((a) => a.id === 'found_settlement');
+assert.ok(campaign.execute('companion', founding).ok);
+const home = campaign.getAiSettlement();
+assert.ok(sim.formNpcAlliance(home.id, { acceptedContact: true }).ok);
+const dissolve = campaign.actions('player').find((a) => a.id === 'dissolve_alliance');
+assert.ok(dissolve);
+assert.equal(campaign.actions('companion').some((a) => a.id === dissolve.id), false);
+assert.ok(campaign.execute('player', dissolve).ok);
+assert.equal(campaign.state.alliance, false);
+assert.equal(campaign.state.allianceProposal.status, 'broken');
+assert.equal(sim.getNpcAlliance(home.id), null);
+assert.equal(campaign.actions('player').some((a) => a.id === dissolve.id), false);
+console.log('[PASS] v0.1.4.5 diplomacy: cancellation, independent pacts, five-year expiry, old saves and companion alliance');

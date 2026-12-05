@@ -1002,8 +1002,9 @@ window.HedongHUD = (() => {
                   <small style="color:#a99f89">${det.isKin ? '宗支分邑' : '外姓附庸'}·${ms.households ?? 24}户·实贡+${grainNote}/+${tb.wealth}财${tbExtra ? `/${tbExtra}` : ''} · 辖附 ${children.length}/${cap}</small>
                 </span>
                 <span>
-                  <b style="color:${det.color}">${det.loyalty}</b>
+                  <b style="color:${det.color}">忠心 ${det.loyalty}</b>
                   <small style="color:#bba87a">(${det.actualDeltaStr})·${tribLbl[ms.tributeLevel || 'normal']}</small>
+                  <small class="vassal-stability-stat">稳定 ${Math.round(sim.getNpcStability(ms))}/100</small>
                 </span>
               </button>
               ${!det.isKin ? `<button type="button" class="vassal-release-mini" data-vassal-release="${ms.id}" title="主动解除外姓附庸并释放 1 席名额">解除附庸</button>` : ''}
@@ -1015,7 +1016,7 @@ window.HedongHUD = (() => {
             </div>` : ''}
             ${children.map((child) => {
               const cTb = sim.computeVassalSeasonalTribute(child);
-              return `<button type="button" class="vassal-ov-row vassal-ov-child" data-jump-sid="${child.id}"><span>↳ ${sim.getPlayerSettlementLabel(child)} · 实贡领主 +${cTb.grain}/${cTb.nominalGrain}粮</span><b>忠心 ${sim.getVassalLoyaltyDetail(child).loyalty}</b></button>`;
+              return `<button type="button" class="vassal-ov-row vassal-ov-child" data-jump-sid="${child.id}"><span>↳ ${sim.getPlayerSettlementLabel(child)} · 实贡领主 +${cTb.grain}/${cTb.nominalGrain}粮</span><span><b>忠心 ${sim.getVassalLoyaltyDetail(child).loyalty}</b><small class="vassal-stability-stat">稳定 ${Math.round(sim.getNpcStability(child))}/100</small></span></button>`;
             }).join('')}
           </div>
         `;
@@ -2487,6 +2488,31 @@ window.HedongHUD = (() => {
       return { quote, amounts, totalAmt, firstBadInput };
     }
 
+    function renderCapitalRelocationOption(buttonId, descId, settlementId, options = {}) {
+      const control = $(buttonId);
+      if (!control) return false;
+      const preview = sim.getCapitalRelocationPreview(settlementId, options);
+      control.hidden = !preview.city;
+      control.disabled = !preview.ok;
+      const details = $(descId);
+      if (details) details.textContent = preview.ok
+        ? `保留城中原有 ${preview.residentsTotal} 户，迁来 ${preview.core} 户宗亲、${preview.inlaw} 户姻亲；新主邑 ${preview.occupied}/${preview.capacity} 户，旧邑留 ${preview.remaining} 户（宗亲 ${preview.originPop.core} 户）治地。${preview.movementLimited ? '受名额或留守限制，仍有部分姻亲留在旧邑。' : ''}`
+        : preview.reason;
+      return preview.city;
+    }
+
+    function afterCapitalRelocation(result) {
+      if (!result?.ok) {
+        if (result?.msg) sim.emitToast(result.msg);
+        return;
+      }
+      const home = result.settlement;
+      if (!home) return;
+      inspectedProvId = home.anchor_id;
+      inspectedOutpostId = null;
+      renderer.centerOn(home.pos_px[0], home.pos_px[1], 1.12);
+    }
+
     function renderConquestAward(pending) {
       const wrap = $('conquest-subvassal-wrap');
       wrap.hidden = !pending?.campaignId;
@@ -2951,9 +2977,9 @@ window.HedongHUD = (() => {
         const relSticky = isDirectSubjectNow
           ? `忠心 ${sim.getVassalLoyaltyDetail(s).loyalty}/100`
           : (s.id === sim.playerSettlementId ? '我宗主邑' : `好感 ${sim.getSettlementRelScore(s.id) >= 0 ? '+' : ''}${sim.getSettlementRelScore(s.id)}`);
-        const stabSticky = isDirectSubjectNow
-          ? `${s.households ?? 0} 户`
-          : (s.id === sim.playerSettlementId ? `稳定 ${Math.round(sim.stability)}` : `稳定 ${sim.getNpcStability(s)}/100`);
+        const stabSticky = s.id === sim.playerSettlementId
+          ? `稳定 ${Math.round(sim.stability)}`
+          : `稳定 ${Math.round(sim.getNpcStability(s))}/100${isDirectSubjectNow ? ` · ${s.households ?? 0} 户` : ''}`;
         setInspectSticky({
           kicker: sim.getTerrainName(p.terrain_id) + ' · ' + wInfo.tag,
           name: sim.getPlayerSettlementLabel(s),
@@ -3150,9 +3176,10 @@ window.HedongHUD = (() => {
             : `${mrCheck.msg}（点击仍可查看总览或配置自动招户）`;
         }
         const alliance = sim.getNpcAlliance(s.id);
+        const marriageDays = sim.getMarriagePactDaysRemaining(s.id);
         const truce = sim.getAllianceTruceDays(s);
         $('npc-rel-badge').textContent = '好感 ' + (relScore > 0 ? '+' : '') + relScore
-          + (sim.marriagePacts[s.id] ? ' · 已联姻' : '') + (alliance ? ' · 已结盟' : '')
+          + (marriageDays > 0 ? ' · 联姻余 ' + marriageDays + ' 日' : '') + (alliance ? ' · 已结盟' : '')
           + (truce > 0 ? ' · 互不侵犯余 ' + truce + ' 日' : '');
         $('npc-rel-badge').style.color = relScore >= 20 ? '#7fc087' : (relScore <= -20 ? '#ff6b57' : '#e6c366');
 
@@ -3189,20 +3216,20 @@ window.HedongHUD = (() => {
         const marryBtn = $('btn-marry-npc');
         marryBtn.dataset.sid = s.id;
         marryBtn.disabled = !marriage.ok;
-        marryBtn.title = marriage.ok ? '好感 +30 · 聘礼 35 财、30 粮' : marriage.msg;
+        marryBtn.title = marriage.ok ? '好感 +30 · 聘礼 35 财、30 粮 · 外交婚约五年' : marriage.msg;
 
         const allianceCheck = sim.canFormNpcAlliance(s.id);
         const rivals = typeof sim.getSettlementRivals === 'function' ? sim.getSettlementRivals(s.id) : [];
         const allianceBtn = $('btn-ally-npc');
         allianceBtn.dataset.sid = s.id;
-        allianceBtn.disabled = !allianceCheck.ok;
-        allianceBtn.textContent = alliance ? '已结盟' : '缔结联盟（好感 70）';
+        allianceBtn.disabled = !alliance && !allianceCheck.ok;
+        allianceBtn.textContent = alliance ? '解除盟约' : '缔结联盟（好感 70）';
         const rivalWarnTxt = rivals.length > 0
           ? `（注意：结盟将令宿敌 ${rivals.map((r) => `${r.name}好感-${r.penalty}`).join('、')}）`
           : '';
-        allianceBtn.title = allianceCheck.ok
+        allianceBtn.title = alliance ? '撤销本盟约的互不侵犯与盟友支援；其他独立条约仍有效' : (allianceCheck.ok
           ? `缔结五年互不侵犯条约${rivalWarnTxt}`
-          : allianceCheck.msg;
+          : allianceCheck.msg);
         const expAlertEl = $('npc-expansion-alert-line');
         if (expAlertEl && typeof sim.getExpansionAlertStatus === 'function') {
           const pStatus = sim.getExpansionAlertStatus('player');
@@ -3392,6 +3419,7 @@ window.HedongHUD = (() => {
         $('vassal-manage-type').style.color = det.isKin ? '#9ef0ba' : '#8fd6a8';
 
         $('vassal-loyalty-label').textContent = `${det.isKin ? '宗亲好感' : '忠心 / 好感'}：${det.loyalty} / 100（每季 ${det.actualDeltaStr} · ${det.tierText}）`;
+        $('vassal-stability-value').textContent = `属邑稳定：${Math.round(sim.getNpcStability(s))} / 100`;
         const ambBadge = $('vassal-ambition-badge');
         ambBadge.textContent = det.ambitionLabel;
         ambBadge.className = det.ambitionActive ? 'ambition-badge high' : 'ambition-badge';
@@ -3980,7 +4008,8 @@ window.HedongHUD = (() => {
         const p = sim.computeRazePlunderPreview(cs);
 
         $('conquest-title').textContent = `已破【${cs.name}】，请定战后处置`;
-        $('conquest-desc').textContent = `战前 ${preHh} 户 · 此役战损 -${lostHh} 户 · 现存 ${p.survivingHouseholds} 户。可受其质子纳为外姓附庸，或破村掳口夷平此寨充实主邑（不可直接空降宗亲接管外姓败村）。`;
+        const canShowMigration = renderCapitalRelocationOption('conquest-opt-capital', 'conquest-capital-desc', cs.id, { capture: true });
+        $('conquest-desc').textContent = `战前 ${preHh} 户 · 此役战损 -${lostHh} 户 · 现存 ${p.survivingHouseholds} 户。可纳为外姓附庸，或夷平掳口${canShowMigration ? '；也可保留城中居民、迁宗立为主邑' : '（不可直接派宗亲接管外姓败村）'}。`;
         const enslaveDescEl = $('conquest-enslave-desc');
         if (enslaveDescEl) {
           const serfHtml = p.overflowSerfs > 0
@@ -4001,6 +4030,7 @@ window.HedongHUD = (() => {
       if (mvModal) {
         if (pmv && pmv.settlement) {
           mvModal.hidden = false;
+          renderCapitalRelocationOption('major-victory-capital', 'major-victory-capital-desc', pmv.settlement.id);
           $('major-victory-title').textContent = `已克国都【${pmv.settlement.name}】！解池盐利归于我宗！`;
           $('major-victory-stats').textContent = `+${pmv.saltGain || 80} 盐 · +${pmv.wealthGain || 180} 财 · +${pmv.grainGain || 220} 粮 · 威望 +${pmv.prestigeNet || 0} · 每季解池盐利 +25`;
         } else {
@@ -4771,6 +4801,7 @@ window.HedongHUD = (() => {
             companionAgent?.tick();
           } else {
             syncCompanionAgentMode();
+            void companionAgent?.resumeAfterLoad?.();
             companionPanel?.render(true);
           }
         }
@@ -5871,6 +5902,7 @@ window.HedongHUD = (() => {
         clearTimeout(toastTimer);
         toastTimer = null;
       }
+      companionPanel?.destroy?.();
       companionAgent?.cancel?.();
       companionAgent?.destroy?.();
       try { audio.bgm?.pause?.(); } catch (_err) {}
@@ -6892,7 +6924,13 @@ window.HedongHUD = (() => {
       audio.play(result.ok ? 'policy' : 'click');
       refreshAll();
     };
-    $('btn-ally-npc').addEventListener('click', applyNpcDiplomacy((id) => sim.formNpcAlliance(id)));
+    $('btn-ally-npc').addEventListener('click', (e) => {
+      const id = e.currentTarget.dataset.sid;
+      if (!sim.getNpcAlliance(id)) return applyNpcDiplomacy((sid) => sim.formNpcAlliance(sid))(e);
+      const name = sim.settlementById.get(id)?.name || '该邑';
+      if (!window.confirm(`确定与【${name}】解除盟约？本盟约的互不侵犯与盟友支援将结束，其他条约不变。`)) return;
+      applyNpcDiplomacy((sid) => sim.dissolveNpcAlliance(sid))(e);
+    });
     $('btn-declare-npc-war').addEventListener('click', applyNpcDiplomacy((id) => sim.declareNpcWar(id)));
     $('btn-invite-npc-ally').addEventListener('click', applyNpcDiplomacy((id, war) => sim.inviteNpcAlly(id, war)));
     $('btn-npc-allied-aid').addEventListener('click', applyNpcDiplomacy((id, war) => actorsMgr.requestNpcAllySupport(id, war, 'aid')));
@@ -7637,6 +7675,23 @@ window.HedongHUD = (() => {
         refreshAll();
       });
     }
+    $('conquest-opt-capital')?.addEventListener('click', () => {
+      audio.unlock();
+      afterCapitalRelocation(actorsMgr.resolvePendingConquest('capital', { keepCampaign: true }));
+      refreshAll();
+    });
+    $('major-victory-capital')?.addEventListener('click', () => {
+      const victory = actorsMgr.pendingMajorVictory;
+      if (!victory?.settlement) return;
+      audio.unlock();
+      const result = sim.relocatePlayerCapital(victory.settlement.id);
+      if (result.ok) {
+        actorsMgr.pendingMajorVictory = null;
+        audio.play('found');
+      }
+      afterCapitalRelocation(result);
+      refreshAll();
+    });
     $('major-victory-claim')?.addEventListener('click', () => {
       audio.unlock();
       sim.flags.victoryType = 'conquest_jieyi';
