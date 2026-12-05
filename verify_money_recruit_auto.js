@@ -221,4 +221,77 @@ function makeWorld() {
   console.log('[PASS] Assertion 4: Export/import round-trip & legacy save compatibility verified');
 }
 
+// 5. Branch A: T4+ town zero relation penalty; T1-T3 village penalty only on success & never hits suzerain
+{
+  const { sim, main } = makeWorld();
+  main.tier = 6;
+  sim.resources.wealth = 5000;
+  sim.households.core = 10;
+
+  const town = sim.settlementById.get('cap_jieyi');
+  assert.ok(town && town.tier >= 4);
+  town.stability = 30;
+  town.households = 120;
+  const townRelBefore = sim.getSettlementRelScore(town.id);
+  const townPreview = sim.previewMoneyRecruit(town, 400);
+  assert.equal(townPreview.relationPenalty, 0, 'T4+ town must have 0 relation penalty');
+  const townRes = sim.executeMoneyRecruit(town, 400);
+  assert.ok(townRes.ok, townRes.msg);
+  assert.equal(sim.getSettlementRelScore(town.id), townRelBefore, 'T4+ town relation must not drop');
+
+  const village = sim.settlements.find((s) => !s.is_reserved_slot && s.owner !== 'player' && s.kind !== 'bandit' && (s.tier || 1) <= 3 && s.protectorId === 'cap_jieyi');
+  if (village) {
+    village.stability = 30;
+    village.households = 25;
+    village.moneyRecruitSeason = null;
+    const vRelBefore = sim.getSettlementRelScore(village.id);
+    const suzRelBefore = sim.getSettlementRelScore('cap_jieyi');
+    const vPreview = sim.previewMoneyRecruit(village, 400);
+    assert.equal(vPreview.relationPenalty, 18, 'T1-T3 village 400-wealth penalty must be 18');
+    // Force success via deterministic random stub
+    const origRand = sim.random;
+    sim.random = () => 0.01;
+    const vRes = sim.executeMoneyRecruit(village, 400);
+    sim.random = origRand;
+    assert.ok(vRes.ok && vRes.moved > 0);
+    assert.equal(sim.getSettlementRelScore(village.id), vRelBefore - 18, 'Village loses 18 rel on successful recruit');
+    assert.equal(sim.getSettlementRelScore('cap_jieyi'), suzRelBefore, 'Suzerain town must NOT lose relation');
+
+    // Force failure -> no relation drop
+    village.moneyRecruitSeason = null;
+    const vRelBeforeFail = sim.getSettlementRelScore(village.id);
+    sim.random = () => 0.99;
+    const vFail = sim.executeMoneyRecruit(village, 400);
+    sim.random = origRand;
+    assert.ok(vFail.ok && vFail.moved === 0);
+    assert.equal(sim.getSettlementRelScore(village.id), vRelBeforeFail, 'Failed village recruit must not drop relation');
+  }
+  console.log('[PASS] Assertion 5: T4+ town zero penalty & T1-T3 village success-only / no-suzerain penalty verified');
+}
+
+// 6. Branch C: Visible rivals (<= -40 or at war), rival alliance conflict block, and rival relation drop on alliance
+{
+  const { sim } = makeWorld();
+  // Quwo and Jin Yi start at -65 -> must be mutual rivals!
+  const quwo = sim.settlementById.get('town_quwo');
+  const jinYi = sim.getPolityCapital('jin_yi');
+  assert.ok(quwo && jinYi);
+  const quwoRivals = sim.getSettlementRivals(quwo.id);
+  assert.ok(quwoRivals.some((r) => r.polityKey === 'jin_yi' && r.rel <= -40 && r.penalty === 25), 'Quwo must list Jin Yi as <= -40 rival');
+
+  // Ally with Quwo -> Jin Yi relation drops by 25, and subsequent alliance with Jin Yi is blocked!
+  sim.settlementRelations[quwo.id] = 80;
+  sim.settlementRelations[jinYi.id] = 80;
+  const jinRelBefore = sim.getSettlementRelScore(jinYi.id);
+  const allyQuwo = sim.formNpcAlliance(quwo.id);
+  assert.ok(allyQuwo.ok, allyQuwo.msg);
+  assert.equal(sim.getSettlementRelScore(jinYi.id), jinRelBefore - 25, 'Allying with Quwo must drop rival Jin Yi relation by 25');
+
+  sim.settlementRelations[jinYi.id] = 85;
+  const blockedJin = sim.canFormNpcAlliance(jinYi.id);
+  assert.equal(blockedJin.ok, false, 'Cannot ally with Jin Yi while allied to its rival Quwo');
+  assert.ok(blockedJin.conflictRival && blockedJin.conflictRival.polityKey === 'quwo');
+  console.log('[PASS] Assertion 6: Visible <= -40 rivals, rival relation drop (-25/-35) & conflicting alliance block verified');
+}
+
 console.log('[PASS] verify_money_recruit_auto.js completed');

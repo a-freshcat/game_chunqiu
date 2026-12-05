@@ -1958,7 +1958,7 @@ window.HedongHUD = (() => {
         const btn = $('money-recruit-spend-' + amount);
         btn.disabled = !preview.ok;
         $('money-recruit-preview-' + amount).textContent = preview.ok
-          ? `成功 ${Math.round(preview.prob * 100)}% · 成功可招 ${preview.min}–${preview.max} 户 · 好感 -${preview.relationPenalty}`
+          ? `成功 ${Math.round(preview.prob * 100)}% · 成功可招 ${preview.min}–${preview.max} 户 · ${preview.relationPenalty > 0 ? `好感 -${preview.relationPenalty}` : '城镇不损好感'}`
           : preview.msg;
       }
 
@@ -3192,11 +3192,53 @@ window.HedongHUD = (() => {
         marryBtn.title = marriage.ok ? '好感 +30 · 聘礼 35 财、30 粮' : marriage.msg;
 
         const allianceCheck = sim.canFormNpcAlliance(s.id);
+        const rivals = typeof sim.getSettlementRivals === 'function' ? sim.getSettlementRivals(s.id) : [];
         const allianceBtn = $('btn-ally-npc');
         allianceBtn.dataset.sid = s.id;
         allianceBtn.disabled = !allianceCheck.ok;
         allianceBtn.textContent = alliance ? '已结盟' : '缔结联盟（好感 70）';
-        allianceBtn.title = allianceCheck.ok ? '缔结五年互不侵犯条约' : allianceCheck.msg;
+        const rivalWarnTxt = rivals.length > 0
+          ? `（注意：结盟将令宿敌 ${rivals.map((r) => `${r.name}好感-${r.penalty}`).join('、')}）`
+          : '';
+        allianceBtn.title = allianceCheck.ok
+          ? `缔结五年互不侵犯条约${rivalWarnTxt}`
+          : allianceCheck.msg;
+        const expAlertEl = $('npc-expansion-alert-line');
+        if (expAlertEl && typeof sim.getExpansionAlertStatus === 'function') {
+          const pStatus = sim.getExpansionAlertStatus('player');
+          const sPolity = sim.getPolityKeyForSettlement(s);
+          const nStatus = sPolity && sPolity !== 'player' && sPolity !== 'neutral'
+            ? sim.getExpansionAlertStatus(sPolity)
+            : null;
+          const showStatus = (nStatus && nStatus.activeCount > 0) ? nStatus : (pStatus.activeCount > 0 ? pStatus : null);
+          if (showStatus) {
+            const who = showStatus.expanderKey === 'player' ? '我方扩张警戒' : `${s.name}所属势力扩张警戒`;
+            const recTxt = showStatus.records.map((r) => `${r.settlementName}(余${r.remainingDays}日)`).join('、');
+            const warTxt = showStatus.activeWar
+              ? ` · 有限联军战事：${showStatus.activeWar.members.map((m) => m.name).join('、')}要求还城`
+              : (showStatus.level < 3 ? ` · 下一档：${showStatus.nextThreshold} 镇` : ' · 已达联军警戒线');
+            expAlertEl.textContent = `⚠ ${who}（${showStatus.level} 档 · 有效 ${showStatus.activeCount} 镇）：${recTxt}${warTxt}`;
+            expAlertEl.style.color = showStatus.level >= 2 ? '#e28879' : '#d6b67c';
+            expAlertEl.hidden = false;
+          } else {
+            expAlertEl.textContent = '';
+            expAlertEl.hidden = true;
+          }
+        }
+        const rivalsEl = $('npc-rivals-line');
+        if (rivalsEl) {
+          if (rivals.length > 0) {
+            const listTxt = rivals.map((r) => `${r.name}（${r.atWar ? '交战中 · 结盟-35' : `宿怨 ${r.rel} · 结盟-25`}）`).join('、');
+            rivalsEl.textContent = allianceCheck.conflictRival
+              ? `⚔ 宿敌势力：${listTxt} · 冲突：${allianceCheck.msg}`
+              : `⚔ 宿敌势力：${listTxt}`;
+            rivalsEl.style.color = allianceCheck.conflictRival ? '#e28879' : '#d6b67c';
+            rivalsEl.hidden = false;
+          } else {
+            rivalsEl.textContent = '';
+            rivalsEl.hidden = true;
+          }
+        }
 
         const declaration = sim.canDeclareNpcWar(s.id);
         const warBtn = $('btn-declare-npc-war');
@@ -3637,8 +3679,14 @@ window.HedongHUD = (() => {
         const disputes = court.holderId === nc.id && court.challengeUntilDay
           ? ` · 争位余 ${Math.max(0, court.challengeUntilDay - sim.totalDays)} 日` : '';
         const call = court.holderId === nc.id ? (court.lastCallYear === sim.year ? ' · 本年已举军令' : ' · 本年军令未用') : '';
+        const rep = typeof sim.getNomadCampReport === 'function' ? sim.getNomadCampReport(nc) : null;
+        const repLine = rep
+          ? (rep.known
+            ? ` · 存粮 ${rep.grain}（季耗 ${rep.grainNeed} · 可撑 ${rep.seasonsLeft} 季 · 牧产 ${rep.grainProd}） · 近季人口 ${rep.netPop >= 0 ? '+' : ''}${rep.netPop}（自增+${rep.naturalGrowth}/迁+${rep.migrantsIn}/俘+${rep.captivesIn}/散-${rep.refugeesOut}） · ${rep.reasonText}`
+            : ` · ${rep.grainText}`)
+          : '';
         $('nomad-tier-desc').textContent = nc.cleared ? nt.defText
-          : `${nc.cultureLabel ? nc.cultureLabel + ' · ' : ''}${nc.households} 户（待安置 ${nc.unsettledHouseholds}） · 控弦 ${nt.troops} 骑${patron ? ` · 服从${patron.name}` : ''}${disputes}${call}`;
+          : `${nc.cultureLabel ? nc.cultureLabel + ' · ' : ''}${nc.households} 户（待安置 ${nc.unsettledHouseholds}） · 控弦 ${nt.troops} 骑${patron ? ` · 服从${patron.name}` : ''}${disputes}${call}${repLine}`;
 
         const isBand = nc.nomadType === 'nomad_band' || nc.tier === 1;
         const isGreat = nc.nomadType === 'nomad_great' || nc.tier >= 3;
@@ -3886,7 +3934,14 @@ window.HedongHUD = (() => {
         threatModal.hidden = false;
         $('threat-kicker').textContent = `烽火告警 · 猎户急报敌迫近 ${th.settlement.name} ${th.dist} 格 · 时间已暂停`;
         $('threat-title').textContent = `敌部【${th.enemy.name}】逼近村界！`;
-        $('threat-desc').textContent = `村外猎户斥候于【${th.prov?.name || '近郊'}】窥见 ${th.enemy.name}（${th.enemy.hp}人），已飞奔回村告警并赶赴友好城镇【解邑】求援！开局本村并无常备军，请宗主即刻定夺：`;
+        $('threat-desc').textContent = th.unbribable
+          ? `【${th.enemy.name}】（${th.enemy.hp}人）奉北地王庭联合南掠军令压境，绝不接受花钱消灾或纳粮赎买！请宗主即刻决断迎战或固守：`
+          : `村外猎户斥候于【${th.prov?.name || '近郊'}】窥见 ${th.enemy.name}（${th.enemy.hp}人），已飞奔回村告警并赶赴友好城镇【解邑】求援！开局本村并无常备军，请宗主即刻定夺：`;
+        const bribeBtn = $('threat-opt-bribe');
+        if (bribeBtn) {
+          bribeBtn.hidden = Boolean(th.unbribable);
+          bribeBtn.disabled = Boolean(th.unbribable);
+        }
       } else {
         threatModal.hidden = true;
       }

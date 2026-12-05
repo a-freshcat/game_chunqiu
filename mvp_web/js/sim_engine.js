@@ -258,11 +258,23 @@ window.HedongSim = (() => {
                     : ((calNomadType === 'nomad_great' || calTier >= 3)
                       ? 260
                       : ((calNomadType === 'nomad_band' || calTier === 1) ? (cIdx % 2 === 0 ? 28 : 38) : (cIdx % 2 === 0 ? 95 : 125))))))));
+        const isStrongTribe = isGaoluo || isWeinanRong || isBeiyuan;
+        const baseHouseholds = Number.isFinite(c.households)
+          ? c.households
+          : (isStrongTribe
+            ? (isGaoluo ? 960 : (isWeinanRong ? 900 : 840))
+            : ((calNomadType === 'nomad_great' || calTier >= 3)
+              ? 620
+              : ((calNomadType === 'nomad_band' || calTier === 1) ? 75 : 260)));
         return {
           ...c,
           nomadType: calNomadType,
           tier: calTier,
           troops: calTroops,
+          households: Math.max(baseHouseholds, Math.ceil(calTroops / 0.55) + (isStrongTribe ? 220 : 20)),
+          unsettledHouseholds: Number.isFinite(c.unsettledHouseholds) ? c.unsettledHouseholds : (isStrongTribe ? 160 : 0),
+          strongTribe: isStrongTribe,
+          pastureQuality: isStrongTribe ? (isGaoluo ? 1.35 : 1.28) : (calTier >= 3 ? 1.08 : 1.0),
           orig_anchor_id: c.anchor_id,
           orig_pos_200: [...c.pos_200],
           orig_pos_px: [...c.pos_px],
@@ -271,6 +283,11 @@ window.HedongSim = (() => {
           bountyClaimed: false,
           migrateCounter: 0,
           discoveredByPlayer: false,
+          seasonMigrantsIn: 0,
+          seasonCaptivesIn: 0,
+          seasonRefugeesOut: 0,
+          seasonBattleLosses: 0,
+          lastSeasonReport: null,
         };
       });
       this._nomadTemplates = new Map(
@@ -382,7 +399,7 @@ window.HedongSim = (() => {
       this.pendingNpcRefugeeSpawns = [];
       this.pendingBanditRaids = [];
       this.pendingNomadRaids = [];
-      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0 };
+      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0, grandRaidLaunched: false };
       this.nomadExpeditions = [];
       this.npcNomadThreats = {};
       this.nomadExpeditionSequence = 0;
@@ -556,6 +573,11 @@ window.HedongSim = (() => {
       this.cbFabricateCooldowns = {};
       this.studyCooldownDay = 0;
       this.giftGrainCooldowns = {};
+      this.vassalLossLedger = {};
+      this.expansionAlertLedger = {};
+      this.limitedCoalitionWars = [];
+      this.limitedCoalitionSeq = 0;
+      this.npcRaidMemory = {};
       this.aiSuzerainState = {};
       this.pendingAiWarDispatches = [];
       this.vassalDisputes = {};
@@ -1029,10 +1051,122 @@ window.HedongSim = (() => {
       return 65 + seed % 11;
     }
 
+    applyNpcStabilityShock(s, loss, opts = {}) {
+      if (!this.isDiplomaticNpc(s)) return { stabLoss: 0, overflow: 0 };
+      const amt = Math.max(0, Math.round(Number(loss) || 0));
+      if (!amt) return { stabLoss: 0, overflow: 0 };
+      const before = this.getNpcStability(s);
+      const after = Math.max(0, before - amt);
+      const overflow = Math.max(0, amt - before);
+      s.stability = after;
+      if (overflow > 0) {
+        s.zeroStabPressure = Math.min(60, Math.round((Number(s.zeroStabPressure) || 0) + overflow));
+      }
+      if (opts.markWar !== false) s.lastNpcWarSeason = this.seasonCount;
+      return { stabLoss: before - after, overflow, after, pressure: s.zeroStabPressure || 0 };
+    }
+
+    relieveNpcSettlementStability(s, stabGain = 10) {
+      if (!s || s.is_reserved_slot) return false;
+      const before = this.getNpcStability(s);
+      s.stability = Math.min(100, before + Math.max(0, Math.round(stabGain)));
+      s.zeroStabPressure = Math.max(0, Math.round((Number(s.zeroStabPressure) || 0) - 24));
+      s.reliefCooldownUntilDay = Math.max(s.reliefCooldownUntilDay || 0, (this.totalDays || 1) + 30);
+      return true;
+    }
+
+    _stepNpcZeroStabDispersion() {
+      const nowDay = this.totalDays || 1;
+      for (const s of this.settlements || []) {
+        if (!this.isDiplomaticNpc(s) || (s.households || 0) <= 5) continue;
+        const pressure = Number(s.zeroStabPressure) || 0;
+        if (pressure <= 0) continue;
+        const stab = this.getNpcStability(s);
+        const relieved = (s.reliefCooldownUntilDay || 0) > nowDay || stab >= 15;
+        if (relieved) {
+          s.zeroStabPressure = Math.max(0, Math.round(pressure - 12));
+          continue;
+        }
+        if (s.lastDispersionDay === nowDay) continue;
+        s.lastDispersionDay = nowDay;
+        const maxCanLose = Math.max(0, (s.households || 0) - 5);
+        const lost = Math.min(maxCanLose, Math.max(1, Math.min(Math.ceil((s.households || 0) * 0.03), Math.ceil(pressure * 0.25), 18)));
+        if (lost > 0) {
+          this._deductBranchPopHh(s, lost);
+          this.pendingNpcRefugeeSpawns.push({
+            anchorId: s.anchor_id,
+            sourceId: s.id,
+            sourceName: s.name,
+            households: lost,
+            reason: 'zero_stability',
+          });
+          s.zeroStabPressure = Math.max(0, Math.round(pressure - Math.max(6, lost * 1.5)));
+          this.pushEvent(`【零稳流散】【${s.name}】政局崩弛（稳定 0），本旬流失 ${lost} 户流民出走（余压力 ${s.zeroStabPressure}）。`);
+        } else {
+          s.zeroStabPressure = Math.max(0, Math.round(pressure - 8));
+        }
+      }
+    }
+
+    isFormalVassalOf(vassal, suzerainOrKey) {
+      if (!vassal || vassal.is_reserved_slot || vassal.subType === 'nominal') return false;
+      if (suzerainOrKey === 'player') {
+        return vassal.owner === 'player' && vassal.id !== this.playerSettlementId
+          && Boolean(vassal.isVassal || vassal.isKinBranch || vassal.subType === 'vassal' || vassal.subType === 'kin_branch');
+      }
+      const suz = typeof suzerainOrKey === 'string' ? this.settlementById.get(suzerainOrKey) : suzerainOrKey;
+      if (!suz || suz.id === vassal.id || suz.is_reserved_slot) return false;
+      return vassal.suzerainSettlementId === suz.id
+        || (vassal.protectorId === suz.id && vassal.subType === 'direct');
+    }
+
+    recordFormalVassalLoss(vassal, formerSuzerainOrKey = null, opts = {}) {
+      if (!vassal || vassal.subType === 'nominal') return { ok: false, skipped: true };
+      const uid = vassal.entityUid || vassal.id;
+      let suzKey = null;
+      let suzSettlement = null;
+      if (formerSuzerainOrKey === 'player' || (!formerSuzerainOrKey && this.isFormalVassalOf(vassal, 'player'))) {
+        if (!opts.bypassCheck && !this.isFormalVassalOf(vassal, 'player')) return { ok: false, skipped: true };
+        suzKey = 'player';
+      } else {
+        const candId = typeof formerSuzerainOrKey === 'string'
+          ? formerSuzerainOrKey
+          : (formerSuzerainOrKey?.id || vassal.suzerainSettlementId || (vassal.subType === 'direct' ? vassal.protectorId : null));
+        suzSettlement = candId ? this.settlementById.get(candId) : null;
+        if (!suzSettlement || suzSettlement.id === vassal.id || suzSettlement.is_reserved_slot) return { ok: false, skipped: true };
+        if (!opts.bypassCheck && !this.isFormalVassalOf(vassal, suzSettlement)) return { ok: false, skipped: true };
+        suzKey = suzSettlement.id;
+      }
+      this.vassalLossLedger ||= {};
+      const dedupKey = `${vassal.id}|${uid}|${suzKey}`;
+      if (this.vassalLossLedger[dedupKey]) return { ok: false, duplicate: true };
+      this.vassalLossLedger[dedupKey] = {
+        day: this.totalDays || 1,
+        vassalId: vassal.id,
+        vassalName: vassal.name,
+        suzKey,
+      };
+      const isMajorVassal = (vassal.tier || 1) >= 3;
+      if (suzKey === 'player') {
+        const stabLoss = isMajorVassal ? 10 : 6;
+        const presLoss = isMajorVassal ? 18 : 10;
+        this.stability = Math.max(0, Number(((this.stability || 0) - stabLoss).toFixed(1)));
+        this.applyPrestigeDelta(-presLoss, 'mid');
+        this.pushEvent(`【失藩震动】我宗痛失正式附庸【${vassal.name}】，稳定 -${stabLoss}、威望 -${presLoss}！`);
+        return { ok: true, suzKey, stabLoss, presLoss, overflow: 0 };
+      }
+      const stabLoss = isMajorVassal ? 16 : 10;
+      const presLoss = isMajorVassal ? 16 : 10;
+      const shock = this.applyNpcStabilityShock(suzSettlement, stabLoss, { reason: '失藩', vassalName: vassal.name });
+      suzSettlement.prestige = Math.max(0, (suzSettlement.prestige || 40) - presLoss);
+      const overflowTxt = shock.overflow > 0 ? `（稳定归零，溢出 ${shock.overflow} 点转为流散压力）` : '';
+      this.pushEvent(`【失藩震动】【${suzSettlement.name}】痛失直属附庸【${vassal.name}】，稳定 -${stabLoss}、威望 -${presLoss}${overflowTxt}！`);
+      return { ok: true, suzKey, stabLoss, presLoss, overflow: shock.overflow };
+    }
+
     recordNpcBattleLoss(s) {
       if (!this.isDiplomaticNpc(s)) return;
-      s.stability = Math.max(0, this.getNpcStability(s) - 15);
-      s.lastNpcWarSeason = this.seasonCount;
+      this.applyNpcStabilityShock(s, 15, { reason: '战败' });
     }
 
     _stepNpcStability(s, crisis) {
@@ -1217,6 +1351,7 @@ window.HedongSim = (() => {
       const reachSource = reachHit ? reachHit.source : (nearestHit ? nearestHit.source : null);
       const reachLimit = reachSource ? reachSource.range : maxRange;
 
+      const isUrbanTown = (s?.tier || 1) >= 4;
       const quote = {
         settlement: s,
         spend,
@@ -1224,7 +1359,7 @@ window.HedongSim = (() => {
         prob,
         min,
         max,
-        relationPenalty: spend >= 900 ? 35 : spend >= 400 ? 28 : 20,
+        relationPenalty: isUrbanTown ? 0 : (spend >= 900 ? 25 : spend >= 400 ? 18 : 12),
         dist,
         inRange,
         reachSource,
@@ -1251,11 +1386,8 @@ window.HedongSim = (() => {
       const quote = this.previewMoneyRecruit(targetSettlement, spendWealth, opts);
       if (!quote.ok) return quote;
       const { settlement: s, spend, prob, min, max, relationPenalty } = quote;
-      const suzerain = this.getSuzerainSettlement(s) || this.getSubjectSuzerain(s);
       s.moneyRecruitSeason = this.seasonCount;
       this.resources.wealth -= spend;
-      this.adjustSettlementRelScore(s.id, -relationPenalty);
-      if (suzerain && suzerain.owner !== 'player' && suzerain.id !== s.id) this.adjustSettlementRelScore(suzerain.id, -relationPenalty);
       let moved = 0;
       if (this.random() < prob) {
         const requested = min + Math.floor(this.random() * (max - min + 1));
@@ -1263,7 +1395,13 @@ window.HedongSim = (() => {
         if (s.branchPop) this.ensureKinBranchPop(s);
         this._deductBranchPopHh(s, moved);
       }
-      const msg = `向【${s.name}】散财 ${spend}，${moved ? '有 ' + moved + ' 户外姓入籍主邑' : '未招来户口'}，当地${suzerain && suzerain.owner !== 'player' ? '及其宗主' : ''}好感 -${relationPenalty}。`;
+      if (moved > 0 && relationPenalty > 0) {
+        this.adjustSettlementRelScore(s.id, -relationPenalty);
+      }
+      const relNote = relationPenalty <= 0
+        ? '城镇人口充裕，未损好感。'
+        : (moved > 0 ? `当地好感 -${relationPenalty}。` : '未招走户口，未损好感。');
+      const msg = `向【${s.name}】散财 ${spend}，${moved ? '有 ' + moved + ' 户外姓入籍主邑' : '未招来户口'}，${relNote}`;
       if (!opts?.silentEvent) {
         this.pushEvent(`【散财招户】${msg}`);
       }
@@ -9164,25 +9302,25 @@ window.HedongSim = (() => {
         }
       }
 
-      const seasonProdMult = [0.98, 1.21, 1.18, 0.74][this.seasonIndex] ?? 1;
       for (const nc of this.nomadCamps) {
         if (nc.cleared) continue;
         const st = this.ensureNomadStock(nc);
         const grainNeed = this.getNomadGrainNeed(nc);
-        const grainProd = Math.round(grainNeed * seasonProdMult * (hasDisaster ? 0.65 : 1.0));
-        const capG = Math.max(60, Math.ceil(grainNeed * 2.4));
+        const prodInfo = this.getNomadSeasonalGrainProduction(nc, { hasDisaster });
+        const grainProd = prodInfo.grainProd;
+        const capG = Math.max(80, Math.ceil(grainNeed * (nc.strongTribe ? 3.8 : 2.8)));
         const rawGrainAfterCons = (st.grain || 0) - grainNeed;
         const effCapG = Math.max(capG, rawGrainAfterCons);
         st.grain = Math.max(0, Math.min(effCapG, rawGrainAfterCons + grainProd));
 
-        const capW = nc.tier >= 3 ? 180 : (nc.tier === 2 ? 120 : 75);
-        const capS = nc.tier >= 3 ? 45 : (nc.tier === 2 ? 32 : 20);
+        const capW = nc.tier >= 3 ? 220 : (nc.tier === 2 ? 120 : 75);
+        const capS = nc.tier >= 3 ? 50 : (nc.tier === 2 ? 32 : 20);
         const wNeed = nc.tier >= 2 ? 6 : 3;
         const wProd = Math.round((nc.tier >= 2 ? 18 : 12) * (hasDisaster ? 0.75 : 1.0));
         st.wealth = applyCappedNaturalProduction(Math.max(0, (st.wealth || 0) - wNeed), wProd, capW);
         st.salt = applyCappedNaturalProduction(Math.max(0, (st.salt || 0) - 2), 4, capS);
 
-        this.settleNomadPopulation(nc, grainNeed, st);
+        this.settleNomadPopulation(nc, grainNeed, st, { grainProd, hasDisaster, pastureInfo: prodInfo });
       }
     }
 
@@ -11069,6 +11207,311 @@ window.HedongSim = (() => {
       return Math.max(0, until - this.totalDays, this.warLedger?.truceDays(s) || 0, relTruce);
     }
 
+    getExpansionExpiryDays(attackerTier = 4) {
+      const yrDays = (this.daysPerSeason || DAYS_PER_SEASON) * 4;
+      const t = Math.round(Number(attackerTier) || 4);
+      if (t >= 6) return yrDays * 5;
+      if (t === 5) return yrDays * 3;
+      return yrDays * 1;
+    }
+
+    _resolveExpanderPolityKey(rawKey) {
+      if (!rawKey) return null;
+      if (rawKey === 'player' || rawKey === 'player_bandit') return 'player';
+      const s = this.settlementById.get(rawKey);
+      if (s) {
+        const pk = this.getPolityKeyForSettlement(s);
+        return pk || rawKey;
+      }
+      return rawKey;
+    }
+
+    _getExpanderTier(expanderKey) {
+      if (expanderKey === 'player') {
+        const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+        return ps ? this.getEffectiveDisplayTier(ps) : 4;
+      }
+      const cap = this.getPolityCapital(expanderKey);
+      return cap ? (cap.tier || 4) : 4;
+    }
+
+    getExpansionAlertStatus(expanderKey = 'player') {
+      const key = this._resolveExpanderPolityKey(expanderKey);
+      if (!key) return { expanderKey: null, level: 0, activeCount: 0, records: [], nextThreshold: 1, activeWar: null };
+      this.expansionAlertLedger ||= {};
+      const entry = this.expansionAlertLedger[key];
+      const nowDay = this.totalDays || 1;
+      const active = (entry?.records || [])
+        .filter((r) => !r.exempted && !r.returned && r.expiresDay > nowDay)
+        .map((r) => ({ ...r, remainingDays: Math.max(0, r.expiresDay - nowDay) }));
+      const activeCount = active.length;
+      const level = activeCount >= 3 ? 3 : activeCount;
+      const activeWar = (this.limitedCoalitionWars || []).find((w) => w.status === 'active' && w.expanderKey === key) || null;
+      return {
+        expanderKey: key,
+        level,
+        activeCount,
+        records: active,
+        nextThreshold: level < 3 ? level + 1 : 3,
+        activeWar,
+      };
+    }
+
+    evaluateNpcAllyBreakup(allyId, expanderKey = 'player') {
+      if (expanderKey !== 'player') return { evaluated: false, broke: false };
+      const ally = this.settlementById.get(allyId);
+      if (!ally || ally.owner === 'companion') return { evaluated: false, broke: false, exemptCompanion: true };
+      const pact = this.getNpcAlliance(allyId);
+      if (!pact) return { evaluated: false, broke: false };
+      const rel = this.getSettlementRelScore(allyId);
+      if (rel >= 30) return { evaluated: false, broke: false };
+      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+      const dist = ps ? (this.bfsGraphDist([ps.anchor_id], false, 20).get(ally.anchor_id) ?? 99) : 99;
+      const shouldBreak = rel < 10 || (dist <= 16 && rel < 22);
+      if (shouldBreak) {
+        delete this.npcAlliances[allyId];
+        this.pushEvent(`【盟友毁约】因我方扩张激起忌惮，盟友【${ally.name}】（好感 ${rel}）宣布废除盟约！`);
+        return { evaluated: true, broke: true, rel };
+      }
+      this.pushEvent(`【盟约动摇】盟友【${ally.name}】对我方吞并城镇颇为忌惮（好感 ${rel}），盟约岌岌可危。`);
+      return { evaluated: true, broke: false, rel };
+    }
+
+    evaluateExpansionCoalition(expanderKey = 'player', opts = {}) {
+      const key = this._resolveExpanderPolityKey(expanderKey);
+      const status = this.getExpansionAlertStatus(key);
+      if (status.level < 3 || status.activeWar) return { formed: false, reason: status.activeWar ? 'war_active' : 'below_level_3', war: status.activeWar };
+      const entry = this.expansionAlertLedger[key];
+      const nowDay = this.totalDays || 1;
+      if (!opts.force && entry && nowDay - (entry.lastCoalitionCheckDay || -999) < 45) {
+        return { formed: false, reason: 'cooldown' };
+      }
+      if (entry) entry.lastCoalitionCheckDay = nowDay;
+
+      const targetTowns = status.records
+        .map((r) => this.settlementById.get(r.settlementId))
+        .filter((s) => s && !s.is_reserved_slot);
+      if (!targetTowns.length) return { formed: false, reason: 'no_targets' };
+      const primaryTarget = targetTowns[0];
+      const dMap = this.bfsGraphDist([primaryTarget.anchor_id], false, 48);
+
+      const candidates = [];
+      const seenPolities = new Set();
+      for (const s of this.settlements || []) {
+        if (!s || s.is_reserved_slot || (s.tier || 1) < 4 || s.kind === 'bandit') continue;
+        const pk = this.getPolityKeyForSettlement(s);
+        if (!pk || pk === key || pk === 'player' || pk === 'companion' || pk === 'neutral' || pk === 'di_tribes' || pk === 'bandits') continue;
+        if (seenPolities.has(pk)) continue;
+        seenPolities.add(pk);
+        const cap = this.getPolityCapital(pk) || s;
+        if (!cap || cap.is_reserved_slot || (cap.tier || 1) < 4) continue;
+        if (key === 'player' && this.getNpcAlliance(cap.id)) continue;
+        const rel = key === 'player' ? this.getSettlementRelScore(cap.id) : this.getPolityRelation(pk, key);
+        if (rel >= 25) continue;
+        const dist = dMap.get(cap.anchor_id);
+        if (dist === undefined) continue;
+        const st = this.ensureSettlementStock(cap);
+        const capMen = Math.max(0, this.getSettlementMaxArmyCap(cap));
+        const busyWar = Boolean(this.warLedger?.wars?.some((w) => w.status === 'active' && (w.attacker === pk || w.enemy === pk)));
+        if (busyWar || capMen < 30 || (st.grain || 0) < 80) continue;
+        candidates.push({ polityKey: pk, capitalId: cap.id, name: cap.name, dist, men: capMen, grain: st.grain });
+      }
+      candidates.sort((a, b) => (a.dist - b.dist) || (b.men - a.men));
+      const picked = candidates.slice(0, 3);
+      const totalCoalitionMen = picked.reduce((acc, c) => acc + c.men, 0);
+      const targetDefEst = Math.max(40, Math.round((primaryTarget.households || 40) * 0.4));
+      if (picked.length < 2 || totalCoalitionMen < targetDefEst * 0.7) {
+        return { formed: false, reason: 'insufficient_coalition', candidates: picked.length, totalCoalitionMen };
+      }
+
+      const war = {
+        id: `coalition_war_${++this.limitedCoalitionSeq}`,
+        warKind: 'expansion_coalition',
+        limitedWar: true,
+        goal: 'return_towns',
+        expanderKey: key,
+        targetTownIds: targetTowns.map((t) => t.id),
+        members: picked.map((c) => ({ polityKey: c.polityKey, capitalId: c.capitalId, name: c.name })),
+        startedDay: nowDay,
+        maxDurationDays: 240,
+        status: 'active',
+        outcome: null,
+      };
+      this.limitedCoalitionWars ||= [];
+      this.limitedCoalitionWars.push(war);
+      const expName = key === 'player' ? (this.getPlayerStateName() || '我方宗社') : (this.warLedger?.name(key) || key);
+      const memTxt = picked.map((c) => c.name).join('、');
+      this.pushEvent(`【诸侯有限联军讨伐】${memTxt}因忌惮【${expName}】连吞城镇，结盟发动有限战争，要求归还新占城镇【${targetTowns.map((t) => t.name).join('、')}】！`);
+      return { formed: true, war };
+    }
+
+    recordTownConquest(expanderRawKey, settlement, opts = {}) {
+      const s = typeof settlement === 'string' ? this.settlementById.get(settlement) : settlement;
+      if (!s || (s.tier || 1) < 4) return { ok: false, skipped: 'not_town' };
+      const key = this._resolveExpanderPolityKey(expanderRawKey);
+      if (!key || key === 'neutral' || key === 'bandits' || key === 'di_tribes') return { ok: false, skipped: 'invalid_expander' };
+      this.expansionAlertLedger ||= {};
+      const entry = this.expansionAlertLedger[key] || (this.expansionAlertLedger[key] = {
+        records: [],
+        lastWarnLevel: 0,
+        lastCoalitionCheckDay: -999,
+      });
+      const nowDay = this.totalDays || 1;
+      const existing = entry.records.find((r) => r.settlementId === s.id && !r.returned && r.expiresDay > nowDay);
+      if (existing) {
+        return { ok: false, duplicate: true, status: this.getExpansionAlertStatus(key) };
+      }
+      const attackerTier = Number.isFinite(opts.attackerTier) ? opts.attackerTier : this._getExpanderTier(key);
+      const duration = this.getExpansionExpiryDays(attackerTier);
+      const exempted = Boolean(opts.specialEventExempt);
+      const rec = {
+        settlementId: s.id,
+        settlementUid: s.entityUid || s.id,
+        settlementName: s.name,
+        tierAtCapture: s.tier || 4,
+        attackerTierAtCapture: attackerTier,
+        capturedDay: nowDay,
+        expiresDay: nowDay + duration,
+        originalOwner: opts.originalOwner || s.owner || 'neutral',
+        exempted,
+        returned: false,
+      };
+      entry.records.push(rec);
+      const status = this.getExpansionAlertStatus(key);
+      if (exempted) return { ok: true, exempted: true, record: rec, status };
+
+      const expName = key === 'player' ? (this.getPlayerStateName() || '我方宗社') : (this.warLedger?.name(key) || key);
+      if (status.level === 1 && entry.lastWarnLevel < 1) {
+        entry.lastWarnLevel = 1;
+        this.pushEvent(`【扩张警戒 · 一档】【${expName}】攻克城镇【${s.name}】，邻近诸侯开始侧目戒备。`);
+      } else if (status.level >= 2) {
+        if (entry.lastWarnLevel < 2) entry.lastWarnLevel = 2;
+        const dMap = this.bfsGraphDist([s.anchor_id], false, 18);
+        const affectedTowns = [];
+        for (const t of this.settlements || []) {
+          if (!t || t.is_reserved_slot || (t.tier || 1) < 4 || t.kind === 'bandit') continue;
+          const tPol = this.getPolityKeyForSettlement(t);
+          if (!tPol || tPol === key || tPol === 'neutral') continue;
+          const isNear = dMap.has(t.anchor_id);
+          const drop = isNear ? 22 : 10;
+          if (key === 'player') {
+            this.adjustSettlementRelScore(t.id, -drop);
+            affectedTowns.push(t.id);
+          } else if (tPol !== 'player') {
+            this.adjustPolityRelation(tPol, key, -drop);
+          }
+        }
+        const allyEvaluations = [];
+        if (key === 'player') {
+          for (const allyId of Object.keys(this.npcAlliances || {})) {
+            if (affectedTowns.includes(allyId) || this.getSettlementRelScore(allyId) < 30) {
+              allyEvaluations.push({ allyId, ...this.evaluateNpcAllyBreakup(allyId, key) });
+            }
+          }
+        }
+        this.pushEvent(`【扩张警戒 · ${status.level === 2 ? '二' : '三'}档】【${expName}】再克【${s.name}】（有效吞并 ${status.activeCount} 镇），知情诸侯好感普遍下滑，近邻戒心大增！`);
+        if (status.level >= 3) {
+          entry.lastWarnLevel = 3;
+          const coal = this.evaluateExpansionCoalition(key, { force: Boolean(opts.forceCoalitionCheck) });
+          return { ok: true, record: rec, status, allyEvaluations, coalition: coal };
+        }
+        return { ok: true, record: rec, status, allyEvaluations };
+      }
+      return { ok: true, record: rec, status };
+    }
+
+    returnConqueredTown(settlementId, opts = {}) {
+      const s = this.settlementById.get(settlementId);
+      if (!s || s.is_reserved_slot) return { ok: false, msg: '无效城镇。' };
+      const holderKey = this._resolveExpanderPolityKey(opts.expanderKey || this.getPolityKeyForSettlement(s));
+      const entry = this.expansionAlertLedger?.[holderKey];
+      const rec = entry?.records?.find((r) => r.settlementId === s.id && !r.returned);
+      const restoreOwner = opts.toOwner || rec?.originalOwner || 'neutral';
+      s.owner = restoreOwner === holderKey ? 'neutral' : restoreOwner;
+      s.isVassal = false;
+      s.isKinBranch = false;
+      s.suzerainId = null;
+      s.suzerainSettlementId = null;
+      s.protectorId = null;
+      s.tributeToPlayer = false;
+      for (const tid of s.tiles || [s.anchor_id]) {
+        const tp = this.provById.get(tid);
+        if (tp) tp.owner = s.owner;
+      }
+      this.dirtyTerritory = true;
+      if (rec) rec.returned = true;
+      // 防止占了再还洗账：只退出活跃警戒计数，不立刻恢复已损好感
+      const activeWar = (this.limitedCoalitionWars || []).find((w) => w.status === 'active' && w.expanderKey === holderKey && w.targetTownIds.includes(s.id));
+      let concludedWar = null;
+      if (activeWar) {
+        const remainingTargets = activeWar.targetTownIds.filter((tid) => {
+          const r = entry?.records?.find((x) => x.settlementId === tid && !x.returned);
+          return Boolean(r);
+        });
+        if (remainingTargets.length === 0) {
+          concludedWar = this.concludeLimitedCoalitionWar(activeWar.id, `已归还所占城镇【${s.name}】，有限联军议和罢兵。`, 'returned');
+        }
+      }
+      this.pushEvent(`【还城息兵】城镇【${s.name}】已归还，移出当前扩张警戒计数（既有诸侯戒心好感不会立即复原）。`);
+      return { ok: true, returned: true, status: this.getExpansionAlertStatus(holderKey), concludedWar };
+    }
+
+    concludeLimitedCoalitionWar(warId, reason = '双方议和罢兵', outcome = 'peace') {
+      const war = (this.limitedCoalitionWars || []).find((w) => w.id === warId && w.status === 'active');
+      if (!war) return null;
+      war.status = 'closed';
+      war.outcome = outcome;
+      war.endedDay = this.totalDays || 1;
+      war.endReason = reason;
+      this.pushEvent(`【有限战争止息】${reason}`);
+      return war;
+    }
+
+    _stepLimitedCoalitionWars() {
+      const nowDay = this.totalDays || 1;
+      for (const war of this.limitedCoalitionWars || []) {
+        if (war.status !== 'active') continue;
+        if (nowDay >= (war.startedDay || 0) + (war.maxDurationDays || 240)) {
+          this.concludeLimitedCoalitionWar(war.id, '联军久攻无功、军粮耗尽，各诸侯议和罢兵。', 'exhausted');
+        }
+      }
+    }
+
+    getSettlementRivals(settlementId) {
+      const s = typeof settlementId === 'string' ? this.settlementById.get(settlementId) : settlementId;
+      if (!s || s.is_reserved_slot || s.owner === 'player' || s.owner === 'player_bandit') return [];
+      const myPolity = this.getPolityKeyForSettlement(s);
+      if (!myPolity || myPolity === 'player' || myPolity === 'neutral' || myPolity === 'bandits' || myPolity === 'di_tribes') return [];
+      const seenPolities = new Set();
+      const rivals = [];
+      for (const other of this.settlements || []) {
+        if (!other || other.is_reserved_slot || other.owner === 'player' || other.owner === 'player_bandit' || other.kind === 'bandit') continue;
+        const otherPolity = this.getPolityKeyForSettlement(other);
+        if (!otherPolity || otherPolity === myPolity || otherPolity === 'player' || otherPolity === 'neutral' || otherPolity === 'bandits' || otherPolity === 'di_tribes') continue;
+        if (seenPolities.has(otherPolity)) continue;
+        seenPolities.add(otherPolity);
+        const cap = this.getPolityCapital(otherPolity) || other;
+        if (!cap || cap.is_reserved_slot || cap.owner === 'player') continue;
+        const atWar = Boolean(this.warLedger?.wars?.some((w) => (
+          w.status === 'active'
+          && ((w.aggressor === myPolity && w.enemy === otherPolity) || (w.aggressor === otherPolity && w.enemy === myPolity))
+        )));
+        const rel = this.getPolityRelation(myPolity, otherPolity);
+        if (!atWar && rel > -40) continue;
+        rivals.push({
+          polityKey: otherPolity,
+          capitalId: cap.id,
+          name: cap.name,
+          rel,
+          atWar,
+          kind: atWar ? 'war' : 'rival',
+          penalty: atWar ? 35 : 25,
+        });
+      }
+      rivals.sort((a, b) => (Number(b.atWar) - Number(a.atWar)) || (a.rel - b.rel));
+      return rivals;
+    }
+
     canFormNpcAlliance(settlementId, options = {}) {
       const s = this.settlementById.get(settlementId);
       const hasExternalSuzerain = Boolean((s?.protectorId && !this.isPlayerNominal(s)) || s?.suzerainSettlementId || (s?.suzerainId && !this.isPlayerNominal(s)));
@@ -11076,10 +11519,27 @@ window.HedongSim = (() => {
         return { ok: false, msg: '可向能够自主外交的非敌对聚落请求联盟。' };
       }
       if (this.getNpcAlliance(settlementId)) return { ok: false, msg: '双方已缔结联盟。' };
+      const rivals = this.getSettlementRivals(s.id);
+      for (const rival of rivals) {
+        for (const allyId of Object.keys(this.npcAlliances || {})) {
+          const pact = this.getNpcAlliance(allyId);
+          if (!pact) continue;
+          const allyS = this.settlementById.get(allyId);
+          const allyPolity = allyS ? this.getPolityKeyForSettlement(allyS) : null;
+          if (allyId === rival.capitalId || (allyPolity && allyPolity === rival.polityKey)) {
+            return {
+              ok: false,
+              rivals,
+              conflictRival: rival,
+              msg: `已与对方${rival.atWar ? '交战敌国' : '宿敌'}【${rival.name}】结盟，须先解盟方能与【${s.name}】缔约。`,
+            };
+          }
+        }
+      }
       if (s.owner === 'companion' && !options.acceptedContact) return { ok: false, msg: '请在斥候递交盟书后答复。' };
       const rel = this.getSettlementRelScore(settlementId);
       if (rel < 70 && !options.acceptedContact) return { ok: false, msg: '结盟需要好感 70，当前为 ' + rel + '。' };
-      return { ok: true, target: s };
+      return { ok: true, target: s, rivals };
     }
 
     formNpcAlliance(settlementId, options = {}) {
@@ -11089,8 +11549,14 @@ window.HedongSim = (() => {
       const treaty = { uid: s.entityUid || s.id, owner: s.owner, truceUntil: this.totalDays + (this.daysPerSeason || DAYS_PER_SEASON) * 20,
         wars: {}, nextSupportDay: 0 };
       this.npcAlliances[s.id] = treaty;
-      this.pushEvent('【缔结联盟】与【' + s.name + '】议定五年互不侵犯。');
-      return { ok: true, treaty };
+      const rivalNotes = [];
+      for (const rival of check.rivals || []) {
+        this.adjustSettlementRelScore(rival.capitalId, -rival.penalty);
+        rivalNotes.push(`${rival.name}好感-${rival.penalty}`);
+      }
+      const rivalTxt = rivalNotes.length > 0 ? `（引发宿敌不满：${rivalNotes.join('、')}）` : '';
+      this.pushEvent('【缔结联盟】与【' + s.name + '】议定五年互不侵犯。' + rivalTxt);
+      return { ok: true, treaty, rivalImpacts: check.rivals || [] };
     }
 
     getPlayerOffensiveWar(settlementId) {
@@ -11211,6 +11677,7 @@ window.HedongSim = (() => {
     conquerJieyiCapital() {
       const s = this.settlementById.get('cap_jieyi');
       if (!s || s.is_reserved_slot) return { ok: false, msg: '未找到解邑城实体。' };
+      const prevOwner = s.owner || 'jieyi';
       s.owner = 'player';
       s.relation = 'player';
       s.subType = 'direct';
@@ -11224,6 +11691,7 @@ window.HedongSim = (() => {
         if (tp) tp.owner = 'player';
       }
       this.diplomacy.jieyi = 'conquered';
+      this.recordTownConquest('player', s, { originalOwner: prevOwner });
       this.flags.jieyiConquered = true;
       this.flags.saltMonopolyBroken = true;
       this.annexedVillages += 1;
@@ -11303,6 +11771,8 @@ window.HedongSim = (() => {
       }
 
       if (mode === 'enslave' || mode === 'raze') {
+        const formerSuz = s.suzerainSettlementId || (s.subType === 'direct' ? s.protectorId : null);
+        if (formerSuz) this.recordFormalVassalLoss(s, formerSuz);
         const isQuwo = this.isOriginalMajorTown(s) && !this.flags?.quwoConquered;
         const preview = this.computeRazePlunderPreview(s);
         const villageName = s.name;
@@ -11411,6 +11881,9 @@ window.HedongSim = (() => {
         if (curVassals >= cap) {
           return { ok: false, msg: `外姓附庸槽位已满（${curVassals}/${cap}）。` };
         }
+        const prevOwner = s.owner || 'neutral';
+        const formerSuz = s.suzerainSettlementId || (s.subType === 'direct' ? s.protectorId : null);
+        if (formerSuz) this.recordFormalVassalLoss(s, formerSuz);
         s.preSiegeHouseholds = null;
         const isQuwo = this.isOriginalMajorTown(s) && !this.flags?.quwoConquered;
         s.owner = 'player';
@@ -11420,6 +11893,9 @@ window.HedongSim = (() => {
         s.protectorId = null;
         s.campaignDeclared = false;
         s.suzerainSettlementId = awarded?.parent.id ?? null;
+        if ((s.tier || 1) >= 4) {
+          this.recordTownConquest('player', s, { originalOwner: prevOwner });
+        }
         s.suzerainEntityUid = awarded?.parent.entityUid ?? null;
         s.isVassal = true;
         s.isKinBranch = false;
@@ -13777,6 +14253,10 @@ window.HedongSim = (() => {
       }
       this.spyMissions = remainingSpies;
 
+      if (this.totalDays % 10 === 0) {
+        this._stepNpcZeroStabDispersion();
+        this._stepLimitedCoalitionWars();
+      }
       let completedExpedition = null;
       if (this.scoutExpedition && this.totalDays >= this.scoutExpedition.finishDay) {
         completedExpedition = { ...this.scoutExpedition };
@@ -13920,34 +14400,156 @@ window.HedongSim = (() => {
       return [0, 110, 780, 3600][Math.max(1, Math.min(3, camp.tier || 1))];
     }
 
-    receiveNomadHouseholds(camp, count) {
+    getNomadPastureProfile(camp) {
+      if (!camp || camp.cleared) return { pastureTiles: 0, carryingCap: 0, quality: 1, huntingBase: 0 };
+      const tier = Math.max(1, Math.min(3, camp.tier || 1));
+      const region = this.getNomadRegion(camp);
+      const radius = tier >= 3 ? 4 : (tier === 2 ? 3 : 2);
+      const dMap = camp.anchor_id != null ? this.bfsGraphDist([camp.anchor_id], false, radius) : new Map();
+      let pastureTiles = 0;
+      for (const tid of dMap.keys()) {
+        const p = this.provById.get(tid);
+        if (!p || !p.passable || p.isFloodedNow || p.kind === 'wasteland' || p.terrain === 'mountain' || p.terrain === 'cliff') continue;
+        const occ = p.settlement_id ? this.settlementById.get(p.settlement_id) : null;
+        if (occ && !occ.is_reserved_slot && occ.owner !== 'di_tribes') continue;
+        pastureTiles += 1;
+      }
+      const quality = Number(camp.pastureQuality) || (camp.strongTribe ? 1.3 : (tier >= 3 ? 1.08 : 1.0));
+      const baseCap = [0, 120, 760, 3200][tier];
+      const tileFactor = Math.max(0.65, Math.min(1.35, 0.75 + pastureTiles / (tier >= 3 ? 36 : (tier === 2 ? 22 : 12))));
+      const carryingCap = Math.min(this.getNomadHouseholdCap(camp), Math.round(baseCap * tileFactor * quality));
+      const huntingBase = Math.round((tier >= 3 ? 28 : (tier === 2 ? 14 : 6)) * quality * (region === 'north' ? 1.08 : 1.0));
+      return { pastureTiles, carryingCap, quality, huntingBase };
+    }
+
+    getNomadSeasonalGrainProduction(camp, opts = {}) {
+      const profile = this.getNomadPastureProfile(camp);
+      const households = Math.max(0, camp.households ?? Math.ceil((camp.troops || 0) / 0.55));
+      const settled = Math.max(0, households - Math.max(0, camp.unsettledHouseholds || 0));
+      // 牧地有效承载内产粮稳定，超出承载后边际递减；加上捕猎基数，由季节与灾情调节
+      const effHerding = Math.min(settled, profile.carryingCap) + Math.max(0, settled - profile.carryingCap) * 0.25
+        + Math.max(0, camp.unsettledHouseholds || 0) * 0.35;
+      const pastureYield = effHerding * 0.235 * profile.quality;
+      const seasonMult = [0.96, 1.24, 1.20, 0.72][this.seasonIndex] ?? 1.0;
+      const hasDisaster = Boolean(opts.hasDisaster ?? this.flags?.disaster);
+      const disasterMult = hasDisaster ? 0.65 : 1.0;
+      const grainProd = Math.max(4, Math.round((pastureYield + profile.huntingBase) * seasonMult * disasterMult));
+      return { ...profile, grainProd, seasonMult, disasterMult };
+    }
+
+    getNomadCampReport(camp, opts = {}) {
+      if (!camp) return null;
+      const explored = typeof opts.isExplored === 'boolean' ? opts.isExplored : this.isExplored(camp.anchor_id);
+      if (!explored) {
+        return {
+          known: false,
+          grainText: '未侦察（存粮不明）',
+          seasonsText: '未知',
+          popText: '未探明人口动向',
+          reasonText: '',
+        };
+      }
+      const st = this.ensureNomadStock(camp);
+      const grainNeed = this.getNomadGrainNeed(camp);
+      const seasonsLeft = grainNeed > 0 ? Number(((st.grain || 0) / grainNeed).toFixed(1)) : 0;
+      const rep = camp.lastSeasonReport || {};
+      const prodInfo = this.getNomadSeasonalGrainProduction(camp);
+      const reasonText = rep.hungryReason
+        || ((st.grain || 0) < grainNeed * 0.55 ? '存粮告急' : ((st.grain || 0) < grainNeed ? '口粮偏紧' : '牧猎自给尚稳'));
+      return {
+        known: true,
+        grain: Math.round(st.grain || 0),
+        grainNeed,
+        grainProd: rep.grainProd ?? prodInfo.grainProd,
+        seasonsLeft,
+        carryingCap: prodInfo.carryingCap,
+        pastureTiles: prodInfo.pastureTiles,
+        naturalGrowth: rep.naturalGrowth || 0,
+        migrantsIn: rep.migrantsIn || 0,
+        captivesIn: rep.captivesIn || 0,
+        refugeesOut: rep.refugeesOut || 0,
+        battleLosses: rep.battleLosses || 0,
+        netPop: (rep.naturalGrowth || 0) + (rep.migrantsIn || 0) + (rep.captivesIn || 0) - (rep.refugeesOut || 0),
+        reasonText,
+      };
+    }
+
+    receiveNomadHouseholds(camp, count, sourceKind = 'migrant') {
       const added = Math.max(0, Math.floor(count));
       if (camp.cleared || !added) return 0;
       camp.households += added;
       camp.unsettledHouseholds += added;
+      if (sourceKind === 'captive') camp.seasonCaptivesIn = (camp.seasonCaptivesIn || 0) + added;
+      else camp.seasonMigrantsIn = (camp.seasonMigrantsIn || 0) + added;
       return added;
     }
 
-    settleNomadPopulation(camp, grainNeed, stock) {
+    settleNomadPopulation(camp, grainNeed, stock, ctx = {}) {
       const season = this.seasonCount;
       const hungry = stock.grain < grainNeed * 0.55;
-      camp.hungrySeasons = hungry ? camp.hungrySeasons + 1 : 0;
+      camp.hungrySeasons = hungry ? (camp.hungrySeasons || 0) + 1 : 0;
+      const profile = ctx.pastureInfo || this.getNomadPastureProfile(camp);
+      const carryingCap = Math.min(this.getNomadHouseholdCap(camp), Math.max(camp.households || 0, profile.carryingCap || this.getNomadHouseholdCap(camp)));
+      let naturalGrowth = 0;
+      let refugeesOut = camp.seasonRefugeesOut || 0;
+      const migrantsIn = camp.seasonMigrantsIn || 0;
+      const captivesIn = camp.seasonCaptivesIn || 0;
+      const battleLosses = camp.seasonBattleLosses || 0;
+
       if (camp.hungrySeasons >= 2 && camp.households >= 7 && (season + camp.anchor_id) % 2 === 0) {
-        this.releaseNomadRefugees(camp, Math.max(2, Math.min(10, Math.floor(camp.households * 0.022))), '营寨缺粮');
+        const lost = this.releaseNomadRefugees(camp, Math.max(2, Math.min(12, Math.floor(camp.households * 0.024))), '营寨缺粮');
+        refugeesOut += lost;
       }
-      if (stock.grain < grainNeed || this.totalDays < camp.suppressedUntilDay) return;
-      if (camp.unsettledHouseholds > 0) {
-        camp.unsettledHouseholds -= Math.min(camp.unsettledHouseholds, Math.max(1, Math.floor(camp.unsettledHouseholds / 3)));
+
+      const settledBefore = Math.max(0, (camp.households || 0) - (camp.unsettledHouseholds || 0));
+      if (stock.grain >= grainNeed && this.totalDays >= (camp.suppressedUntilDay || 0)) {
+        if (camp.unsettledHouseholds > 0) {
+          const settledNow = Math.min(camp.unsettledHouseholds, Math.max(1, Math.floor(camp.unsettledHouseholds * 0.25)));
+          camp.unsettledHouseholds -= settledNow;
+        }
+        if (stock.grain >= 1.15 * grainNeed && camp.households < profile.carryingCap) {
+          const rate = camp.strongTribe ? 0.018 : 0.014;
+          const maxStep = camp.tier >= 3 ? 28 : (camp.tier === 2 ? 10 : 3);
+          const grow = Math.max(1, Math.min(maxStep, Math.ceil(settledBefore * rate), profile.carryingCap - camp.households));
+          camp.households += grow;
+          naturalGrowth = grow;
+        }
+        const recruitCap = Math.floor(Math.max(0, camp.households - (camp.unsettledHouseholds || 0)) * 0.55);
+        if (camp.troops < recruitCap) {
+          const gap = recruitCap - camp.troops;
+          const recStep = Math.max(camp.tier >= 3 ? 14 : 6, Math.min(camp.strongTribe ? 36 : 24, Math.ceil(gap * 0.18)));
+          camp.troops = Math.min(recruitCap, camp.troops + recStep);
+        }
+        if (camp.tier < 3 && camp.households - (camp.unsettledHouseholds || 0) >= (camp.tier === 1 ? 105 : 525)
+            && camp.troops >= (camp.tier === 1 ? 46 : 275)) {
+          this.promoteNomadCamp(camp);
+        }
       }
-      if (stock.grain >= 1.2 * grainNeed && camp.households < this.getNomadHouseholdCap(camp)) {
-        camp.households += Math.min(camp.tier || 1, this.getNomadHouseholdCap(camp) - camp.households);
+
+      let hungryReason = '';
+      if (hungry) {
+        if (ctx.hasDisaster) hungryReason = '灾荒牧歉';
+        else if (this.seasonIndex === 3) hungryReason = '寒冬缺草';
+        else if (camp.households > profile.carryingCap) hungryReason = '超载过牧';
+        else hungryReason = '远征耗粮';
       }
-      const recruitCap = Math.floor((camp.households - camp.unsettledHouseholds) * 0.55);
-      if (camp.troops < recruitCap) camp.troops = Math.min(recruitCap, camp.troops + (camp.tier >= 3 ? 10 : 5));
-      if (camp.tier < 3 && camp.households - camp.unsettledHouseholds >= (camp.tier === 1 ? 105 : 525)
-          && camp.troops >= (camp.tier === 1 ? 46 : 275)) {
-        this.promoteNomadCamp(camp);
-      }
+      camp.lastSeasonReport = {
+        season,
+        grainProd: ctx.grainProd ?? this.getNomadSeasonalGrainProduction(camp).grainProd,
+        grainNeed,
+        netGrain: (ctx.grainProd ?? 0) - grainNeed,
+        seasonsOfFood: grainNeed > 0 ? Number(((stock.grain || 0) / grainNeed).toFixed(1)) : 0,
+        naturalGrowth,
+        migrantsIn,
+        captivesIn,
+        refugeesOut,
+        battleLosses,
+        hungryReason,
+      };
+      camp.seasonMigrantsIn = 0;
+      camp.seasonCaptivesIn = 0;
+      camp.seasonRefugeesOut = 0;
+      camp.seasonBattleLosses = 0;
     }
 
     releaseNomadRefugees(camp, count, reason, carryProvisions = false) {
@@ -15246,6 +15848,11 @@ window.HedongSim = (() => {
         aiSuzerainState: JSON.parse(JSON.stringify(this.aiSuzerainState || {})),
         pendingAiWarDispatches: JSON.parse(JSON.stringify(this.pendingAiWarDispatches || [])),
         vassalDisputes: JSON.parse(JSON.stringify(this.vassalDisputes)),
+        vassalLossLedger: JSON.parse(JSON.stringify(this.vassalLossLedger || {})),
+        expansionAlertLedger: JSON.parse(JSON.stringify(this.expansionAlertLedger || {})),
+        limitedCoalitionWars: JSON.parse(JSON.stringify(this.limitedCoalitionWars || [])),
+        limitedCoalitionSeq: this.limitedCoalitionSeq || 0,
+        npcRaidMemory: JSON.parse(JSON.stringify(this.npcRaidMemory || {})),
         cachedTroopCounts: this.cachedTroopCounts ? { ...this.cachedTroopCounts } : null,
         hegemonStatus: this.hegemonStatus ? { ...this.hegemonStatus } : null,
         hegemonState: JSON.parse(JSON.stringify(this.ensureHegemonState())),
@@ -15563,7 +16170,7 @@ window.HedongSim = (() => {
       this.pendingNpcRefugeeSpawns = Array.isArray(saved.pendingNpcRefugeeSpawns) ? JSON.parse(JSON.stringify(saved.pendingNpcRefugeeSpawns)) : [];
       this.pendingBanditRaids = Array.isArray(saved.pendingBanditRaids) ? JSON.parse(JSON.stringify(saved.pendingBanditRaids)) : [];
       this.pendingNomadRaids = Array.isArray(saved.pendingNomadRaids) ? JSON.parse(JSON.stringify(saved.pendingNomadRaids)) : [];
-      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0, ...saved.nomadCourt };
+      this.nomadCourt = { holderId: null, challengeUntilDay: 0, lastCallYear: 0, grandRaidLaunched: false, ...saved.nomadCourt };
       this.npcNomadThreats = saved.npcNomadThreats && typeof saved.npcNomadThreats === 'object'
         ? JSON.parse(JSON.stringify(saved.npcNomadThreats)) : {};
       this.nomadExpeditions = Array.isArray(saved.nomadExpeditions) ? JSON.parse(JSON.stringify(saved.nomadExpeditions)) : [];
@@ -15776,6 +16383,15 @@ window.HedongSim = (() => {
         : [];
       this.vassalDisputes = saved.vassalDisputes && typeof saved.vassalDisputes === 'object'
         ? JSON.parse(JSON.stringify(saved.vassalDisputes)) : {};
+      this.vassalLossLedger = saved.vassalLossLedger && typeof saved.vassalLossLedger === 'object'
+        ? JSON.parse(JSON.stringify(saved.vassalLossLedger)) : {};
+      this.expansionAlertLedger = saved.expansionAlertLedger && typeof saved.expansionAlertLedger === 'object'
+        ? JSON.parse(JSON.stringify(saved.expansionAlertLedger)) : {};
+      this.limitedCoalitionWars = Array.isArray(saved.limitedCoalitionWars)
+        ? JSON.parse(JSON.stringify(saved.limitedCoalitionWars)) : [];
+      this.limitedCoalitionSeq = Number(saved.limitedCoalitionSeq) || 0;
+      this.npcRaidMemory = saved.npcRaidMemory && typeof saved.npcRaidMemory === 'object'
+        ? JSON.parse(JSON.stringify(saved.npcRaidMemory)) : {};
       this.cachedTroopCounts = saved.cachedTroopCounts && typeof saved.cachedTroopCounts === 'object'
         ? { ...saved.cachedTroopCounts }
         : null;
