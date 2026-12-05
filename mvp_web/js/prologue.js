@@ -31,12 +31,16 @@
 
   let selectedRoute = 'farm';
   let selectedDiff = 'easy';
+  let selectedPlayMode = 'solo';
+  let selectedControlMode = 'api';
+  let setupPersonaCard = null;
   let frame = 0;
   let displayedAct = -1;
   let launched = false;
   let videoReturnMode = 'setup';
   let preGameSettingsAbort = null;
   let activeConfirmCleanup = null;
+  const AI_META_STORAGE_KEY = 'hedong_companion_api_v1';
 
   const clamp = (v) => Math.max(0, Math.min(1, v));
   const ease = (v) => { const t = clamp(v); return t * t * (3 - 2 * t); };
@@ -84,8 +88,12 @@
       { key: '2', label: '手动存档槽 二' },
       { key: '3', label: '手动存档槽 三' },
     ];
-    for (const mode of ['solo', 'companion', 'spectator']) {
-      const modeLabel = mode === 'solo' ? '单人沙盘' : (mode === 'spectator' ? 'AI 观战' : 'AI 陪玩');
+    for (const mode of ['solo', 'sandbox_companion', 'companion', 'spectator']) {
+      const modeLabel = mode === 'solo'
+        ? '单人沙盘'
+        : (mode === 'sandbox_companion'
+          ? 'AI 陪玩 · 沙盘'
+          : (mode === 'spectator' ? 'AI 观战' : '临晋之盟 · 固定剧本'));
       for (const slot of slotDefs) {
         const storageKey = saveKeyFor(mode, slot.key);
         try {
@@ -164,7 +172,8 @@
     const store = getStorage();
     const groups = [
       { mode: 'solo', label: '单人沙盘卷宗' },
-      { mode: 'companion', label: 'AI 陪玩 · 临晋之盟卷宗' },
+      { mode: 'sandbox_companion', label: 'AI 陪玩 · 沙盘卷宗' },
+      { mode: 'companion', label: '临晋之盟 · 固定剧本卷宗' },
       { mode: 'spectator', label: 'AI 观战 · 河东全图卷宗' },
     ];
     const slotDefs = [
@@ -293,7 +302,110 @@
     startMenuBgmIfReady();
   }
 
-  function showSetup() {
+  function loadSavedApiMeta() {
+    try {
+      const raw = getStorage()?.getItem?.(AI_META_STORAGE_KEY);
+      if (!raw) return;
+      const rec = JSON.parse(raw);
+      if (rec?.endpoint && el('setup-ai-endpoint')) el('setup-ai-endpoint').value = rec.endpoint;
+      if (rec?.model && el('setup-ai-model')) el('setup-ai-model').value = rec.model;
+      if (rec?.thinking && el('setup-ai-thinking')) el('setup-ai-thinking').value = rec.thinking;
+    } catch (_err) {}
+  }
+
+  function readSetupApiConfig() {
+    const endpoint = el('setup-ai-endpoint')?.value?.trim() || '';
+    const model = el('setup-ai-model')?.value?.trim() || '';
+    const key = el('setup-ai-key')?.value?.trim() || '';
+    const thinking = el('setup-ai-thinking')?.value || 'deepseek';
+    if (!endpoint || !model) return null;
+    return { endpoint, model, key, thinking };
+  }
+
+  function persistNonSecretApiMeta(cfg) {
+    if (!cfg) return;
+    try {
+      // 严禁把 API 密钥写入本地存储或存档，仅记住非敏感接口地址与模型名
+      getStorage()?.setItem?.(AI_META_STORAGE_KEY, JSON.stringify({
+        endpoint: cfg.endpoint,
+        model: cfg.model,
+        thinking: cfg.thinking,
+      }));
+    } catch (_err) {}
+  }
+
+  function populatePersonaEditor(card) {
+    if (!card) return;
+    if (el('setup-card-name')) el('setup-card-name').value = card.name || '';
+    if (el('setup-card-traits')) el('setup-card-traits').value = card.traits || '';
+    if (el('setup-card-speech')) el('setup-card-speech').value = card.speechStyle || '';
+    if (el('setup-card-priorities')) el('setup-card-priorities').value = card.priorities || '';
+    if (el('setup-card-taboos')) el('setup-card-taboos').value = card.taboos || '';
+    if (el('setup-card-summary')) el('setup-card-summary').value = card.summary || '';
+    if (el('setup-persona-card-editor')) el('setup-persona-card-editor').hidden = false;
+  }
+
+  function readPersonaEditor(confirmed = false) {
+    const name = el('setup-card-name')?.value?.trim() || '';
+    const prompt = el('setup-ai-persona-prompt')?.value?.trim() || '';
+    if (!name && !prompt) return null;
+    const normFn = window.HedongCompanion?.normalizePersonaCard;
+    const raw = {
+      prompt,
+      name: name || '河东客宗',
+      traits: el('setup-card-traits')?.value?.trim() || '',
+      speechStyle: el('setup-card-speech')?.value?.trim() || '',
+      priorities: el('setup-card-priorities')?.value?.trim() || '',
+      taboos: el('setup-card-taboos')?.value?.trim() || '',
+      summary: el('setup-card-summary')?.value?.trim() || prompt,
+      confirmed: Boolean(confirmed),
+      lockedAt: confirmed ? new Date().toISOString() : null,
+    };
+    return typeof normFn === 'function' ? normFn(raw) : raw;
+  }
+
+  function setSetupControlMode(controlMode = 'api') {
+    selectedControlMode = controlMode === 'bridge' ? 'bridge' : 'api';
+    const isBridge = selectedControlMode === 'bridge';
+    document.querySelectorAll?.('.setup-source-btn')?.forEach((b) => {
+      b.classList.toggle('active', b.dataset.controlMode === selectedControlMode);
+    });
+    if (el('setup-ai-api-col')) el('setup-ai-api-col').hidden = isBridge;
+    if (el('setup-ai-bridge-col')) el('setup-ai-bridge-col').hidden = !isBridge;
+    if (el('btn-setup-generate-persona')) el('btn-setup-generate-persona').hidden = isBridge;
+    if (isBridge && el('setup-persona-card-editor')) {
+      el('setup-persona-card-editor').hidden = false;
+      if (el('setup-ai-persona-status')) {
+        el('setup-ai-persona-status').textContent = '外部陪玩模式无需 API：可直接填写名号与人设并点击「确认并锁定角色卡」，或留空入局由外部陪玩自行发挥。';
+      }
+    }
+  }
+
+  function setSetupPlayMode(playMode = 'solo') {
+    selectedPlayMode = playMode === 'sandbox_companion' ? 'sandbox_companion' : 'solo';
+    const isAi = selectedPlayMode === 'sandbox_companion';
+    document.querySelectorAll?.('.setup-mode-btn')?.forEach((b) => {
+      b.classList.toggle('active', b.dataset.playMode === selectedPlayMode);
+    });
+    const aiSec = el('setup-ai-config-section');
+    if (aiSec) aiSec.hidden = !isAi;
+    const kicker = el('setup-topbar-kicker');
+    if (kicker) {
+      kicker.textContent = isAi
+        ? 'AI 沙盘陪玩 · 择立足路线、配模型接口或外部桥接与角色卡'
+        : '启卷定策 · 选择立足路线与离乡余资';
+    }
+    const enterBtn = el('enter-world');
+    if (enterBtn) {
+      enterBtn.textContent = isAi ? '入主河东 · 开启 AI 沙盘陪玩 ▸' : '入主河东 · 踏勘立社 ▸';
+    }
+    if (isAi) {
+      loadSavedApiMeta();
+      setSetupControlMode(selectedControlMode);
+    }
+  }
+
+  function showSetup(opts = {}) {
     stopPrologueVideo();
     if (titleShell) titleShell.hidden = true;
     if (exitScreen) exitScreen.hidden = true;
@@ -303,6 +415,7 @@
     if (reel) reel.hidden = true;
     if (transport) transport.hidden = true;
     if (setupPanel) setupPanel.hidden = false;
+    setSetupPlayMode(opts?.playMode || 'solo');
     startMenuBgmIfReady();
   }
 
@@ -552,7 +665,7 @@
     if (prologueShell) prologueShell.hidden = true;
     if (exitScreen) exitScreen.hidden = true;
     if (gameShell) gameShell.hidden = false;
-    const ctrl = window.HedongHUD.createGameController(route, difficulty, mode);
+    const ctrl = window.HedongHUD.createGameController(route, difficulty, mode, opts);
     ctrl.start();
     if (opts.loadSlotKey && typeof ctrl.loadSlot === 'function') {
       ctrl.loadSlot(opts.loadSlotKey);
@@ -614,14 +727,120 @@
 
   el('start-prologue')?.addEventListener('click', () => playPrologueVideo('setup'));
   el('skip-to-sandbox')?.addEventListener('click', () => enterSandbox('farm', 'easy'));
+  el('enter-sandbox-companion')?.addEventListener('click', () => {
+    getSharedAudio()?.unlock?.();
+    getSharedAudio()?.play?.('click');
+    showSetup({ playMode: 'sandbox_companion' });
+  });
   el('enter-spectator')?.addEventListener('click', () => enterSandbox('farm', 'easy', 'spectator'));
-  el('skip-prologue')?.addEventListener('click', showSetup);
+  el('skip-prologue')?.addEventListener('click', () => showSetup({ playMode: selectedPlayMode }));
   for (const id of ['enter-companion', 'setup-companion']) {
     el(id)?.addEventListener('click', () => enterSandbox('farm', selectedDiff, 'companion'));
   }
   for (const id of ['enter-ai-test', 'setup-ai-test']) {
     el(id)?.addEventListener('click', () => enterSandbox('farm', 'easy', 'test'));
   }
+  for (const btn of document.querySelectorAll?.('.setup-mode-btn') || []) {
+    btn.addEventListener('click', () => setSetupPlayMode(btn.dataset.playMode));
+  }
+  for (const btn of document.querySelectorAll?.('.setup-source-btn') || []) {
+    btn.addEventListener('click', () => setSetupControlMode(btn.dataset.controlMode));
+  }
+  el('setup-ai-model-select')?.addEventListener('change', (e) => {
+    const val = e.target?.value || '';
+    if (val && el('setup-ai-model')) el('setup-ai-model').value = val;
+  });
+  el('btn-setup-fetch-models')?.addEventListener('click', async () => {
+    const btn = el('btn-setup-fetch-models');
+    const statusEl = el('setup-ai-api-status');
+    const endpoint = el('setup-ai-endpoint')?.value?.trim() || '';
+    const key = el('setup-ai-key')?.value?.trim() || '';
+    const thinking = el('setup-ai-thinking')?.value || 'deepseek';
+    if (!endpoint) {
+      if (statusEl) statusEl.textContent = '请先填写模型接口地址（例如 http://127.0.0.1:11434/v1）。';
+      return;
+    }
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在测试连接并拉取模型列表…';
+    try {
+      const res = await window.HedongCompanionAgent.fetchModelList({ endpoint, key, thinking });
+      const selRow = el('setup-ai-model-select-row');
+      const sel = el('setup-ai-model-select');
+      const modelInput = el('setup-ai-model');
+      if (sel && selRow) {
+        sel.innerHTML = '';
+        for (const m of res.models) {
+          const opt = document.createElement('option');
+          opt.value = m;
+          opt.textContent = m;
+          sel.appendChild(opt);
+        }
+        selRow.hidden = res.models.length === 0;
+        if (res.models.length > 0 && modelInput) {
+          const cur = modelInput.value.trim();
+          if (!cur || !res.models.includes(cur)) {
+            modelInput.value = res.models[0];
+          }
+          sel.value = modelInput.value;
+        }
+      }
+      persistNonSecretApiMeta({ endpoint: res.chatUrl, model: modelInput?.value?.trim() || res.models[0] || '', thinking });
+      const proxyNote = res.viaProxy ? '（经桌面端同源转发防跨域）' : '';
+      if (statusEl) {
+        statusEl.textContent = res.models.length > 0
+          ? `连接成功${proxyNote}！获取到 ${res.models.length} 个模型，聊天接口：${res.chatUrl}`
+          : `连接成功${proxyNote}，但接口返回空模型列表，请手动填写模型名。`;
+      }
+    } catch (error) {
+      if (statusEl) statusEl.textContent = error.message || '连接失败，请检查地址与本地服务状态。';
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  el('btn-setup-edit-persona-manual')?.addEventListener('click', () => {
+    const editor = el('setup-persona-card-editor');
+    if (editor) editor.hidden = false;
+    if (!el('setup-card-name')?.value && el('setup-ai-persona-prompt')?.value?.trim()) {
+      if (el('setup-card-summary')) el('setup-card-summary').value = el('setup-ai-persona-prompt').value.trim();
+    }
+  });
+  el('btn-setup-generate-persona')?.addEventListener('click', async () => {
+    const statusEl = el('setup-ai-persona-status');
+    const genBtn = el('btn-setup-generate-persona');
+    const prompt = el('setup-ai-persona-prompt')?.value?.trim() || '';
+    const apiCfg = readSetupApiConfig();
+    if (!apiCfg) {
+      if (statusEl) statusEl.textContent = '请先填写完整的模型请求地址与模型名称，再生成角色卡（不会切换本地脚本）。';
+      return;
+    }
+    if (!prompt) {
+      if (statusEl) statusEl.textContent = '请先输入简短人设描述。';
+      return;
+    }
+    if (genBtn) genBtn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在请求外部模型生成角色卡…';
+    try {
+      persistNonSecretApiMeta(apiCfg);
+      const card = await window.HedongCompanionAgent.generatePersonaCard(prompt, apiCfg);
+      setupPersonaCard = card;
+      populatePersonaEditor(card);
+      if (statusEl) statusEl.textContent = `已生成角色卡预览【${card.name}】，可直接编辑后点击「确认并锁定角色卡」。`;
+    } catch (error) {
+      if (statusEl) statusEl.textContent = `${error.message || '生成失败'}（可调整配置后重试）`;
+    } finally {
+      if (genBtn) genBtn.disabled = false;
+    }
+  });
+  el('btn-setup-confirm-persona')?.addEventListener('click', () => {
+    const card = readPersonaEditor(true);
+    const statusEl = el('setup-ai-persona-status');
+    if (!card) {
+      if (statusEl) statusEl.textContent = '请先填写势力/人物名号或简短人设后再确认。';
+      return;
+    }
+    setupPersonaCard = card;
+    if (statusEl) statusEl.textContent = `角色卡【${card.name}】已确认并锁定，入局后聊天与行动将共用此角色卡。`;
+  });
 
   playBtn?.addEventListener('click', () => {
     if (!video) return;
@@ -672,9 +891,38 @@
     });
   }
 
-  el('enter-world')?.addEventListener('click', () => enterSandbox(selectedRoute, selectedDiff));
+  el('enter-world')?.addEventListener('click', () => {
+    if (selectedPlayMode === 'sandbox_companion') {
+      let apiConfig = null;
+      if (selectedControlMode !== 'bridge') {
+        apiConfig = readSetupApiConfig();
+        if (apiConfig) {
+          try {
+            window.HedongCompanionAgent?.validateApiSettings?.(apiConfig);
+            persistNonSecretApiMeta(apiConfig);
+          } catch (err) {
+            if (el('setup-ai-persona-status')) el('setup-ai-persona-status').textContent = err.message;
+            return;
+          }
+        }
+      }
+      const editorVisible = el('setup-persona-card-editor') && !el('setup-persona-card-editor').hidden;
+      const personaCard = setupPersonaCard?.confirmed
+        ? setupPersonaCard
+        : (editorVisible ? readPersonaEditor(true) : (setupPersonaCard ? { ...setupPersonaCard, confirmed: true } : null));
+      enterSandbox(selectedRoute, selectedDiff, 'sandbox_companion', {
+        apiConfig,
+        personaCard,
+        controlMode: selectedControlMode,
+      });
+      return;
+    }
+    enterSandbox(selectedRoute, selectedDiff, 'solo');
+  });
 
   document.addEventListener?.('keydown', (e) => {
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (setupPanel && !setupPanel.hidden && (e.key === '1' || e.key === '2')) {
       selectedRoute = e.key === '1' ? 'farm' : 'bandit';
       document.querySelectorAll('.route-card').forEach((b) => b.classList.toggle('active', b.dataset.route === selectedRoute));

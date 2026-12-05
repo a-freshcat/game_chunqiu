@@ -303,9 +303,16 @@ window.HedongEvents = (() => {
           case 'recent_tech_steal':
             if (v && (this.sim.totalDays - (this.sim.flags.recentTechStealDay || -999) > 45)) return false;
             break;
-          case 'has_silent_annex':
-            if (v && !this.sim.flags.hasSilentAnnex) return false;
+          case 'has_silent_annex': {
+            const jieyiCap = this.sim.settlementById.get('cap_jieyi');
+            const jieyiAlive = Boolean(jieyiCap && !jieyiCap.is_reserved_slot && jieyiCap.owner === 'jieyi' && this.sim.diplomacy.jieyi !== 'hostile');
+            const hasRealIntercept = Boolean(
+              this.sim.flags.silentAnnexJieyi
+              || this.sim.settlements.some((s) => s.scoutIntercepted && !s.scoutReportedToTown && (s.protectorId === 'cap_jieyi' || s.orig_protectorId === 'cap_jieyi'))
+            );
+            if (v && (!this.sim.flags.hasSilentAnnex || !hasRealIntercept || !jieyiAlive)) return false;
             break;
+          }
           case 'recent_unjustified_war':
             if (v && (this.sim.totalDays - (this.sim.flags.recentUnjustifiedWarDay || -999) > 120)) return false;
             break;

@@ -54,6 +54,11 @@ const groups = {
     check('refugee_bandit_evolution_v012', 'refugee-settlement', 'camp-lifecycle'),
   ],
   'migration-long': [check('refugee_bandit_evolution_v012', 'long-run')],
+  companion: [
+    check('ai_companion'), check('sandbox_companion'), check('external_bridge'),
+    check('dev3_bridge_scout_road'), check('real_trade_and_seat_caravan'),
+  ],
+  'companion-browser': [{ ...check('sandbox_companion_e2e'), serial: true }],
   territory: [check('territory_rings_v98'), check('settlement_capacity')],
   browser: [browser],
   desktop: [desktop],

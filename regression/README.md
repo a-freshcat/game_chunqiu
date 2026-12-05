@@ -13,6 +13,8 @@
 | `node test-regression.js migration` | 运行流民结匪、救济、营寨生命周期和定居短场景。 |
 | `node test-regression.js migration-long` | 运行多种子的 12 年观战和沙盘遥测。 |
 | `node test-regression.js browser desktop performance` | 依次验证真实浏览器按键、桌面自检及跨重启存档、洪峰性能。 |
+| `node test-regression.js companion` | 陪玩固定剧本、沙盘、外部桥接、侦察和工程、真实库存交易。 |
+| `node test-regression.js companion-browser` | 单独跑沙盘陪玩的真实浏览器端到端。 |
 | `node test-regression.js territory` | 领地圈层及 300 上限：在途占位、存读档、立村和腾位。 |
 | `node test-regression.js full` | 发版全验。运行根目录 `verify_*.js` 与 `verify_*.cjs`，包括历史战役、长局、浏览器及桌面。 |
 
@@ -24,4 +26,4 @@
 
 新增脚本沿用 `verify_*.js` 或 `verify_*.cjs` 命名即可进入完整回归。修改已有规则时，优先在 `regression/catalog.js` 标注的功能组内增加用例。合并测试时保留独有断言，并同步修改功能组。七日落草及中途读档由 `verify_v90_roaming_bandits.js` 保留，救济复位、洪水停计和撤营各走原有独立场景。征兵及巡防人数曲线由 `verify_levy_pool_v98.js` 统一检查。洪峰性能应在机器空闲时单独观察数值，沿用现有 80 毫秒门槛。
 
-旧 150 上限脚本保留在 `regression/archive/` 供追溯，不从当前项目直接执行；现行边界用例请用 territory。
+旧 150 上限脚本保留在 `regression/archive/` 供追溯，不从当前项目直接执行；现行边界用例请用 `territory`。
