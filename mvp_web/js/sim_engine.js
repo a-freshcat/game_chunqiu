@@ -1893,12 +1893,98 @@ window.HedongSim = (() => {
       return ps?.anchor_id ?? null;
     }
 
+    getOutpostLevelSpec(level = 1) {
+      const lv = Math.max(1, Math.min(3, Math.round(Number(level) || 1)));
+      const specs = {
+        1: { level: 1, name: '烽燧木哨', maxGarrison: 40, alertRadius: 3, patrolRadius: 12, minMainTier: 4, upgradeCost: null },
+        2: { level: 2, name: '夯土戍堡', maxGarrison: 90, alertRadius: 4, patrolRadius: 16, minMainTier: 4, upgradeCost: { wood: 80, wealth: 60, copper: 10 } },
+        3: { level: 3, name: '边关重镇', maxGarrison: 160, alertRadius: 5, patrolRadius: 20, minMainTier: 5, upgradeCost: { wood: 140, wealth: 120, copper: 25 } },
+      };
+      return specs[lv];
+    }
+
+    _normalizeOutpostRecord(op) {
+      if (!op || typeof op !== 'object') return op;
+      const lv = Math.max(1, Math.min(3, Math.round(Number(op.level) || 1)));
+      op.level = lv;
+      const spec = this.getOutpostLevelSpec(lv);
+      if (op.owner === 'player') {
+        op.maxGarrison = Math.max(Number(op.maxGarrison) || 0, spec.maxGarrison);
+        op.alertRadius = Math.max(Number(op.alertRadius) || 0, spec.alertRadius);
+        op.patrolRadius = Math.max(Number(op.patrolRadius) || 0, spec.patrolRadius);
+      } else {
+        op.maxGarrison = Math.max(24, Number(op.maxGarrison) || 24);
+        op.alertRadius = Math.max(3, Number(op.alertRadius) || 3);
+        op.patrolRadius = Math.max(12, Number(op.patrolRadius) || 12);
+      }
+      return op;
+    }
+
+    getMaxPlayerOutposts() {
+      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+      if (!ps) return 0;
+      const effTier = this.getEffectiveDisplayTier(ps);
+      if (effTier < 4) return 0;
+      if (effTier >= 6) return 4;
+      if (effTier >= 5) return 3;
+      return 2;
+    }
+
+    getOutpostBuildSources() {
+      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+      if (!ps || ps.is_reserved_slot) return [];
+      const sources = [{
+        id: ps.id,
+        name: ps.name,
+        anchorId: ps.anchor_id,
+        kind: 'main',
+        kindLabel: '主邑',
+        minDist: 3,
+        maxRange: Math.max(16, this.getPatrolRadiusForSettlement(ps)),
+      }];
+      for (const s of this.settlements || []) {
+        if (!s || s.is_reserved_slot || s.id === ps.id || !s.anchor_id) continue;
+        if (this.isDirectPlayerSubject?.(s)) {
+          sources.push({
+            id: s.id,
+            name: s.name,
+            anchorId: s.anchor_id,
+            kind: 'vassal',
+            kindLabel: s.isKinBranch ? '宗亲分邑' : '附庸',
+            minDist: 2,
+            maxRange: 12,
+          });
+        } else if (this.getNpcAlliance?.(s.id) && !this.isSettlementHostile?.(s)) {
+          sources.push({
+            id: s.id,
+            name: s.name,
+            anchorId: s.anchor_id,
+            kind: 'ally',
+            kindLabel: '盟友',
+            minDist: 2,
+            maxRange: 10,
+          });
+        }
+      }
+      return sources;
+    }
+
+    getPatrolBaseRadius() {
+      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+      if (this.patrolBaseOutpostId) {
+        const op = this.getPlayerOutposts().find((o) => o.id === this.patrolBaseOutpostId);
+        if (op) return op.patrolRadius || this.getOutpostLevelSpec(op.level || 1).patrolRadius;
+      }
+      return ps ? this.getPatrolRadiusForSettlement(ps) : 14;
+    }
+
     canBuildOutpost(tileId) {
       const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
       if (this.phase !== 'playing' || !ps) return { ok: false, msg: '须先立邑定居。' };
       const effTier = this.getEffectiveDisplayTier(ps);
       if (effTier < 4) return { ok: false, msg: `须主邑升至 T4（邑）方可设立边防前哨（当前 T${effTier}）。` };
-      if (this.getPlayerOutposts().length >= 2) return { ok: false, msg: '最多同时设立 2 座边防前哨。' };
+      const cap = this.getMaxPlayerOutposts();
+      if (this.getPlayerOutposts().length >= cap) return { ok: false, msg: `当前主邑（T${effTier}）最多同时设立 ${cap} 座边防前哨（T5 可建 3 座，T6 可建 4 座）。` };
       if ((this.resources?.wood || 0) < 40 || (this.resources?.wealth || 0) < 30) {
         return { ok: false, msg: '修建边防前哨需 40 木石 + 30 财货。' };
       }
@@ -1913,13 +1999,22 @@ window.HedongSim = (() => {
       if (this.getFrontierOutpostAtTile(tileId)) {
         return { ok: false, msg: '此处已有边防前哨。' };
       }
-      const maxRange = Math.max(16, this.getPatrolRadiusForSettlement(ps));
-      const dMap = this.bfsGraphDist([ps.anchor_id], false, maxRange);
-      const dist = dMap.get(tileId);
-      if (dist === undefined || dist < 3) {
-        return { ok: false, msg: `前哨须建在距主邑 3–${maxRange} 格的可达边境地块上。` };
+      const sources = this.getOutpostBuildSources();
+      let bestSource = null;
+      let bestDist = Infinity;
+      for (const src of sources) {
+        const dMap = this.bfsGraphDist([src.anchorId], false, src.maxRange);
+        const d = dMap.get(tileId);
+        if (d !== undefined && d >= src.minDist && d <= src.maxRange && d < bestDist) {
+          bestDist = d;
+          bestSource = src;
+        }
       }
-      return { ok: true, dist, prov: p, msg: '' };
+      if (!bestSource) {
+        const mainRange = sources[0]?.maxRange || 16;
+        return { ok: false, msg: `前哨须建在主邑（3–${mainRange}格）、我方附庸（2–12格）或正式盟友（2–10格）的可达边境地块上。` };
+      }
+      return { ok: true, dist: bestDist, source: bestSource, prov: p, msg: '' };
     }
 
     buildOutpost(tileId, customName = null) {
@@ -1927,6 +2022,7 @@ window.HedongSim = (() => {
       if (!chk.ok) return chk;
       const ps = this.settlementById.get(this.playerSettlementId);
       const p = chk.prov;
+      const lv1 = this.getOutpostLevelSpec(1);
       this.resources.wood = Number(((this.resources.wood || 0) - 40).toFixed(1));
       this.resources.wealth = Number(((this.resources.wealth || 0) - 30).toFixed(1));
       const idx = this.getPlayerOutposts().length + 1;
@@ -1940,16 +2036,60 @@ window.HedongSim = (() => {
         anchor_id: p.id,
         pos_200: [...(p.centroid_200 || [100, 75])],
         pos_px: p.centroid_px ? [...p.centroid_px] : [(p.centroid_200?.[0] || 100) * 16, (p.centroid_200?.[1] || 75) * 16],
+        level: 1,
         garrisonMen: 0,
-        maxGarrison: 30,
-        alertRadius: 3,
-        patrolRadius: 12,
+        maxGarrison: lv1.maxGarrison,
+        alertRadius: lv1.alertRadius,
+        patrolRadius: lv1.patrolRadius,
+        supportOriginName: chk.source?.name || ps.name,
+        supportOriginKind: chk.source?.kind || 'main',
         builtDay: this.totalDays || 1,
       };
       this.frontierOutposts.push(outpost);
-      this.revealAroundProvs([p.id], 3, true);
-      this.pushEvent(`【边防前哨落成】耗 40 木石、30 财于【${basePlace}】筑成「${outpost.name}」，可屯兵拉军、前置巡逻或设作商队总部！`);
-      return { ok: true, outpost, msg: `已筑成「${outpost.name}」。` };
+      this.revealAroundProvs([p.id], lv1.alertRadius, true);
+      const viaText = chk.source && chk.source.kind !== 'main'
+        ? `（依托${chk.source.kindLabel}【${chk.source.name}】边防辐射）`
+        : '';
+      this.pushEvent(`【边防前哨落成】耗 40 木石、30 财于【${basePlace}】筑成 Lv.1 ${lv1.name}「${outpost.name}」${viaText}，驻军上限 ${lv1.maxGarrison}，可升级至 Lv.3 边关重镇！`);
+      return { ok: true, outpost, source: chk.source, msg: `已筑成「${outpost.name}」${viaText}。` };
+    }
+
+    canUpgradeOutpost(outpostId) {
+      const op = this.getPlayerOutposts().find((o) => o.id === outpostId);
+      if (!op) return { ok: false, msg: '未找到指定我方前哨。' };
+      this._normalizeOutpostRecord(op);
+      if ((op.level || 1) >= 3) return { ok: false, maxed: true, msg: '该前哨已臻 Lv.3 边关重镇，无需再升。' };
+      const nextSpec = this.getOutpostLevelSpec((op.level || 1) + 1);
+      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
+      const effTier = ps ? this.getEffectiveDisplayTier(ps) : 1;
+      if (effTier < nextSpec.minMainTier) {
+        return { ok: false, nextSpec, msg: `升至 Lv.${nextSpec.level} ${nextSpec.name} 须主邑达 T${nextSpec.minMainTier}（当前 T${effTier}）。` };
+      }
+      const c = nextSpec.upgradeCost;
+      if ((this.resources?.wood || 0) < c.wood || (this.resources?.wealth || 0) < c.wealth || (this.resources?.copper || 0) < c.copper) {
+        return { ok: false, nextSpec, msg: `资源不足（需 ${c.wood} 木石、${c.wealth} 财货、${c.copper} 铜铁）。` };
+      }
+      return { ok: true, outpost: op, nextSpec, msg: '' };
+    }
+
+    upgradeOutpost(outpostId) {
+      const chk = this.canUpgradeOutpost(outpostId);
+      if (!chk.ok) return chk;
+      const { outpost: op, nextSpec } = chk;
+      const c = nextSpec.upgradeCost;
+      this.resources.wood = Number(((this.resources.wood || 0) - c.wood).toFixed(1));
+      this.resources.wealth = Number(((this.resources.wealth || 0) - c.wealth).toFixed(1));
+      this.resources.copper = Number(((this.resources.copper || 0) - c.copper).toFixed(1));
+      op.level = nextSpec.level;
+      op.maxGarrison = nextSpec.maxGarrison;
+      op.alertRadius = nextSpec.alertRadius;
+      op.patrolRadius = nextSpec.patrolRadius;
+      this.revealAroundProvs([op.anchor_id], op.alertRadius, true);
+      if (this.patrolBaseOutpostId === op.id) {
+        this._actorsMgr?.applyPlayerCustomPatrolRoute?.();
+      }
+      this.pushEvent(`【前哨扩建升阶】「${op.name}」升格为 Lv.${op.level} ${nextSpec.name}！驻军上限提至 ${op.maxGarrison}，协防 ${op.alertRadius} 格，巡防半径 ${op.patrolRadius} 格。`);
+      return { ok: true, outpost: op, nextSpec, msg: `已升格为 Lv.${op.level} ${nextSpec.name}。` };
     }
 
     assignOutpostGarrison(outpostId, delta) {
@@ -2008,7 +2148,7 @@ window.HedongSim = (() => {
       const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
       if (!ps) return { ok: false, msg: '尚未立邑。' };
       const baseAnchor = this.getPatrolBaseAnchorId() || ps.anchor_id;
-      const radius = this.patrolBaseOutpostId ? 12 : this.getPatrolRadiusForSettlement(ps);
+      const radius = this.getPatrolBaseRadius();
       const zone = this.bfsGraphDist([baseAnchor], false, radius);
       const valid = [];
       for (const rawId of tileIds || []) {
@@ -2030,7 +2170,7 @@ window.HedongSim = (() => {
       const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
       if (!ps) return { ok: false, msg: '尚未立邑。' };
       const baseAnchor = this.getPatrolBaseAnchorId() || ps.anchor_id;
-      const radius = this.patrolBaseOutpostId ? 12 : this.getPatrolRadiusForSettlement(ps);
+      const radius = this.getPatrolBaseRadius();
       const zone = this.bfsGraphDist([baseAnchor], false, radius);
       const tid = Number(tileId);
       const p = this.provById.get(tid);
@@ -3316,24 +3456,56 @@ window.HedongSim = (() => {
 
       const extraVision = this.flags?.scoutVisionBonus || 0;
       const reconSpec = this.getPlayerReconSpec();
+      const alliedSettlementIds = new Set();
+      const alliedFactions = new Set();
       for (const s of this.settlements) {
-        if (!s.is_reserved_slot && s.owner === 'player') {
-          this.revealAroundProvs(s.tiles, 3, false);
+        if (s.is_reserved_slot) continue;
+        const isOwn = s.owner === 'player' || Boolean(this.isDirectPlayerSubject?.(s));
+        const isAlly = !isOwn && Boolean(this.getNpcAlliance?.(s.id));
+        if (isAlly) {
+          alliedSettlementIds.add(s.id);
+          if (s.owner && s.owner !== 'neutral') alliedFactions.add(s.owner);
+          if (this.companionSeat?.settlementId && s.id === this.companionSeat.settlementId) {
+            alliedFactions.add('companion');
+            alliedFactions.add('ally');
+          }
+        }
+        if (isOwn || isAlly) {
+          this.revealAroundProvs(s.tiles && s.tiles.length ? s.tiles : [s.anchor_id], 3, false);
+        }
+      }
+      for (const op of this.frontierOutposts || []) {
+        if (!op || !op.anchor_id) continue;
+        if (op.owner === 'player' || alliedSettlementIds.has(op.homeSettlementId) || alliedFactions.has(op.owner)) {
+          this.revealAroundProvs([op.anchor_id], op.alertRadius || 3, false);
         }
       }
       for (const a of actors || []) {
-        if (a.faction !== 'player') continue;
-        let r = 2;
-        let permanent = a.role === 'player_scout';
-        if (a.role === 'player_scout') {
-          r = reconSpec.vision + extraVision;
-        } else if (a.role === 'hunter_scout') {
-          r = 3 + extraVision;
-        } else if (a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') {
-          r = 4 + extraVision;
-          permanent = true;
+        if ((a.hp ?? 1) <= 0 || !a.provId) continue;
+        if (a.faction === 'player') {
+          let r = 2;
+          let permanent = a.role === 'player_scout';
+          if (a.role === 'player_scout') {
+            r = reconSpec.vision + extraVision;
+          } else if (a.role === 'hunter_scout') {
+            r = 3 + extraVision;
+          } else if (a.isPatrolGuard && (a.patrolMode || 'patrol') !== 'campaign') {
+            r = 4 + extraVision;
+            permanent = true;
+          }
+          this.revealAroundProvs([a.provId], r, permanent);
+          continue;
         }
-        this.revealAroundProvs([a.provId], r, permanent);
+        const isAlliedUnit = Boolean(
+          a.alliedDeployment
+          || alliedFactions.has(a.faction)
+          || (a.sourceSettlementId && alliedSettlementIds.has(a.sourceSettlementId))
+          || (a.homeSettlementId && alliedSettlementIds.has(a.homeSettlementId))
+        );
+        if (isAlliedUnit) {
+          const r = a.role === 'companion_scout' ? 3 : 2;
+          this.revealAroundProvs([a.provId], r, false);
+        }
       }
       if (extraProvId) {
         this.revealAroundProvs([extraProvId], 2, false);
@@ -13900,6 +14072,24 @@ window.HedongSim = (() => {
       return { prefix: '部落 · ', label: '戎狄部落（氏族营地）', defText: '联车护营（中等防务 · 可重金雇佣）', troops: nc.troops || 58 };
     }
 
+    releaseClearedNomadCampTile(camp) {
+      if (!camp || !camp.anchor_id) return false;
+      const tile = this.provById.get(camp.anchor_id);
+      if (!tile) return false;
+      const hasOtherActive = (this.nomadCamps || []).some((other) => (
+        other && other !== camp && !other.cleared && other.anchor_id === camp.anchor_id
+      ));
+      if (hasOtherActive) return false;
+      if (tile.kind === 'tribe' || tile.owner === 'di_tribes' || (camp.owner && tile.owner === camp.owner)) {
+        tile.kind = (tile.orig_kind && tile.orig_kind !== 'tribe') ? tile.orig_kind : 'wild_tile';
+        if (!tile.settlement_id) tile.owner = 'unclaimed';
+        if (camp.pastureName || tile.orig_name) tile.name = camp.pastureName || tile.orig_name;
+        this.dirtyTerritory = true;
+        return true;
+      }
+      return false;
+    }
+
     _stepNomadsSeason() {
       const busyAnchors = new Set(this.settlements.filter((s) => !s.is_reserved_slot).flatMap((s) => s.tiles));
       for (const nc of this.nomadCamps) {
@@ -15460,7 +15650,7 @@ window.HedongSim = (() => {
       this.reformCooldown = saved.reformCooldown || 0;
       this.casualtyFifths = Math.max(0, Math.round(Number(saved.casualtyFifths) || 0));
       if (Array.isArray(saved.frontierOutposts) && (saved.outpostsInitialized || saved.frontierOutposts.length > 0)) {
-        this.frontierOutposts = JSON.parse(JSON.stringify(saved.frontierOutposts));
+        this.frontierOutposts = JSON.parse(JSON.stringify(saved.frontierOutposts)).map((op) => this._normalizeOutpostRecord(op));
         this.outpostsInitialized = true;
       } else {
         this._initFrontierOutposts();
@@ -15895,6 +16085,8 @@ window.HedongSim = (() => {
             np.kind = 'tribe';
             np.owner = 'di_tribes';
             np.name = nc.name;
+          } else {
+            this.releaseClearedNomadCampTile(nc);
           }
         }
         nc.raidCooldownUntilDay = Number(nc.raidCooldownUntilDay) || 0;

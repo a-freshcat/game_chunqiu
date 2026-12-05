@@ -668,7 +668,7 @@ window.HedongRenderer = (() => {
               col = RELATION_TERRITORY_RGBA[rel] || RELATION_TERRITORY_RGBA.neutral;
               bCol = RELATION_BORDER_RGB[rel] || RELATION_BORDER_RGB.neutral;
             }
-          } else if (p.kind === 'tribe') {
+          } else if (p.kind === 'tribe' && (this.sim.nomadCamps || []).some((nc) => !nc.cleared && nc.anchor_id === p.id)) {
             regionGroup[p.id] = 9000;
             col = [188, 52, 42, 42];
             bCol = RELATION_BORDER_RGB.tribe;
@@ -1842,7 +1842,8 @@ window.HedongRenderer = (() => {
     _outpostMarker(op) {
       const pos = this._outpostMapPosition(op);
       if (!pos) return null;
-      const tag = op.name + '（' + (op.garrisonMen || 0) + '戍）';
+      const lv = Math.max(1, Math.min(3, Math.round(op.level || 1)));
+      const tag = 'Lv.' + lv + ' ' + op.name + '（' + (op.garrisonMen || 0) + '/' + (op.maxGarrison || 40) + '）';
       const ctx = this.ctx;
       ctx.save();
       ctx.font = '600 11px "Noto Serif SC", serif';
@@ -1874,14 +1875,16 @@ window.HedongRenderer = (() => {
         const marker = this._outpostMarker(op);
         if (!marker || !center) continue;
         const { x, y, tag, width } = marker;
+        const lv = Math.max(1, Math.min(3, Math.round(op.level || 1)));
+        const alertPx = Math.max(42, (op.alertRadius || 3) * 17.5);
         const color = op.owner === 'player' ? '#82bb8b' : '#c99a55';
         ctx.save();
         ctx.globalAlpha = pulse;
         ctx.strokeStyle = color;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = lv >= 3 ? 1.6 : (lv >= 2 ? 1.4 : 1.2);
         ctx.setLineDash([5, 5]);
         ctx.beginPath();
-        ctx.arc(center[0], center[1], 52, 0, Math.PI * 2);
+        ctx.arc(center[0], center[1], alertPx, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
 
@@ -1889,7 +1892,7 @@ window.HedongRenderer = (() => {
         ctx.translate(x, y);
         ctx.fillStyle = 'rgba(31, 26, 18, 0.43)';
         ctx.beginPath();
-        ctx.ellipse(2, 6, 22, 7, 0, 0, Math.PI * 2);
+        ctx.ellipse(2, 6, lv >= 3 ? 27 : (lv >= 2 ? 25 : 22), lv >= 2 ? 8.5 : 7, 0, 0, Math.PI * 2);
         ctx.fill();
         const face = (points, fill) => {
           ctx.beginPath();
@@ -1903,14 +1906,28 @@ window.HedongRenderer = (() => {
         ctx.strokeStyle = '#36291c';
         ctx.lineWidth = 1.15;
         ctx.lineJoin = 'round';
-        face([[-20, 0], [-9, -7], [20, -4], [10, 6]], '#a59166');
-        face([[-20, -5], [-9, -11], [20, -8], [10, 0], [-20, -2]], '#c5ae7d');
-        face([[-20, -5], [10, 0], [10, 8], [-20, 3]], '#998158');
-        face([[10, 0], [20, -8], [20, 0], [10, 8]], '#776143');
-        face([[-7, -17], [6, -16], [6, -3], [-7, -5]], '#755237');
-        face([[6, -16], [13, -21], [13, -8], [6, -3]], '#53402b');
-        face([[-10, -16], [-4, -24], [8, -23], [9, -14]], '#79513a');
-        face([[-4, -24], [4, -28], [16, -21], [9, -14], [8, -23]], '#a77552');
+        if (lv >= 2) {
+          // Lv.2+ 夯土石基外郭
+          face([[-24, 1], [-11, -8], [24, -5], [12, 8]], '#8f846b');
+          face([[-24, -5], [-11, -12], [24, -9], [12, 1], [-24, -2]], '#b8a98a');
+          face([[-24, -5], [12, 1], [12, 9], [-24, 3]], '#85775d');
+          face([[12, 1], [24, -9], [24, -1], [12, 9]], '#655844');
+        } else {
+          face([[-20, 0], [-9, -7], [20, -4], [10, 6]], '#a59166');
+          face([[-20, -5], [-9, -11], [20, -8], [10, 0], [-20, -2]], '#c5ae7d');
+          face([[-20, -5], [10, 0], [10, 8], [-20, 3]], '#998158');
+          face([[10, 0], [20, -8], [20, 0], [10, 8]], '#776143');
+        }
+        face([[-7, -17], [6, -16], [6, -3], [-7, -5]], lv >= 3 ? '#6d5c46' : '#755237');
+        face([[6, -16], [13, -21], [13, -8], [6, -3]], lv >= 3 ? '#4c3f2f' : '#53402b');
+        face([[-10, -16], [-4, -24], [8, -23], [9, -14]], lv >= 3 ? '#5e6b73' : '#79513a');
+        face([[-4, -24], [4, -28], [16, -21], [9, -14], [8, -23]], lv >= 3 ? '#83939c' : '#a77552');
+        if (lv >= 3) {
+          // Lv.3 边关重镇二层高阙
+          face([[-6, -28], [5, -27], [5, -21], [-6, -22]], '#75634b');
+          face([[5, -27], [10, -30], [10, -24], [5, -21]], '#544533');
+          face([[-9, -28], [-2, -35], [7, -34], [12, -29], [5, -27]], '#90a0a8');
+        }
         ctx.strokeStyle = '#ccae7d';
         ctx.beginPath();
         ctx.moveTo(-6, -14);
@@ -1924,10 +1941,17 @@ window.HedongRenderer = (() => {
         ctx.strokeStyle = '#e3d0a3';
         ctx.beginPath();
         ctx.moveTo(12, -15);
-        ctx.lineTo(12, -31);
+        ctx.lineTo(12, lv >= 3 ? -34 : -31);
+        if (lv >= 3) {
+          ctx.moveTo(-13, -12);
+          ctx.lineTo(-13, -27);
+        }
         ctx.stroke();
         ctx.fillStyle = color;
-        ctx.fillRect(12, -31, 9, 4);
+        ctx.fillRect(12, lv >= 3 ? -34 : -31, 9, 4);
+        if (lv >= 3) {
+          ctx.fillRect(-21, -27, 8, 4);
+        }
 
         ctx.fillStyle = 'rgba(38, 31, 21, 0.91)';
         ctx.fillRect(-width / 2, -49, width, 16);

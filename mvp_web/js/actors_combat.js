@@ -1670,7 +1670,9 @@ window.HedongActors = (() => {
       if (this._patrolRouteCache) this._patrolRouteCache.clear();
       const ps = this.sim.playerSettlementId ? this.sim.settlementById.get(this.sim.playerSettlementId) : null;
       if (!ps) return false;
-      const radius = this.sim.patrolBaseOutpostId ? 12 : this.sim.getPatrolRadiusForSettlement(ps);
+      const radius = typeof this.sim.getPatrolBaseRadius === 'function'
+        ? this.sim.getPatrolBaseRadius()
+        : (this.sim.patrolBaseOutpostId ? 12 : this.sim.getPatrolRadiusForSettlement(ps));
       const targets = this._buildRoadPatrolTargets(ps, 'player', radius, false);
       const guards = this.actors.filter((a) => a.isPatrolGuard && (a.hp ?? 0) > 0);
       for (const g of guards) {
@@ -1754,7 +1756,7 @@ window.HedongActors = (() => {
         const home = this.sim.settlementById.get(op.homeSettlementId);
         if (!home || home.owner !== op.owner || this.sim.getProtectionSponsorKey(home) !== protector.key) continue;
         if (this.getCombatAtProv(op.anchor_id)?.enemy.outpostId === op.id) continue;
-        const path = this._outpostReliefRoute(op.anchor_id, site.anchor_id);
+        const path = this._outpostReliefRoute(op.anchor_id, site.anchor_id, op.alertRadius || 3);
         if (!path) continue;
         const days = this._estimateActorEtaDays({ provId: op.anchor_id, path, unitKey: 'unit_inf_bronze' });
         routes.push({ op, home, path, days });
@@ -1855,7 +1857,7 @@ window.HedongActors = (() => {
           return;
         }
         if (!unit.path.length && unit.provId !== site.anchor_id) {
-          unit.path = this._outpostReliefRoute(unit.provId, site.anchor_id) || [];
+          unit.path = this._outpostReliefRoute(unit.provId, site.anchor_id, op.alertRadius || 3) || [];
           if (!unit.path.length) this._returnOutpostRelief(unit);
         }
         return;
@@ -2999,8 +3001,11 @@ window.HedongActors = (() => {
         if (!affected) continue;
         const destination = actor.path.at(-1);
         const caravan = ['player_caravan', 'seat_caravan'].includes(actor.role);
+        const reliefOp = actor.role === 'outpost_relief'
+          ? (this.sim.frontierOutposts || []).find((p) => p.id === actor.reliefOutpostId)
+          : null;
         const route = actor.role === 'outpost_relief' && !actor.returningOutpost
-          ? this._outpostReliefRoute(actor.provId, destination) || []
+          ? this._outpostReliefRoute(actor.provId, destination, reliefOp?.alertRadius || 3) || []
           : this.findPathAStar(actor.provId, destination, this._actorHasChariot(actor), { isCaravan: caravan });
         if (route[0] !== actor.path[0]) actor.stepProgress = 0;
         actor.path = route;
@@ -8699,13 +8704,7 @@ window.HedongActors = (() => {
       } else {
         sim.releaseNomadRefugees(camp, camp.households, '余众散营', true);
         Object.assign(camp, { cleared: true, initialHostile: false, troops: 0 });
-        const tile = sim.provById.get(camp.anchor_id);
-        if (tile?.kind === 'tribe' && tile.owner === camp.owner) {
-          tile.kind = tile.orig_kind && tile.orig_kind !== 'tribe' ? tile.orig_kind : 'wild_tile';
-          tile.owner = 'unclaimed';
-          tile.name = camp.pastureName || tile.orig_name || tile.name;
-          sim.dirtyTerritory = true;
-        }
+        sim.releaseClearedNomadCampTile?.(camp);
       }
       for (const records of Object.values(sim.npcNomadThreats)) {
         if (records[camp.id]) records[camp.id].score = 0;
@@ -14978,6 +14977,7 @@ window.HedongActors = (() => {
                 camp.troops = 0;
                 camp.initialHostile = false;
                 camp.cleared = true;
+                this.sim.releaseClearedNomadCampTile?.(camp);
               } else if (!camp.cleared && !defeatedLeasedNomads) {
                 camp.troops = Math.max(8, (camp.troops || 20) - Math.min(5, Math.max(1, (camp.troops || 20) - 8)));
               }

@@ -658,7 +658,7 @@ window.HedongHUD = (() => {
           const settle = prov.settlement_id ? sim.settlementById.get(prov.settlement_id) : null;
           const stance = sim.getFactionStance(settle ? settle.owner : prov.owner, settle);
           const wInfo = sim.getWaterTierInfo(prov);
-          const nc = prov.kind === 'tribe' ? sim.nomadCamps.find((x) => x.anchor_id === prov.id) : null;
+          const nc = prov.kind === 'tribe' ? sim.nomadCamps.find((x) => !x.cleared && x.anchor_id === prov.id) : null;
           const nt = nc ? sim.getNomadTierInfo(nc) : null;
           const settleLabel = settle
             ? `${settle.name} · ${settle.isKinBranch ? '宗亲分封' : (settle.isVassal ? '外姓附庸' : stance.label)}`
@@ -1630,7 +1630,8 @@ window.HedongHUD = (() => {
       // 巡逻路线画线与 T4 边防前哨管理卡片
       const pOutposts = typeof sim.getPlayerOutposts === 'function' ? sim.getPlayerOutposts() : [];
       const effTierMain = ps && typeof sim.getEffectiveDisplayTier === 'function' ? sim.getEffectiveDisplayTier(ps) : (ps?.tier || 1);
-      if ($('outpost-count-badge')) $('outpost-count-badge').textContent = `${pOutposts.length}/2 前哨`;
+      const maxOutposts = typeof sim.getMaxPlayerOutposts === 'function' ? sim.getMaxPlayerOutposts() : 2;
+      if ($('outpost-count-badge')) $('outpost-count-badge').textContent = `${pOutposts.length}/${maxOutposts} 前哨`;
       const editRouteBtn = $('btn-patrol-route-edit');
       if (editRouteBtn) {
         editRouteBtn.classList.toggle('active', patrolRouteEditMode);
@@ -1650,25 +1651,44 @@ window.HedongHUD = (() => {
       const buildOpBtn = $('btn-outpost-build-mode');
       if (buildOpBtn) {
         buildOpBtn.classList.toggle('active', outpostBuildMode);
-        buildOpBtn.disabled = effTierMain < 4 || pOutposts.length >= 2 || (sim.resources?.wood || 0) < 40 || (sim.resources?.wealth || 0) < 30;
+        buildOpBtn.disabled = effTierMain < 4 || pOutposts.length >= maxOutposts || (sim.resources?.wood || 0) < 40 || (sim.resources?.wealth || 0) < 30;
         buildOpBtn.textContent = outpostBuildMode
-          ? '✗ 取消选点（请左键点击边境地块筑哨）'
-          : (effTierMain < 4 ? `🏯 筑前哨（需主邑达 T4，当前 T${effTierMain}）` : '🏯 地图选点筑前哨（40木 30财）');
+          ? '✗ 取消选点（左键点击主邑/附庸/盟友周边筑哨）'
+          : (effTierMain < 4
+            ? `🏯 筑前哨（需主邑达 T4，当前 T${effTierMain}）`
+            : (pOutposts.length >= maxOutposts
+              ? `🏯 前哨已满（${pOutposts.length}/${maxOutposts}，升主邑扩上限）`
+              : '🏯 地图选点筑前哨（40木 30财）'));
       }
       const opListEl = $('outpost-manage-list');
       if (opListEl) {
         if (pOutposts.length === 0) {
-          opListEl.innerHTML = '<div class="hint-text">尚未筑前哨（达 T4 后可于边境隘口立哨，支持屯兵拉军、前置巡逻与商队总部）。</div>';
+          opListEl.innerHTML = '<div class="hint-text">尚未筑前哨（达 T4 后可于主邑、附庸或盟友周边边境立哨，支持3级扩建、屯兵拉军、前置巡逻与商队总部）。</div>';
         } else {
           opListEl.innerHTML = pOutposts.map((op) => {
             const isPatBase = sim.patrolBaseOutpostId === op.id;
             const isCarBase = sim.caravanHomeOutpostId === op.id;
+            const lv = Math.max(1, Math.min(3, Math.round(op.level || 1)));
+            const spec = typeof sim.getOutpostLevelSpec === 'function'
+              ? sim.getOutpostLevelSpec(lv)
+              : { name: '烽燧木哨', maxGarrison: op.maxGarrison || 40, alertRadius: op.alertRadius || 3, patrolRadius: op.patrolRadius || 12 };
+            const maxG = op.maxGarrison || spec.maxGarrison;
+            const upCheck = typeof sim.canUpgradeOutpost === 'function'
+              ? sim.canUpgradeOutpost(op.id)
+              : { ok: false, msg: '已满级', nextSpec: null };
+            const uc = upCheck.nextSpec?.upgradeCost || null;
+            const upBtnHtml = lv >= 3
+              ? `<button class="npc-btn" type="button" disabled>★ 已满级</button>`
+              : `<button class="npc-btn" type="button" data-op-act="upgrade" data-op-id="${op.id}" ${upCheck.ok ? '' : 'disabled'} title="${upCheck.msg || ''}">⬆ 升Lv.${lv + 1}${uc ? `（${uc.wood}木${uc.wealth}财${uc.copper ? `${uc.copper}铜` : ''}）` : ''}</button>`;
             return `<div class="npc-card" style="padding:6px;margin-top:4px">
-              <div class="act-head"><b>🏯 ${op.name}</b><span class="badge-tag">驻军 ${op.garrisonMen || 0}/${op.maxGarrison || 30}</span></div>
+              <div class="act-head"><b>🏯 ${op.name}</b><span class="badge-tag">Lv.${lv} ${spec.name}</span><span class="badge-tag">驻军 ${op.garrisonMen || 0}/${maxG}</span></div>
+              <div class="hint-text" style="margin:2px 0 0;font-size:11px">协防 ${op.alertRadius || spec.alertRadius} 格 · 巡防 ${op.patrolRadius || spec.patrolRadius} 格</div>
               <div class="exp-action-row" style="margin-top:4px;flex-wrap:wrap;gap:4px">
-                <button class="npc-btn" type="button" data-op-act="add5" data-op-id="${op.id}">+5屯兵</button>
-                <button class="npc-btn" type="button" data-op-act="sub5" data-op-id="${op.id}">-5撤兵</button>
+                <button class="npc-btn" type="button" data-op-act="add10" data-op-id="${op.id}" ${(op.garrisonMen || 0) >= maxG ? 'disabled' : ''}>+10屯兵</button>
+                <button class="npc-btn" type="button" data-op-act="sub10" data-op-id="${op.id}" ${(op.garrisonMen || 0) <= 0 ? 'disabled' : ''}>-10撤兵</button>
+                <button class="npc-btn" type="button" data-op-act="fill" data-op-id="${op.id}" ${(op.garrisonMen || 0) >= maxG ? 'disabled' : ''}>满编</button>
                 <button class="npc-btn warn" type="button" data-op-act="mobilize" data-op-id="${op.id}" ${(op.garrisonMen || 0) <= 0 ? 'disabled' : ''}>⚔ 就地拉兵</button>
+                ${upBtnHtml}
                 <button class="npc-btn ${isPatBase ? 'active' : ''}" type="button" data-op-act="patrol_base" data-op-id="${op.id}">${isPatBase ? '★ 巡卫基地' : '设巡卫基地'}</button>
                 <button class="npc-btn ${isCarBase ? 'active' : ''}" type="button" data-op-act="caravan_hq" data-op-id="${op.id}">${isCarBase ? '★ 商队总部' : '设商队总部'}</button>
               </div>
@@ -2652,10 +2672,13 @@ window.HedongHUD = (() => {
 
       if (outpost) {
         const home = sim.settlementById.get(outpost.homeSettlementId);
-        const defense = outpost.garrisonMen > 0 ? '协防三格内受庇村落' : '暂无驻军可驰援';
+        const lv = Math.max(1, Math.min(3, Math.round(outpost.level || 1)));
+        const spec = typeof sim.getOutpostLevelSpec === 'function' ? sim.getOutpostLevelSpec(lv) : { name: '烽燧木哨' };
+        const alertR = outpost.alertRadius || 3;
+        const defense = outpost.garrisonMen > 0 ? `协防 ${alertR} 格内受庇村落` : '暂无驻军可驰援';
         hideAllInspectCards('当前选中卫戍前哨。点选村落以查看村落的外交和贸易。');
         setInspectSticky({
-          kicker: '边地卫戍', name: outpost.name, tier: '前哨',
+          kicker: '边地卫戍', name: outpost.name, tier: `Lv.${lv} ${spec.name}`,
           owner: home?.name || sim.warLedger?.name(outpost.owner) || outpost.owner,
           rel: outpost.garrisonMen > 0 ? '驻守' : '空哨',
         });
@@ -2680,7 +2703,7 @@ window.HedongHUD = (() => {
       const stance = sim.getFactionStance(s ? s.owner : p.owner, s);
       const wInfo = sim.getWaterTierInfo(p);
       const floodBadge = sim.getTileFloodRiskLabel ? sim.getTileFloodRiskLabel(p) : (p.flood_prone ? '低洼易涝' : '高爽避涝');
-      const ncInfo = p.kind === 'tribe' ? sim.nomadCamps.find((x) => x.anchor_id === p.id) : null;
+      const ncInfo = p.kind === 'tribe' ? sim.nomadCamps.find((x) => !x.cleared && x.anchor_id === p.id) : null;
       const ntInfo = ncInfo ? sim.getNomadTierInfo(ncInfo) : null;
       const actorsHere = actorsMgr.actors.filter((a) => !a.deployedInCombatId && a.provId === p.id && (a.faction === 'player' || sim.isVisible(a.provId)));
       const actorStr = actorsHere.length > 0
@@ -3574,7 +3597,7 @@ window.HedongHUD = (() => {
 
       // 北境戎狄三级营寨交互（散户 / 部落 / 大部落）
       const nomadWrap = $('nomad-interaction-wrap');
-      const campIdx = p.kind === 'tribe' ? sim.nomadCamps.findIndex((nc) => nc.anchor_id === p.id) : -1;
+      const campIdx = p.kind === 'tribe' ? sim.nomadCamps.findIndex((nc) => !nc.cleared && nc.anchor_id === p.id) : -1;
       nomadWrap.hidden = !(sim.phase === 'playing' && campIdx >= 0);
       if (campIdx >= 0) {
         const nc = sim.nomadCamps[campIdx];
@@ -6387,9 +6410,18 @@ window.HedongHUD = (() => {
       const act = btn.dataset.opAct;
       const opId = btn.dataset.opId;
       let res = null;
-      if (act === 'add5') res = sim.assignOutpostGarrison(opId, 5);
+      if (act === 'add10') res = sim.assignOutpostGarrison(opId, 10);
+      else if (act === 'sub10') res = sim.assignOutpostGarrison(opId, -10);
+      else if (act === 'add5') res = sim.assignOutpostGarrison(opId, 5);
       else if (act === 'sub5') res = sim.assignOutpostGarrison(opId, -5);
-      else if (act === 'mobilize') res = actorsMgr.mobilizeFromOutpost(opId);
+      else if (act === 'fill') {
+        const op = (sim.getPlayerOutposts?.() || []).find((o) => o.id === opId);
+        const need = op ? Math.max(0, (op.maxGarrison || 40) - (op.garrisonMen || 0)) : 0;
+        res = need > 0 ? sim.assignOutpostGarrison(opId, need) : { ok: false, msg: '该前哨已满编。' };
+      } else if (act === 'upgrade') {
+        res = typeof sim.upgradeOutpost === 'function' ? sim.upgradeOutpost(opId) : { ok: false, msg: '不支持升级。' };
+        if (res?.ok && sim.patrolBaseOutpostId === opId) actorsMgr.applyPlayerCustomPatrolRoute?.();
+      } else if (act === 'mobilize') res = actorsMgr.mobilizeFromOutpost(opId);
       else if (act === 'patrol_base') {
         res = sim.setPatrolBaseOutpost(sim.patrolBaseOutpostId === opId ? null : opId);
         actorsMgr.applyPlayerCustomPatrolRoute?.();

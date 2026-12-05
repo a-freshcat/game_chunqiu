@@ -256,4 +256,150 @@ function makeWorld() {
   console.log('[PASS] 5. Empty outpost removal, defense cleanup, and no respawn after reload');
 }
 
+// 6. Multi-origin outpost placement (vassal + ally), tier-scaled cap (T4=2/T5=3/T6=4), and 3-level upgrade ladder
+{
+  const { sim, actors } = makeWorld();
+  const ps = sim.settlementById.get(sim.playerSettlementId);
+  ps.tier = 4;
+  sim.households.core = 160;
+  sim.resources.wood = 800;
+  sim.resources.wealth = 800;
+  sim.resources.copper = 200;
+
+  assert.equal(sim.getMaxPlayerOutposts(), 2, 'T4 max outposts must be 2');
+  ps.tier = 5;
+  assert.equal(sim.getMaxPlayerOutposts(), 3, 'T5 max outposts must be 3');
+  ps.tier = 6;
+  assert.equal(sim.getMaxPlayerOutposts(), 4, 'T6 max outposts must be 4');
+  ps.tier = 4;
+
+  const mainDist = sim.bfsGraphDist([ps.anchor_id], false, 24);
+  const occupied = new Set([
+    ...sim.settlements.filter((s) => !s.is_reserved_slot).flatMap((s) => [s.anchor_id, ...(s.tiles || [])]),
+    ...sim.nomadCamps.map((c) => c.anchor_id),
+    ...sim.frontierOutposts.map((o) => o.anchor_id),
+  ]);
+
+  // Pick a distant neutral settlement (>18 tiles from main) to test vassal origin
+  const distantNeutral = sim.settlements.find((s) => (
+    !s.is_reserved_slot && s.owner === 'neutral' && s.kind !== 'bandit' && !mainDist.has(s.anchor_id)
+  ));
+  assert.ok(distantNeutral, 'Expected a distant neutral settlement');
+  const vassalRing = sim.bfsGraphDist([distantNeutral.anchor_id], false, 6);
+  const vassalTile = [...vassalRing.entries()].find(([tid, d]) => d >= 2 && d <= 5 && !occupied.has(tid) && !mainDist.has(tid) && sim.provById.get(tid)?.passable)?.[0];
+  assert.ok(vassalTile, 'Expected a valid tile near distant neutral settlement');
+
+  // Cannot build near distant unallied neutral settlement
+  assert.equal(sim.canBuildOutpost(vassalTile).ok, false, 'Must reject outpost near distant unallied neutral settlement');
+
+  // Convert to player vassal -> now allowed!
+  distantNeutral.owner = 'player';
+  distantNeutral.isVassal = true;
+  distantNeutral.suzerainId = 'player';
+  const vassalBuild = sim.buildOutpost(vassalTile, '附庸边哨');
+  assert.ok(vassalBuild.ok, vassalBuild.msg);
+  occupied.add(vassalTile);
+
+  // Pick a distant foreign polity settlement (>18 tiles from main & far from vassal) to test ally origin
+  const vassalFar = sim.bfsGraphDist([distantNeutral.anchor_id], false, 14);
+  const distantForeign = sim.settlements.find((s) => (
+    !s.is_reserved_slot && s.owner && s.owner !== 'player' && s.owner !== 'neutral' && s.kind !== 'bandit'
+    && !mainDist.has(s.anchor_id) && !vassalFar.has(s.anchor_id)
+  ));
+  assert.ok(distantForeign, 'Expected a distant foreign settlement');
+  const allyRing = sim.bfsGraphDist([distantForeign.anchor_id], false, 6);
+  const allyTile = [...allyRing.entries()].find(([tid, d]) => d >= 2 && d <= 5 && !occupied.has(tid) && !mainDist.has(tid) && !vassalFar.has(tid) && sim.provById.get(tid)?.passable)?.[0];
+  assert.ok(allyTile, 'Expected a valid tile near distant foreign settlement');
+
+  // Before formal alliance -> blocked
+  assert.equal(sim.canBuildOutpost(allyTile).ok, false, 'Must reject outpost near non-allied foreign settlement');
+
+  // After formal alliance -> allowed!
+  sim.npcAlliances[distantForeign.id] = {
+    uid: distantForeign.entityUid || distantForeign.id,
+    owner: distantForeign.owner,
+    truceUntil: (sim.totalDays || 1) + 600,
+    wars: {},
+    nextSupportDay: 0,
+  };
+  const allyBuild = sim.buildOutpost(allyTile, '盟邦协防哨');
+  assert.ok(allyBuild.ok, allyBuild.msg);
+  occupied.add(allyTile);
+
+  // T4 cap (2) now reached -> 3rd outpost blocked until T5
+  const thirdTile = [...vassalRing.entries()].find(([tid, d]) => d >= 2 && d <= 6 && !occupied.has(tid) && sim.provById.get(tid)?.passable)?.[0];
+  assert.ok(thirdTile);
+  assert.equal(sim.canBuildOutpost(thirdTile).ok, false, '3rd outpost must be blocked at T4');
+  ps.tier = 5;
+  assert.equal(sim.canBuildOutpost(thirdTile).ok, true, '3rd outpost must be allowed at T5');
+  ps.tier = 4;
+
+  // 3-Level Upgrade Ladder: Lv.1 (40/3/12) -> Lv.2 (90/4/16) -> Lv.3 (160/5/20, requires T5)
+  const op = vassalBuild.outpost;
+  assert.equal(op.level, 1);
+  assert.equal(op.maxGarrison, 40);
+  assert.equal(op.alertRadius, 3);
+  assert.equal(op.patrolRadius, 12);
+
+  const up2 = sim.upgradeOutpost(op.id);
+  assert.ok(up2.ok, up2.msg);
+  assert.equal(op.level, 2);
+  assert.equal(op.maxGarrison, 90);
+  assert.equal(op.alertRadius, 4);
+  assert.equal(op.patrolRadius, 16);
+
+  // Lv.3 blocked at T4
+  assert.equal(sim.canUpgradeOutpost(op.id).ok, false, 'Lv.3 outpost upgrade must require T5 main settlement');
+  ps.tier = 5;
+  const up3 = sim.upgradeOutpost(op.id);
+  assert.ok(up3.ok, up3.msg);
+  assert.equal(op.level, 3);
+  assert.equal(op.maxGarrison, 160);
+  assert.equal(op.alertRadius, 5);
+  assert.equal(op.patrolRadius, 20);
+  assert.equal(sim.canUpgradeOutpost(op.id).ok, false, 'Max level outpost cannot upgrade further');
+
+  // Dynamic patrol base radius reflects Lv.3 patrolRadius (20)
+  assert.ok(sim.setPatrolBaseOutpost(op.id).ok);
+  assert.equal(sim.getPatrolBaseRadius(), 20);
+  assert.ok(actors.applyPlayerCustomPatrolRoute());
+
+  // Save & load preserves upgraded outpost specs
+  const saved = sim.exportState();
+  const sim2 = new HedongSim.SimEngine(BALANCE_CONFIG_V5, PROVINCES_V5_META);
+  sim2.initCampaign('farm', 'easy');
+  assert.ok(sim2.importState(saved));
+  const restoredOp = sim2.getPlayerOutposts().find((o) => o.id === op.id);
+  assert.ok(restoredOp);
+  assert.equal(restoredOp.level, 3);
+  assert.equal(restoredOp.maxGarrison, 160);
+  assert.equal(restoredOp.alertRadius, 5);
+  assert.equal(restoredOp.patrolRadius, 20);
+  console.log('[PASS] 6. Multi-origin outpost placement (vassal + ally), tier-scaled cap (T4=2/T5=3/T6=4), and 3-level upgrade ladder');
+}
+
+// 7. Cleared nomad camp must release tribe tile & stay clean after save/load
+{
+  const { sim } = makeWorld();
+  const camp = sim.nomadCamps.find((c) => !c.cleared && c.anchor_id);
+  assert.ok(camp);
+  const tile = sim.provById.get(camp.anchor_id);
+  assert.equal(tile.kind, 'tribe');
+  camp.cleared = true;
+  camp.troops = 0;
+  assert.equal(sim.releaseClearedNomadCampTile(camp), true);
+  assert.notEqual(tile.kind, 'tribe', 'Cleared nomad camp tile must no longer have kind=tribe');
+  assert.equal(tile.owner, 'unclaimed', 'Cleared nomad camp tile must revert to unclaimed');
+
+  // Save/load must keep cleared camp tile clean (and clean up legacy saves too)
+  const saved = sim.exportState();
+  const sim2 = new HedongSim.SimEngine(BALANCE_CONFIG_V5, PROVINCES_V5_META);
+  sim2.initCampaign('farm', 'easy');
+  assert.ok(sim2.importState(saved));
+  const tile2 = sim2.provById.get(camp.anchor_id);
+  assert.notEqual(tile2.kind, 'tribe', 'Cleared nomad camp tile must remain non-tribe after reload');
+  assert.equal(tile2.owner, 'unclaimed', 'Cleared nomad camp tile must remain unclaimed after reload');
+  console.log('[PASS] 7. Cleared nomad camp tile cleanup & save/load hygiene');
+}
+
 console.log('ALL NOMAD, PATROL ROUTE & T4 FRONTIER OUTPOST CHECKS PASSED!');

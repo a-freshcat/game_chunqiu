@@ -1075,6 +1075,19 @@ window.HedongCompanion = (() => {
           .filter((u) => u.faction === ALLY && u.hp > 0)
           .map((u) => [[u.provId], u.role === 'companion_scout' ? 3 : 2]),
       ];
+      // 正式结盟后与玩家共享盟友视野（中立未结盟时严格保持视野隔离）
+      if (this.state.alliance || this.sim.getNpcAlliance?.(home.id)) {
+        for (const ps of this.sim.settlements || []) {
+          if (!ps.is_reserved_slot && (ps.owner === 'player' || this.sim.isDirectPlayerSubject?.(ps))) {
+            groups.push([ps.tiles && ps.tiles.length ? ps.tiles : [ps.anchor_id], 3]);
+          }
+        }
+        for (const pu of this.actors.actors || []) {
+          if (pu.faction === 'player' && (pu.hp ?? 0) > 0 && pu.provId) {
+            groups.push([[pu.provId], pu.role === 'player_scout' ? 3 : 2]);
+          }
+        }
+      }
       for (const [tiles, radius] of groups) {
         for (const id of this.sim.bfsGraphDist(tiles, false, radius).keys()) this.visible.add(id);
       }
