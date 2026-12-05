@@ -2,52 +2,31 @@
  * ui_hud.js — P 社桌面端三页签 HUD、空格暂停、全局音效/BGM、政策冷却、猎户告警与攻村事件绑定
  */
 window.HedongHUD = (() => {
-  function createGameController(route = 'farm', difficulty = 'easy', mode = 'solo', opts = {}) {
+  function createGameController(route = 'farm', difficulty = 'easy', mode = 'solo') {
     const audio = (typeof window !== 'undefined' && window.__HEDONG_SHARED_AUDIO__)
       ? window.__HEDONG_SHARED_AUDIO__
       : new window.HedongAudio.AudioEngine();
     if (typeof window !== 'undefined') window.__HEDONG_SHARED_AUDIO__ = audio;
     let destroyed = false;
     const spectator = mode === 'spectator';
-    const sandboxCompanion = mode === 'sandbox_companion';
     let warJump = null;
     let lastJumpMilestone = null;
     let observedActorId = null;
     const sim = new window.HedongSim.SimEngine(window.BALANCE_CONFIG_V5, window.PROVINCES_V5_META);
-    sim.initCampaign(route, difficulty, { spectator, companionSandbox: sandboxCompanion });
+    sim.initCampaign(route, difficulty, { spectator });
     const actorsMgr = new window.HedongActors.ActorsManager(sim, audio);
     const eventEngine = new window.HedongEvents.EventEngine(sim, actorsMgr, audio);
     const ledger = window.HedongWar ? new window.HedongWar.WarLedger(sim, actorsMgr) : null;
     sim.warLedger = ledger;
-    const campaign = (mode === 'solo' || mode === 'spectator')
-      ? null
-      : (sandboxCompanion
-        ? new window.HedongCompanion.SandboxCompanionCampaign(sim, actorsMgr, eventEngine, ledger, {
-          personaCard: opts?.personaCard || null,
-          controlMode: opts?.controlMode === 'bridge' ? 'bridge' : 'api',
-        })
-        : new window.HedongCompanion.CompanionCampaign(sim, actorsMgr, eventEngine, ledger, mode));
-    if (mode === 'test') sim.randomSource = () => campaign.random();
-    if (campaign && !sandboxCompanion) campaign.loadFixture();
-    let companionPanel;
-    let companionAgent = null;
-    if (sandboxCompanion && campaign?.state?.controlMode === 'bridge') {
-      companionAgent = new window.HedongCompanionAgent.ExternalBridgeAgent(campaign, () => {
-        companionPanel?.render(true);
-        refreshAll();
-      });
-    } else if (mode === 'companion' || sandboxCompanion) {
-      companionAgent = new window.HedongCompanionAgent.CompanionAgent(campaign, () => {
-        companionPanel?.render(true);
-        if (sandboxCompanion) refreshAll();
-      });
-      if (sandboxCompanion && opts?.apiConfig) {
-        try { companionAgent.configure(opts.apiConfig); } catch (err) { companionAgent.status = err.message; }
-      }
-    }
     if (typeof window !== 'undefined') {
-      window.__chunqiuApp = { sim, actors: actorsMgr, eventEngine, ledger, mode, campaign, companionAgent };
+      window.__chunqiuApp = { sim, actors: actorsMgr, eventEngine, ledger, mode };
     }
+    const campaign = (mode === 'solo' || mode === 'spectator') ? null : new window.HedongCompanion.CompanionCampaign(sim, actorsMgr, eventEngine, ledger, mode);
+    if (mode === 'test') sim.randomSource = () => campaign.random();
+    if (campaign) campaign.loadFixture();
+    let companionPanel;
+    const companionAgent = mode === 'companion'
+      ? new window.HedongCompanionAgent.CompanionAgent(campaign, () => companionPanel?.render(true)) : null;
     const saveKey = (slot) => mode === 'solo' ? 'hedong_v5_save_' + slot : 'hedong_v5_' + mode + '_save_' + slot;
 
     // V7.0：取消开局零成本白嫖斥候；仅于人力槽分配 1–2 户后实人成编（占山初始先由同步校验决定）
@@ -69,8 +48,6 @@ window.HedongHUD = (() => {
     const mapHome = $('btn-minimap-home');
     if (mapHome) mapHome.title = spectator ? '回到河东全图' : '居中主邑';
     let selectedFoundTileId = null;
-    let patrolRouteEditMode = false;
-    let outpostBuildMode = false;
     let selectedWildActorId = null;
     let inspectedProvId = sim.playerSettlementId ? sim.settlementById.get(sim.playerSettlementId)?.anchor_id : null;
     let currentTab = 'govern';
@@ -697,32 +674,6 @@ window.HedongHUD = (() => {
             return;
           }
           if (prov) {
-            if (outpostBuildMode) {
-              const bRes = sim.buildOutpost(prov.id);
-              if (bRes.ok) {
-                outpostBuildMode = false;
-                audio.play('found');
-              } else {
-                sim.pushEvent(`无法筑哨：${bRes.msg}`);
-                sim.emitToast?.(bRes.msg);
-                audio.play('click');
-              }
-              refreshAll();
-              return;
-            }
-            if (patrolRouteEditMode) {
-              const wpRes = sim.addPlayerPatrolWaypoint(prov.id);
-              if (wpRes.ok) {
-                actorsMgr.applyPlayerCustomPatrolRoute?.();
-                sim.pushEvent(`【巡逻航点】${wpRes.msg}`);
-                audio.play('policy');
-              } else {
-                sim.emitToast?.(wpRes.msg);
-                audio.play('click');
-              }
-              refreshAll();
-              return;
-            }
             selectedWildActorId = null;
             applyInspectTargetSwitch(prov.id);
             audio.play('click');
@@ -1441,34 +1392,11 @@ window.HedongHUD = (() => {
       const priSuffix = priName ? ` · 优先【${priName}】` : '';
       let tradeStatusText = '';
       let tradeStatusCls = 'trade-status-line';
-      const expPol = sim.getPlayerExportPolicy ? sim.getPlayerExportPolicy() : null;
-      const exportSummaryParts = [];
-      if (expPol) {
-        const resLabels = { grain: '粮', salt: '盐', wealth: '财', wood: '木', copper: '铜' };
-        let blockedCount = 0;
-        for (const k of ['grain', 'salt', 'wealth', 'wood', 'copper']) {
-          const rule = expPol[k] || { allowSell: true, floor: 0 };
-          if (!rule.allowSell) blockedCount += 1;
-          exportSummaryParts.push(rule.allowSell ? `${resLabels[k]}${rule.floor}` : `${resLabels[k]}禁售`);
-          const cb = $(`export-allow-${k}`);
-          if (cb) cb.checked = Boolean(rule.allowSell);
-          const inp = $(`export-floor-${k}`);
-          if (inp && document.activeElement !== inp) inp.value = String(rule.floor);
-          const surEl = $(`export-surplus-${k}`);
-          if (surEl) {
-            const sur = sim.getPlayerTradableSurplus(k);
-            surEl.textContent = rule.allowSell ? `可售 ${sur}` : '已禁售';
-          }
-        }
-        const polSum = $('export-policy-summary');
-        if (polSum) polSum.textContent = blockedCount > 0 ? `已禁售 ${blockedCount} 项` : '超出留底可售';
-      }
-      const floorLine = exportSummaryParts.length ? exportSummaryParts.slice(0, 4).join(' · ') : '粮200 · 盐25 · 财60 · 木60';
       if (tradeTier.households <= 0) {
         tradeStatusCls += liveAutoCount > 0 ? ' standby' : ' stopped';
         tradeStatusText = liveAutoCount > 0
-          ? `已停配（0户）· 在途 ${liveAutoCount} 支返乡交货后解编 ｜ 底线：${floorLine}`
-          : `停运（0户）｜ 对外底线：${floorLine}`;
+          ? `已停配（0户）· 在途 ${liveAutoCount} 支返乡交货后解编 ｜ 红线：粮150/盐20/财30/木30`
+          : '停运（0户）｜ 红线留底：粮150 · 盐20 · 财30 · 木30';
       } else {
         const st = actorsMgr.autoTradeStatus;
         if (st && st.activeCount > 0) {
@@ -1532,15 +1460,12 @@ window.HedongHUD = (() => {
       const rp = sim.roadProject;
       const roadBtn = $('btn-road-project');
       const roadWrap = $('road-progress-wrap');
-      const roadPickRow = $('road-route-pick-row');
-      const roadSel = $('road-route-select');
       if (rp && rp.active) {
         $('road-project-title').textContent = (sim.isRoadProjectMissingBridge() ? '筑路暂停 · 待重架断桥：' : '筑路中：') + rp.title;
         roadBtn.textContent = '停工撤人';
         roadBtn.disabled = false;
         roadBtn.classList.add('active');
         roadWrap.hidden = false;
-        if (roadPickRow) roadPickRow.hidden = true;
         const doneCount = rp.builtIds.length;
         const totalCount = Math.max(1, rp.totalTiles);
         const pct = Math.min(100, ((doneCount + rp.tileProgress / 100) / totalCount) * 100);
@@ -1549,27 +1474,13 @@ window.HedongHUD = (() => {
       } else {
         roadWrap.hidden = true;
         roadBtn.classList.remove('active');
-        const roadOptions = typeof sim.getRoadConstructionOptions === 'function'
-          ? sim.getRoadConstructionOptions('player', { limit: 8 })
-          : [];
-        if (roadPickRow && roadSel) {
-          roadPickRow.hidden = roadOptions.length <= 1;
-          const optKey = roadOptions.map((o) => `${o.key}:${o.distance}`).join('|');
-          if (roadSel.dataset.optionsKey !== optKey) {
-            const prevVal = roadSel.value;
-            roadSel.innerHTML = roadOptions.map((o) => `<option value="${o.key}">${o.title}（${o.distance}格）</option>`).join('');
-            roadSel.dataset.optionsKey = optKey;
-            if (roadOptions.some((o) => o.key === prevVal)) roadSel.value = prevVal;
-          }
-        }
-        const selectedKey = roadSel?.value || null;
-        const plan = sim.findRoadConstructionPlan(selectedKey);
+        const plan = sim.findRoadConstructionPlan();
         if (plan) {
           $('road-project-title').textContent = `可修：${plan.title}（${plan.pendingIds.length}细地）`;
           roadBtn.textContent = '动工修路（耗20木石）';
           roadBtn.disabled = sim.resources.wood < 20;
         } else {
-          $('road-project-title').textContent = '周边已探明诸村皆已贯通官道';
+          $('road-project-title').textContent = '周边诸村皆已贯通官道';
           roadBtn.textContent = '已全部通途';
           roadBtn.disabled = true;
         }
@@ -1588,56 +1499,6 @@ window.HedongHUD = (() => {
         : (defCapNow < 3 ? ` · 研习农耕格物可提上限至 Lv.${defCapNow + 1}` : ' · 已达最高防洪等级');
       const patrolMenNow = (ps && (ps.tier || 1) >= 4) ? Math.max(0, Math.round(Number(sim.labor?.patrol) || 0)) : 0;
       const patrolCapNow = (ps && (ps.tier || 1) >= 4 && typeof sim.getPatrolGuardCap === 'function') ? sim.getPatrolGuardCap(ps) : 0;
-
-      // 巡逻路线画线与 T4 边防前哨管理卡片
-      const pOutposts = typeof sim.getPlayerOutposts === 'function' ? sim.getPlayerOutposts() : [];
-      const effTierMain = ps && typeof sim.getEffectiveDisplayTier === 'function' ? sim.getEffectiveDisplayTier(ps) : (ps?.tier || 1);
-      if ($('outpost-count-badge')) $('outpost-count-badge').textContent = `${pOutposts.length}/2 前哨`;
-      const editRouteBtn = $('btn-patrol-route-edit');
-      if (editRouteBtn) {
-        editRouteBtn.classList.toggle('active', patrolRouteEditMode);
-        editRouteBtn.textContent = patrolRouteEditMode ? '✓ 完成画线（点地图加航点）' : '🗺 地图画巡逻线';
-      }
-      const resetRouteBtn = $('btn-patrol-route-reset');
-      if (resetRouteBtn) resetRouteBtn.disabled = (sim.customPatrolWaypoints?.length || 0) === 0;
-      if ($('patrol-route-hint')) {
-        const wps = sim.customPatrolWaypoints || [];
-        const baseOp = sim.patrolBaseOutpostId ? pOutposts.find((o) => o.id === sim.patrolBaseOutpostId) : null;
-        $('patrol-route-hint').textContent = patrolRouteEditMode
-          ? `画线中（已选 ${wps.length}/8 航点）：左键点击巡逻半径内地块依次添加航点。`
-          : (wps.length >= 2
-            ? `已启用自定义巡逻线（${wps.length} 航点 · 基地：${baseOp ? baseOp.name : '主邑'}）。`
-            : `自动护边巡逻（优先：蛮族 → 土匪 → 治政倾向 · 基地：${baseOp ? baseOp.name : '主邑'}）。`);
-      }
-      const buildOpBtn = $('btn-outpost-build-mode');
-      if (buildOpBtn) {
-        buildOpBtn.classList.toggle('active', outpostBuildMode);
-        buildOpBtn.disabled = effTierMain < 4 || pOutposts.length >= 2 || (sim.resources?.wood || 0) < 40 || (sim.resources?.wealth || 0) < 30;
-        buildOpBtn.textContent = outpostBuildMode
-          ? '✗ 取消选点（请左键点击边境地块筑哨）'
-          : (effTierMain < 4 ? `🏯 筑前哨（需主邑达 T4，当前 T${effTierMain}）` : '🏯 地图选点筑前哨（40木 30财）');
-      }
-      const opListEl = $('outpost-manage-list');
-      if (opListEl) {
-        if (pOutposts.length === 0) {
-          opListEl.innerHTML = '<div class="hint-text">尚未筑前哨（达 T4 后可于边境隘口立哨，支持屯兵拉军、前置巡逻与商队总部）。</div>';
-        } else {
-          opListEl.innerHTML = pOutposts.map((op) => {
-            const isPatBase = sim.patrolBaseOutpostId === op.id;
-            const isCarBase = sim.caravanHomeOutpostId === op.id;
-            return `<div class="npc-card" style="padding:6px;margin-top:4px">
-              <div class="act-head"><b>🏯 ${op.name}</b><span class="badge-tag">驻军 ${op.garrisonMen || 0}/${op.maxGarrison || 30}</span></div>
-              <div class="exp-action-row" style="margin-top:4px;flex-wrap:wrap;gap:4px">
-                <button class="npc-btn" type="button" data-op-act="add5" data-op-id="${op.id}">+5屯兵</button>
-                <button class="npc-btn" type="button" data-op-act="sub5" data-op-id="${op.id}">-5撤兵</button>
-                <button class="npc-btn warn" type="button" data-op-act="mobilize" data-op-id="${op.id}" ${(op.garrisonMen || 0) <= 0 ? 'disabled' : ''}>⚔ 就地拉兵</button>
-                <button class="npc-btn ${isPatBase ? 'active' : ''}" type="button" data-op-act="patrol_base" data-op-id="${op.id}">${isPatBase ? '★ 巡卫基地' : '设巡卫基地'}</button>
-                <button class="npc-btn ${isCarBase ? 'active' : ''}" type="button" data-op-act="caravan_hq" data-op-id="${op.id}">${isCarBase ? '★ 商队总部' : '设商队总部'}</button>
-              </div>
-            </div>`;
-          }).join('');
-        }
-      }
       const patrolRadNow = (ps && (ps.tier || 1) >= 4 && typeof sim.getPatrolRadiusForSettlement === 'function') ? sim.getPatrolRadiusForSettlement(ps) : 14;
       const levyMenNow = actorsMgr.getDeployedMenForSettlement('player_main');
       const patrolModeTxt = sim.patrolGuardState?.mode === 'campaign'
@@ -2882,18 +2743,6 @@ window.HedongHUD = (() => {
           $('npc-market-summary').textContent = profNpc?.label || '正常贸易往来';
           $('npc-market-summary').style.color = profNpc?.isCrisis ? '#ff9d5c' : '#cfc2a4';
         }
-        const inflightEl = $('npc-caravan-inflight');
-        if (inflightEl) {
-          const inflight = actorsMgr.actors.filter((a) => (
-            (a.role === 'player_caravan' || a.role === 'seat_caravan')
-            && !a._settled
-            && (a.targetSettlementId === s.id || a.homeSettlementId === s.id)
-          ));
-          inflightEl.hidden = inflight.length === 0;
-          inflightEl.textContent = inflight.length > 0
-            ? `🚛 在途商队：${inflight.map((c) => `${c.name}（${c.caravanState === 'returning' ? '返程已交割' : '去程未抵'} · ${c.tradeSpec?.label || '行商'}）`).join('；')}`
-            : '';
-        }
         for (const [k, elId] of [['grain', 'npc-stock-grain'], ['salt', 'npc-stock-salt'], ['wealth', 'npc-stock-wealth'], ['wood', 'npc-stock-wood'], ['copper', 'npc-stock-copper']]) {
           const cell = $(elId);
           if (!cell || !stNpc) continue;
@@ -3100,37 +2949,20 @@ window.HedongHUD = (() => {
           invite.disabled = !war || joined;
           invite.textContent = joined ? '盟友已参战' : '邀请盟友参战';
           $('npc-alliance-hint').textContent = wars.length
-            ? (joined ? '可借兵由你指挥，或委托盟友独立攻打此敌。' : '已结盟可直接借兵整备；邀请参战后亦可委托盟友独立攻打。')
-            : '已结盟，可直接借兵整备奇袭；宣战后亦可邀请参战或委托攻打。';
-          const aidBtn = $('btn-npc-allied-aid');
-          if (aidBtn) {
-            aidBtn.hidden = false;
-            aidBtn.dataset.sid = s.id;
-            const aidQuote = actorsMgr.quoteNpcAllySupport(s.id, joined ? warId : '', 'aid');
-            aidBtn.disabled = !aidQuote.ok;
-            aidBtn.title = aidQuote.ok
-              ? (aidQuote.peacetimeAid
-                ? '和平借兵至主邑听候调遣（可供机动/奇袭，整队返乡前不计入本邑募兵）'
-                : '整队返乡前不计入本邑募兵')
-              : aidQuote.msg;
-            const aidTag = aidQuote.peacetimeAid ? '和平借兵' : '借兵';
-            aidBtn.textContent = aidQuote.men
-              ? `${aidTag}（${aidQuote.men} 人 · ${aidQuote.fee.wealth}财 ${aidQuote.fee.grain}粮 ${aidQuote.fee.salt}盐）`
-              : aidTag;
-            if (!aidQuote.ok) $('npc-alliance-hint').textContent = aidQuote.msg;
-          }
-          const atkBtn = $('btn-npc-allied-attack');
-          if (atkBtn) {
-            atkBtn.hidden = !joined;
-            atkBtn.dataset.sid = s.id;
-            if (joined) {
-              const atkQuote = actorsMgr.quoteNpcAllySupport(s.id, warId, 'attack');
-              atkBtn.disabled = !atkQuote.ok;
-              atkBtn.title = atkQuote.ok ? '由盟友独立发兵攻打目标' : atkQuote.msg;
-              atkBtn.textContent = atkQuote.men
-                ? `委托攻打（${atkQuote.men} 人 · ${atkQuote.fee.wealth}财 ${atkQuote.fee.grain}粮 ${atkQuote.fee.salt}盐）`
-                : '委托攻打';
-            }
+            ? (joined ? '选择借兵或由盟友独立攻打此敌。' : '邀请参战后可请求军事支援。')
+            : '向其他聚落宣战后，可在这里选择战事。';
+          for (const [mode, id, name] of [['aid', 'btn-npc-allied-aid', '借兵'], ['attack', 'btn-npc-allied-attack', '委托攻打']]) {
+            const button = $(id);
+            button.hidden = !joined;
+            button.dataset.sid = s.id;
+            if (!joined) continue;
+            const quote = actorsMgr.quoteNpcAllySupport(s.id, warId, mode);
+            button.disabled = !quote.ok;
+            button.title = quote.ok ? '整队返乡前不计入本邑募兵' : quote.msg;
+            button.textContent = quote.men
+              ? name + '（' + quote.men + ' 人 · ' + quote.fee.wealth + '财 ' + quote.fee.grain + '粮 ' + quote.fee.salt + '盐）'
+              : name;
+            if (!quote.ok && mode === 'aid') $('npc-alliance-hint').textContent = quote.msg;
           }
         }
 
@@ -3177,17 +3009,11 @@ window.HedongHUD = (() => {
         }
 
         const fabricateButton = $('btn-fabricate-cb');
-        const fabStatus = sim.getFabricateCbStatus(s);
+        const fabricateCooldown = sim.getFabricateCbCooldownDays(s);
         fabricateButton.dataset.sid = s.id;
-        fabricateButton.disabled = !fabStatus.ok;
-        fabricateButton.textContent = fabStatus.buttonLabel;
-        fabricateButton.title = fabStatus.title || fabStatus.hint;
-        const fabHintEl = $('npc-fabricate-hint');
-        if (fabHintEl) {
-          const showFabHint = !fabStatus.ok && fabStatus.reasonCode !== 'invalid' && Boolean(fabStatus.hint);
-          fabHintEl.hidden = !showFabHint;
-          fabHintEl.textContent = showFabHint ? `⚖ ${fabStatus.hint}` : '';
-        }
+        fabricateButton.disabled = s.kind === 'bandit'
+          || Boolean(cbInfo.hasCb) || Boolean(activeCbJob) || fabricateCooldown > 0 || sim.resources.wealth < 25;
+        fabricateButton.title = fabricateCooldown > 0 ? `对此势力遣使生衅冷却中（尚余 ${fabricateCooldown} 日）` : '';
         }
       }
 
@@ -4574,12 +4400,8 @@ window.HedongHUD = (() => {
         if (campaign) {
           companionAgent?.cancel();
           campaign.reset(payload.companion);
-          if (!sandboxCompanion) {
-            campaign.state.lastDecisionKey = '';
-            companionAgent?.tick();
-          } else {
-            companionPanel?.render();
-          }
+          campaign.state.lastDecisionKey = '';
+          companionAgent?.tick();
         }
 
         renderer.resetActorMotion();
@@ -5662,7 +5484,6 @@ window.HedongHUD = (() => {
         toastTimer = null;
       }
       companionAgent?.cancel?.();
-      companionAgent?.destroy?.();
       try { audio.bgm?.pause?.(); } catch (_err) {}
     }
 
@@ -6094,10 +5915,6 @@ window.HedongHUD = (() => {
         renderer.centerOn(created.pos_px[0], created.pos_px[1], defZoom);
         audio.play('found');
         refreshAll();
-        if (sandboxCompanion) {
-          companionPanel?.render();
-          companionAgent?.tick();
-        }
         return true;
       }
       return false;
@@ -6232,67 +6049,16 @@ window.HedongHUD = (() => {
       refreshAll();
     });
 
-    $('road-route-select')?.addEventListener('change', () => {
-      refreshAll();
-    });
     $('btn-road-project').addEventListener('click', () => {
       audio.unlock();
       if (sim.roadProject && sim.roadProject.active) {
         sim.cancelRoadProject();
         audio.play('click');
       } else {
-        const selectedKey = $('road-route-select')?.value || null;
-        const res = sim.startRoadProject(selectedKey);
+        const res = sim.startRoadProject();
         if (!res.ok && res.msg) sim.pushEvent(`无法修路：${res.msg}`);
         audio.play(res.ok ? 'found' : 'click');
       }
-      refreshAll();
-    });
-
-    $('btn-patrol-route-edit')?.addEventListener('click', () => {
-      audio.unlock();
-      outpostBuildMode = false;
-      patrolRouteEditMode = !patrolRouteEditMode;
-      renderer.patrolRouteEditMode = patrolRouteEditMode;
-      audio.play('click');
-      refreshAll();
-    });
-    $('btn-patrol-route-reset')?.addEventListener('click', () => {
-      audio.unlock();
-      patrolRouteEditMode = false;
-      renderer.patrolRouteEditMode = false;
-      const r = sim.clearPlayerPatrolWaypoints();
-      actorsMgr.applyPlayerCustomPatrolRoute?.();
-      if (r.msg) sim.pushEvent(`【巡逻路线】${r.msg}`);
-      audio.play('click');
-      refreshAll();
-    });
-    $('btn-outpost-build-mode')?.addEventListener('click', () => {
-      audio.unlock();
-      patrolRouteEditMode = false;
-      renderer.patrolRouteEditMode = false;
-      outpostBuildMode = !outpostBuildMode;
-      audio.play('click');
-      refreshAll();
-    });
-    $('outpost-manage-list')?.addEventListener('click', (e) => {
-      const btn = e.target.closest?.('button[data-op-act]');
-      if (!btn) return;
-      audio.unlock();
-      const act = btn.dataset.opAct;
-      const opId = btn.dataset.opId;
-      let res = null;
-      if (act === 'add5') res = sim.assignOutpostGarrison(opId, 5);
-      else if (act === 'sub5') res = sim.assignOutpostGarrison(opId, -5);
-      else if (act === 'mobilize') res = actorsMgr.mobilizeFromOutpost(opId);
-      else if (act === 'patrol_base') {
-        res = sim.setPatrolBaseOutpost(sim.patrolBaseOutpostId === opId ? null : opId);
-        actorsMgr.applyPlayerCustomPatrolRoute?.();
-      } else if (act === 'caravan_hq') {
-        res = sim.setCaravanHomeOutpost(sim.caravanHomeOutpostId === opId ? null : opId);
-      }
-      if (res && !res.ok && res.msg) sim.emitToast?.(res.msg);
-      audio.play(res?.ok ? 'policy' : 'click');
       refreshAll();
     });
 
@@ -6490,19 +6256,6 @@ window.HedongHUD = (() => {
       audio.play('click');
       refreshAll();
     });
-    for (const k of ['grain', 'salt', 'wealth', 'wood', 'copper']) {
-      $(`export-allow-${k}`)?.addEventListener('change', (e) => {
-        audio.unlock();
-        sim.setPlayerExportRule(k, { allowSell: Boolean(e.target.checked) });
-        audio.play('click');
-        refreshAll();
-      });
-      $(`export-floor-${k}`)?.addEventListener('change', (e) => {
-        const val = Math.max(0, Math.round(Number(e.target.value) || 0));
-        sim.setPlayerExportRule(k, { floor: val });
-        refreshAll();
-      });
-    }
     $('winter-labor-select')?.addEventListener('change', (e) => {
       sim.setWinterLaborTarget(e.target.value);
       tutWinterTouched = true;
@@ -7319,17 +7072,6 @@ window.HedongHUD = (() => {
       }
       refreshAll();
     });
-    $('btn-scout-dir-go')?.addEventListener('click', () => {
-      audio.unlock();
-      const dirKey = $('scout-dir-select')?.value || 'E';
-      const r = actorsMgr.dispatchDirectionalScout(dirKey);
-      if (!r.ok && r.msg) {
-        sim.pushEvent(r.msg);
-        sim.emitToast(r.msg);
-      }
-      audio.play(r.ok ? 'march' : 'click');
-      refreshAll();
-    });
     for (const [elId, expType] of [['btn-exp-salt', 'salt'], ['btn-exp-mine', 'mine']]) {
       $(elId).addEventListener('click', () => {
         audio.unlock();
@@ -8029,7 +7771,7 @@ window.HedongHUD = (() => {
       inspectedProvId,
       lastInspectTargetKind,
     });
-    return { sim, actorsMgr, renderer, audio, eventEngine, ledger, campaign, companionAgent, start, destroy, returnToTitle, quitGame, refreshAll, refreshAutoTick, flushActiveSidePanel, saveSlot, loadSlot, advanceOneDay, jumpToNextWarEvent, getMsPerDay, tutorial, testPanel, perf, navigateTo, setSubTab, switchTab, getUiState };
+    return { sim, actorsMgr, renderer, audio, eventEngine, ledger, start, destroy, returnToTitle, quitGame, refreshAll, refreshAutoTick, flushActiveSidePanel, saveSlot, loadSlot, advanceOneDay, jumpToNextWarEvent, getMsPerDay, tutorial, testPanel, perf, navigateTo, setSubTab, switchTab, getUiState };
   }
 
   return { createGameController };

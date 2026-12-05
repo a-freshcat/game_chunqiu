@@ -244,20 +244,20 @@ window.HedongSim = (() => {
         const calTier = isGaoluo ? 3 : (c.tier || 2);
         const calNomadType = isGaoluo ? 'nomad_great' : (c.nomadType || 'nomad_tribe');
         const calTroops = isGaoluo
-          ? 340
+          ? 880
           : (isWeinanRong
-            ? 320
+            ? 820
             : (isBeiyuan
-              ? 280
+              ? 760
               : (c.id === 'camp_rong_luochuan'
-                ? 140
+                ? 310
                 : (c.id === 'camp_exp_north_w'
-                  ? 120
+                  ? 260
                   : (c.id === 'camp_rong_dali'
-                    ? 36
+                    ? 65
                     : ((calNomadType === 'nomad_great' || calTier >= 3)
-                      ? 260
-                      : ((calNomadType === 'nomad_band' || calTier === 1) ? (cIdx % 2 === 0 ? 28 : 38) : (cIdx % 2 === 0 ? 95 : 125))))))));
+                      ? 720
+                      : ((calNomadType === 'nomad_band' || calTier === 1) ? (cIdx % 2 === 0 ? 42 : 55) : (cIdx % 2 === 0 ? 210 : 245))))))));
         return {
           ...c,
           nomadType: calNomadType,
@@ -346,13 +346,7 @@ window.HedongSim = (() => {
       this.taxRate = 0.25;
       this.households = { core: 5, inlaw: 4, external: 0, serf: 6 };
       this.labor = { farm: 10, water: 2, craft: 1, guard: 2, road: 0, trade: 0, salt: 0, recon: 0, patrol: 0 };
-      this.tradeConfig = {
-        buyGoal: 'smart',
-        sellCargo: 'smart',
-        routePref: 'smart',
-        priorityTargetId: null,
-        exportPolicy: this._createDefaultExportPolicy(),
-      };
+      this.tradeConfig = { buyGoal: 'smart', sellCargo: 'smart', routePref: 'smart', priorityTargetId: null };
       this.moneyRecruitConfig = this._defaultMoneyRecruitConfig();
       this.moneyRecruitAutoStats = this._defaultMoneyRecruitAutoStats();
       this.lastToast = null;
@@ -470,10 +464,6 @@ window.HedongSim = (() => {
       this.reformCooldown = 0;
       this.casualtyFifths = 0;
       this.patrolGuardState = { unlocked: false, hp: 0, mode: 'patrol', inDefenseZone: false, inSiegeZone: false, liveDefenseHp: 0 };
-      this.frontierOutposts = [];
-      this.customPatrolWaypoints = [];
-      this.patrolBaseOutpostId = null;
-      this.caravanHomeOutpostId = null;
       this.farmSeasonWork = {
         springDays: 0,
         springHhDays: 0,
@@ -548,7 +538,6 @@ window.HedongSim = (() => {
       this.polityTruces = {};
       this.aiExpansionConfig = { postWarCooldownSeasons: 4, repelledTargetExtraSeasons: 6 };
       this.aiExpansionState = this._createDefaultAiExpansionState();
-      this.companionSeat = null;
       this.playerOffensiveWars = {};
       this.cbFabrications = [];
       this.spyMissions = [];
@@ -1440,11 +1429,6 @@ window.HedongSim = (() => {
         if (s.isVassal || s.subType === 'vassal') return 'vassal';
         return 'player';
       }
-      if (s.owner === 'companion') {
-        if (this.isSettlementHostile(s)) return 'hostile';
-        if (this.getNpcAlliance(s.id)) return 'friendly';
-        return 'quwo';
-      }
       if (this.isSettlementHostile(s)) return 'hostile';
       if (s.owner === 'jieyi') return 'friendly';
       if (s.owner === 'quwo') return 'quwo';
@@ -1708,262 +1692,6 @@ window.HedongSim = (() => {
         ? 7
         : ((s.id && this.hegemonStatus?.capitalId === s.id && (Number(s.tier) || 1) >= 6) ? 7 : (s.tier || 1));
       return this.getSettlementTierSpec(effTier).patrolRadius || 14;
-    }
-
-    _initFrontierOutposts() {
-      this.frontierOutposts = [];
-      const specs = [
-        { id: 'outpost_jieyi_east', homeId: 'cap_jieyi', owner: 'jieyi', polityKey: 'jieyi', name: '解邑东戍', garrison: 16 },
-        { id: 'outpost_quwo_north', homeId: 'town_quwo', owner: 'quwo', polityKey: 'quwo', name: '曲沃北戍', garrison: 18 },
-        { id: 'outpost_yi_north', homeId: 'cap_yi', owner: 'jin_yi', polityKey: 'jin_yi', name: '翼城北戍', garrison: 16 },
-        { id: 'outpost_huo_north', homeId: 'town_huo', owner: 'state_huo', polityKey: 'state_huo', name: '霍邑关戍', garrison: 14 },
-        { id: 'outpost_liang_west', homeId: 'town_liang', owner: 'state_liang', polityKey: 'state_liang', name: '少梁西戍', garrison: 14 },
-        { id: 'outpost_rui_west', homeId: 'town_rui', owner: 'state_rui', polityKey: 'state_rui', name: '大荔西戍', garrison: 14 },
-      ];
-      const activeCamps = (this.nomadCamps || []).filter((c) => !c.cleared && c.anchor_id);
-      const occupied = new Set();
-      for (const s of this.settlements || []) {
-        if (!s.is_reserved_slot && s.anchor_id) occupied.add(s.anchor_id);
-      }
-      for (const c of activeCamps) occupied.add(c.anchor_id);
-
-      for (const sp of specs) {
-        const home = this.settlementById.get(sp.homeId);
-        if (!home || home.is_reserved_slot || !home.anchor_id) continue;
-        const hp = this.provById.get(home.anchor_id);
-        if (!hp?.centroid_200) continue;
-        let nearestCamp = null;
-        let bestD2 = Infinity;
-        for (const c of activeCamps) {
-          const cp = this.provById.get(c.anchor_id);
-          if (!cp?.centroid_200) continue;
-          const d2 = (cp.centroid_200[0] - hp.centroid_200[0]) ** 2 + (cp.centroid_200[1] - hp.centroid_200[1]) ** 2;
-          if (d2 < bestD2) {
-            bestD2 = d2;
-            nearestCamp = cp;
-          }
-        }
-        const ring = this.bfsGraphDist([home.anchor_id], false, 7);
-        let bestTile = null;
-        let bestScore = -Infinity;
-        for (const [tid, dist] of ring.entries()) {
-          if (dist < 4 || dist > 7 || occupied.has(tid)) continue;
-          const p = this.provById.get(tid);
-          if (!p || !p.passable || !p.centroid_200) continue;
-          let sc = p.is_official_road ? 12 : 0;
-          if (nearestCamp?.centroid_200) {
-            const dCamp = Math.hypot(p.centroid_200[0] - nearestCamp.centroid_200[0], p.centroid_200[1] - nearestCamp.centroid_200[1]);
-            sc -= dCamp * 1.5;
-          }
-          if (sc > bestScore) {
-            bestScore = sc;
-            bestTile = p;
-          }
-        }
-        if (!bestTile) continue;
-        occupied.add(bestTile.id);
-        this.frontierOutposts.push({
-          id: sp.id,
-          name: sp.name,
-          owner: sp.owner,
-          polityKey: sp.polityKey,
-          homeSettlementId: home.id,
-          anchor_id: bestTile.id,
-          pos_200: [...bestTile.centroid_200],
-          pos_px: bestTile.centroid_px ? [...bestTile.centroid_px] : [bestTile.centroid_200[0] * 16, bestTile.centroid_200[1] * 16],
-          garrisonMen: sp.garrison,
-          maxGarrison: 24,
-          alertRadius: 3,
-          patrolRadius: 12,
-          builtDay: 1,
-        });
-      }
-    }
-
-    getPlayerOutposts() {
-      return (this.frontierOutposts || []).filter((o) => o.owner === 'player');
-    }
-
-    getFrontierOutpostAtTile(tileId) {
-      return (this.frontierOutposts || []).find((o) => o.anchor_id === tileId) || null;
-    }
-
-    getPatrolBaseAnchorId() {
-      if (this.patrolBaseOutpostId) {
-        const op = this.getPlayerOutposts().find((o) => o.id === this.patrolBaseOutpostId);
-        if (op) return op.anchor_id;
-      }
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      return ps?.anchor_id ?? null;
-    }
-
-    getCaravanHomeAnchorId() {
-      if (this.caravanHomeOutpostId) {
-        const op = this.getPlayerOutposts().find((o) => o.id === this.caravanHomeOutpostId);
-        if (op) return op.anchor_id;
-      }
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      return ps?.anchor_id ?? null;
-    }
-
-    canBuildOutpost(tileId) {
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      if (this.phase !== 'playing' || !ps) return { ok: false, msg: '须先立邑定居。' };
-      const effTier = this.getEffectiveDisplayTier(ps);
-      if (effTier < 4) return { ok: false, msg: `须主邑升至 T4（邑）方可设立边防前哨（当前 T${effTier}）。` };
-      if (this.getPlayerOutposts().length >= 2) return { ok: false, msg: '最多同时设立 2 座边防前哨。' };
-      if ((this.resources?.wood || 0) < 40 || (this.resources?.wealth || 0) < 30) {
-        return { ok: false, msg: '修建边防前哨需 40 木石 + 30 财货。' };
-      }
-      const p = this.provById.get(tileId);
-      if (!p || !p.passable || p.isFloodedNow) return { ok: false, msg: '所选地块不可通行或正在泛滥，无法筑哨。' };
-      if (this.settlements.some((s) => !s.is_reserved_slot && (s.anchor_id === tileId || (s.tiles || []).includes(tileId)))) {
-        return { ok: false, msg: '不可在已有聚落地块上修建前哨。' };
-      }
-      if ((this.nomadCamps || []).some((c) => !c.cleared && c.anchor_id === tileId)) {
-        return { ok: false, msg: '不可在蛮族营地直接修建前哨。' };
-      }
-      if (this.getFrontierOutpostAtTile(tileId)) {
-        return { ok: false, msg: '此处已有边防前哨。' };
-      }
-      const maxRange = Math.max(16, this.getPatrolRadiusForSettlement(ps));
-      const dMap = this.bfsGraphDist([ps.anchor_id], false, maxRange);
-      const dist = dMap.get(tileId);
-      if (dist === undefined || dist < 3) {
-        return { ok: false, msg: `前哨须建在距主邑 3–${maxRange} 格的可达边境地块上。` };
-      }
-      return { ok: true, dist, prov: p, msg: '' };
-    }
-
-    buildOutpost(tileId, customName = null) {
-      const chk = this.canBuildOutpost(tileId);
-      if (!chk.ok) return chk;
-      const ps = this.settlementById.get(this.playerSettlementId);
-      const p = chk.prov;
-      this.resources.wood = Number(((this.resources.wood || 0) - 40).toFixed(1));
-      this.resources.wealth = Number(((this.resources.wealth || 0) - 30).toFixed(1));
-      const idx = this.getPlayerOutposts().length + 1;
-      const basePlace = (p.name || `边关${idx}`).replace(/_\d+$/, '');
-      const outpost = {
-        id: `outpost_player_${Date.now().toString(36)}_${idx}`,
-        name: customName || `${basePlace}前哨`,
-        owner: 'player',
-        polityKey: 'player',
-        homeSettlementId: ps.id,
-        anchor_id: p.id,
-        pos_200: [...(p.centroid_200 || [100, 75])],
-        pos_px: p.centroid_px ? [...p.centroid_px] : [(p.centroid_200?.[0] || 100) * 16, (p.centroid_200?.[1] || 75) * 16],
-        garrisonMen: 0,
-        maxGarrison: 30,
-        alertRadius: 3,
-        patrolRadius: 12,
-        builtDay: this.totalDays || 1,
-      };
-      this.frontierOutposts.push(outpost);
-      this.revealAroundProvs([p.id], 3, true);
-      this.pushEvent(`【边防前哨落成】耗 40 木石、30 财于【${basePlace}】筑成「${outpost.name}」，可屯兵拉军、前置巡逻或设作商队总部！`);
-      return { ok: true, outpost, msg: `已筑成「${outpost.name}」。` };
-    }
-
-    assignOutpostGarrison(outpostId, delta) {
-      const op = this.getPlayerOutposts().find((o) => o.id === outpostId);
-      if (!op) return { ok: false, msg: '未找到指定我方前哨。' };
-      const d = Math.round(Number(delta) || 0);
-      if (d === 0) return { ok: false, msg: '调兵数量不能为 0。' };
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      const maxArmy = ps ? this.getSettlementMaxArmyCap(ps) : 20;
-      const curGarrisonAll = this.getPlayerOutposts().reduce((s, o) => s + (o.garrisonMen || 0), 0);
-      if (d > 0) {
-        const room = Math.max(0, (op.maxGarrison || 30) - (op.garrisonMen || 0));
-        const capRoom = Math.max(0, maxArmy - (this.mobilizedHouseholds || 0) - curGarrisonAll);
-        const add = Math.min(d, room, capRoom);
-        if (add <= 0) return { ok: false, msg: '前哨屯兵已满或本邑可征兵额不足。' };
-        op.garrisonMen = (op.garrisonMen || 0) + add;
-        this.pushEvent(`【前哨屯兵】调派 ${add} 名征召兵入驻「${op.name}」（当前驻军 ${op.garrisonMen}/${op.maxGarrison}）。`);
-        return { ok: true, added: add, garrisonMen: op.garrisonMen };
-      }
-      const sub = Math.min(Math.abs(d), op.garrisonMen || 0);
-      if (sub <= 0) return { ok: false, msg: '前哨当前无驻军可撤回。' };
-      op.garrisonMen -= sub;
-      this.pushEvent(`【前哨撤兵】自「${op.name}」撤回 ${sub} 名驻军归籍（余 ${op.garrisonMen} 人）。`);
-      return { ok: true, removed: sub, garrisonMen: op.garrisonMen };
-    }
-
-    setPatrolBaseOutpost(outpostId = null) {
-      if (!outpostId) {
-        this.patrolBaseOutpostId = null;
-        this.customPatrolWaypoints = [];
-        this.pushEvent('【巡卫归本】我方巡逻卫队已恢复以主邑为基地巡防。');
-        return { ok: true, baseOutpostId: null };
-      }
-      const op = this.getPlayerOutposts().find((o) => o.id === outpostId);
-      if (!op) return { ok: false, msg: '未找到指定前哨。' };
-      this.patrolBaseOutpostId = op.id;
-      this.customPatrolWaypoints = [];
-      this.pushEvent(`【前哨前置巡逻】我方巡逻卫队改以「${op.name}」为基地就地巡防，无需频繁往返主城！`);
-      return { ok: true, baseOutpostId: op.id };
-    }
-
-    setCaravanHomeOutpost(outpostId = null) {
-      if (!outpostId) {
-        this.caravanHomeOutpostId = null;
-        this.pushEvent('【商队归主城】商队发车总部已切回主邑。');
-        return { ok: true, caravanHomeOutpostId: null };
-      }
-      const op = this.getPlayerOutposts().find((o) => o.id === outpostId);
-      if (!op) return { ok: false, msg: '未找到指定前哨。' };
-      this.caravanHomeOutpostId = op.id;
-      this.pushEvent(`【商队总部前置】自动与手动商队已改以「${op.name}」为总部发车与归仓！`);
-      return { ok: true, caravanHomeOutpostId: op.id };
-    }
-
-    setPlayerPatrolWaypoints(tileIds = []) {
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      if (!ps) return { ok: false, msg: '尚未立邑。' };
-      const baseAnchor = this.getPatrolBaseAnchorId() || ps.anchor_id;
-      const radius = this.patrolBaseOutpostId ? 12 : this.getPatrolRadiusForSettlement(ps);
-      const zone = this.bfsGraphDist([baseAnchor], false, radius);
-      const valid = [];
-      for (const rawId of tileIds || []) {
-        const tid = Number(rawId);
-        if (!Number.isInteger(tid) || !zone.has(tid) || valid.includes(tid)) continue;
-        const p = this.provById.get(tid);
-        if (!p || !p.passable) continue;
-        valid.push(tid);
-        if (valid.length >= 8) break;
-      }
-      if (valid.length < 2) {
-        return { ok: false, msg: `请在巡逻半径（${radius} 格）内至少选定 2 个可达航点。` };
-      }
-      this.customPatrolWaypoints = valid;
-      return { ok: true, waypoints: [...valid], msg: `已设定自定义巡逻路线（${valid.length} 个航点）。` };
-    }
-
-    addPlayerPatrolWaypoint(tileId) {
-      const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
-      if (!ps) return { ok: false, msg: '尚未立邑。' };
-      const baseAnchor = this.getPatrolBaseAnchorId() || ps.anchor_id;
-      const radius = this.patrolBaseOutpostId ? 12 : this.getPatrolRadiusForSettlement(ps);
-      const zone = this.bfsGraphDist([baseAnchor], false, radius);
-      const tid = Number(tileId);
-      const p = this.provById.get(tid);
-      if (!p || !p.passable || !zone.has(tid)) {
-        return { ok: false, msg: `航点超出巡逻半径（${radius} 格）或不可通行。` };
-      }
-      this.customPatrolWaypoints ||= [];
-      if (this.customPatrolWaypoints.includes(tid)) {
-        return { ok: false, msg: '该航点已在巡逻路线中。' };
-      }
-      if (this.customPatrolWaypoints.length >= 8) {
-        return { ok: false, msg: '自定义巡逻路线最多支持 8 个航点。' };
-      }
-      this.customPatrolWaypoints.push(tid);
-      return { ok: true, waypoints: [...this.customPatrolWaypoints], msg: `已添加第 ${this.customPatrolWaypoints.length} 个巡逻航点（${p.name || '#' + tid}）。` };
-    }
-
-    clearPlayerPatrolWaypoints() {
-      this.customPatrolWaypoints = [];
-      return { ok: true, msg: '已恢复自动护边巡逻路线（优先防蛮族 → 土匪 → 治政倾向）。' };
     }
 
     getMainLevyBaseHouseholds() {
@@ -2664,9 +2392,6 @@ window.HedongSim = (() => {
       if (ownerOrFaction === 'player' || ownerOrFaction === 'player_bandit') {
         return { key: 'player', short: '本宗', label: '本宗领地（翠绿自治）', color: '#7fc087' };
       }
-      if (ownerOrFaction === 'companion') {
-        return { key: 'companion', short: '陪玩', label: 'AI 陪玩势力', color: '#b88ad6' };
-      }
       if (ownerOrFaction === 'jieyi') {
         if (this.diplomacy.jieyi === 'hostile') {
           return { key: 'hostile', short: '敌对', label: '★ 大城 · 解邑城（已全面翻红交战！）', color: '#ff5d4a' };
@@ -2751,13 +2476,7 @@ window.HedongSim = (() => {
       this.taxRate = Number(this.keyIndex.default_tax_rate['基准数值']) || 0.25;
       this.households = { core: 5, inlaw: 4, external: 0, serf: 6 };
       this.labor = { farm: 10, water: 2, craft: 1, guard: 2, road: 0, trade: 0, salt: 0, recon: 0, patrol: 0 };
-      this.tradeConfig = {
-        buyGoal: 'smart',
-        sellCargo: 'smart',
-        routePref: 'smart',
-        priorityTargetId: null,
-        exportPolicy: this._createDefaultExportPolicy(),
-      };
+      this.tradeConfig = { buyGoal: 'smart', sellCargo: 'smart', routePref: 'smart', priorityTargetId: null };
       this.moneyRecruitConfig = this._defaultMoneyRecruitConfig();
       this.moneyRecruitAutoStats = this._defaultMoneyRecruitAutoStats();
       this.lastToast = null;
@@ -2780,10 +2499,6 @@ window.HedongSim = (() => {
       this.settlementById = new Map(this.settlements.map((s) => [s.id, s]));
       this.nomadCamps = [...this._nomadTemplates.values()].map((tpl) => JSON.parse(JSON.stringify(tpl)));
       for (const camp of this.nomadCamps) this.ensureNomadStock(camp);
-      this.customPatrolWaypoints = [];
-      this.patrolBaseOutpostId = null;
-      this.caravanHomeOutpostId = null;
-      this._initFrontierOutposts();
       this.fixedOfficialCorridors = null;
       this._randomizeNpcVillages();
       this._buildOfficialRoadNetwork();
@@ -2835,9 +2550,6 @@ window.HedongSim = (() => {
       this.playerShortageStreak = 0;
       this.aiExpansionConfig = { postWarCooldownSeasons: 4, repelledTargetExtraSeasons: 6 };
       this.aiExpansionState = this._createDefaultAiExpansionState();
-      this.companionSeat = opts?.companionSandbox
-        ? this._createCompanionSeat(opts.companionRoute || route, opts.companionDifficulty || difficulty)
-        : null;
 
       if (this.spectatorMode) {
         this.playerSettlementId = null;
@@ -5884,10 +5596,10 @@ window.HedongSim = (() => {
 
     foundSettlement(tileId, owner = 'player', name = null, _targetTiles = 6, opts = {}) {
       const main = owner === 'player' && !opts.isKinBranch && !opts.keepMain;
-      const isPlayerBanditMain = Boolean((main && this.route === 'bandit') || (opts.isCompanionMain && opts.banditStronghold));
+      const isPlayerBanditMain = Boolean(main && this.route === 'bandit');
       const requireW = opts.requireWater !== undefined ? opts.requireWater : (owner === 'player' && this.route === 'farm');
       const plan = this.previewSettlementFounding(tileId, requireW, {
-        main: main || Boolean(opts.isCompanionMain),
+        main,
         reservationId: opts.reservationId,
         banditStronghold: isPlayerBanditMain,
       });
@@ -5977,9 +5689,7 @@ window.HedongSim = (() => {
       if (opts.initialStock) newObj.stock = { ...opts.initialStock };
       this.ensureSettlementStock(newObj);
 
-      if (opts.isCompanionMain) {
-        this.pushEvent(`【诸方新立】远方新立一邑【${sName}】（${claimed.length} 细地），虚实尚待斥候探明。`);
-      } else if (owner === 'player' && !isKinBranch && !opts.keepMain) {
+      if (owner === 'player' && !isKinBranch && !opts.keepMain) {
         this.playerSettlementId = sid;
         this.settlementRelations[sid] = 100;
         this.hostileSettlementIds.delete(sid);
@@ -6065,114 +5775,7 @@ window.HedongSim = (() => {
       return true;
     }
 
-    getRoadConstructionOptions(seatId = 'player', opts = {}) {
-      const s = seatId === 'player'
-        ? (this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null)
-        : this.getSeatSettlement(seatId);
-      if (!s || s.is_reserved_slot) return [];
-      const anchorP = this.provById.get(s.anchor_id);
-      if (!anchorP) return [];
-      const limit = Math.max(1, Math.min(12, Number(opts.limit) || (seatId === 'player' ? 8 : 4)));
-      const seat = seatId === 'player' ? null : this.getSeatState(seatId);
-      const exploredSet = seatId === 'player'
-        ? (this.exploredProvIds instanceof Set ? this.exploredProvIds : new Set())
-        : new Set([...(seat?.exploredProvIds || []), ...(seat?.visibleProvIds || [])]);
-
-      const bfsAll = () => {
-        const q = [s.anchor_id];
-        const prev = new Map([[s.anchor_id, null]]);
-        let head = 0;
-        let firstRoadId = null;
-        while (head < q.length) {
-          const u = q[head++];
-          if (u !== s.anchor_id && firstRoadId === null && this.provById.get(u)?.is_official_road) {
-            firstRoadId = u;
-          }
-          const pu = this.provById.get(u);
-          if (!pu) continue;
-          for (const nb of pu.neighbors) {
-            if (prev.has(nb.id) || (nb.crossing === 'river' && !this.hasBridgeBetween(u, nb.id))) continue;
-            const np = this.provById.get(nb.id);
-            if (!np || !np.passable) continue;
-            prev.set(nb.id, u);
-            q.push(nb.id);
-          }
-        }
-        const trace = (goalId) => {
-          if (goalId === null || !prev.has(goalId)) return null;
-          const path = [];
-          let cur = goalId;
-          while (cur !== null) {
-            path.push(cur);
-            cur = prev.get(cur);
-          }
-          return path.reverse();
-        };
-        return { firstRoadId, trace };
-      };
-
-      const { firstRoadId, trace } = bfsAll();
-      const options = [];
-      if (!anchorP.is_official_road && firstRoadId !== null) {
-        const routeIds = trace(firstRoadId);
-        if (routeIds && routeIds.length >= 2) {
-          const targetProv = this.provById.get(firstRoadId);
-          const pendingIds = [...routeIds].reverse().filter((id) => !this.provById.get(id)?.is_official_road);
-          if (pendingIds.length > 0) {
-            const roadLabel = exploredSet.has(firstRoadId) && targetProv?.name ? targetProv.name : '主官道';
-            options.push({
-              key: 'main_road',
-              targetId: null,
-              targetName: roadLabel,
-              title: `${s.name} → ${roadLabel}（接通主官道）`,
-              routeIds,
-              pendingIds,
-              builtIds: [],
-              distance: pendingIds.length,
-            });
-          }
-        }
-      }
-
-      const branches = [];
-      for (const other of this.settlements) {
-        if (other.is_reserved_slot || other.id === s.id || other.kind === 'bandit') continue;
-        const ap = this.provById.get(other.anchor_id);
-        if (!ap || ap.is_official_road) continue;
-        const known = seatId === 'player'
-          ? (Boolean(other.discoveredByPlayer) || (other.tiles || [other.anchor_id]).some((tid) => exploredSet.has(tid)))
-          : (other.tiles || [other.anchor_id]).some((tid) => exploredSet.has(tid));
-        if (!known) continue;
-        const routeIds = trace(other.anchor_id);
-        if (!routeIds || routeIds.length < 2) continue;
-        const pendingIds = routeIds.filter((id) => !this.provById.get(id)?.is_official_road);
-        if (pendingIds.length === 0) continue;
-        branches.push({
-          key: other.id,
-          targetId: other.id,
-          targetName: other.name,
-          title: `${s.name} → ${other.name}（新辟官道支线）`,
-          routeIds,
-          pendingIds,
-          builtIds: [],
-          distance: pendingIds.length,
-        });
-      }
-      branches.sort((a, b) => a.distance - b.distance);
-      for (const b of branches) {
-        if (options.length >= limit) break;
-        options.push(b);
-      }
-      return options;
-    }
-
-    findRoadConstructionPlan(targetKey = null) {
-      const options = this.getRoadConstructionOptions('player', { limit: 12 });
-      if (targetKey) {
-        const picked = options.find((o) => o.key === targetKey || o.targetId === targetKey);
-        if (picked) return picked;
-      }
-      if (options.length > 0) return options[0];
+    findRoadConstructionPlan() {
       const ps = this.playerSettlementId ? this.settlementById.get(this.playerSettlementId) : null;
       if (!ps) return null;
       const anchorP = this.provById.get(ps.anchor_id);
@@ -6238,16 +5841,16 @@ window.HedongSim = (() => {
       };
     }
 
-    startRoadProject(targetKey = null) {
+    startRoadProject() {
       if (this.phase !== 'playing' || !this.playerSettlementId) {
         return { ok: false, msg: '须先立村定居，方能兴工筑路。' };
       }
       if (this.roadProject && this.roadProject.active) {
         return { ok: false, msg: '已有官道工程正在修筑中。' };
       }
-      const plan = this.findRoadConstructionPlan(targetKey);
+      const plan = this.findRoadConstructionPlan();
       if (!plan || plan.pendingIds.length === 0) {
-        return { ok: false, msg: '周边已探明诸村皆已贯通官道，暂无需修筑。' };
+        return { ok: false, msg: '周边诸村皆已贯通官道，暂无需修筑。' };
       }
       if (this.resources.wood < 20) {
         return { ok: false, msg: '修路所需木石料不足（需 20 木石）。' };
@@ -6256,29 +5859,25 @@ window.HedongSim = (() => {
       this.labor.road = 0; // 开工默认 0 户，需玩家于人力调度加派
       this.roadProject = {
         active: true,
-        key: plan.key || targetKey || 'default',
         title: plan.title,
         routeIds: plan.routeIds,
         pendingIds: plan.pendingIds,
         builtIds: [],
         tileProgress: 0,
         totalTiles: plan.pendingIds.length,
-        stalledReason: null,
       };
       this.pushEvent(`【动工筑路】开启「${plan.title}」（共 ${plan.pendingIds.length} 细地，耗 20 木石）；请于「人力调度」调拨民夫（人越多修越快）。`);
-      return { ok: true, msg: '官道工程已立项（默认 0 户，请在人力调度加派筑路民夫）。', project: this.roadProject };
+      return { ok: true, msg: '官道工程已立项（默认 0 户，请在人力调度加派筑路民夫）。' };
     }
 
     cancelRoadProject() {
       if (!this.roadProject) return { ok: false };
-      const freed = this.labor.road || 0;
+      const freed = this.labor.road;
       this.labor.road = 0;
       const title = this.roadProject.title;
-      const builtCnt = this.roadProject.builtIds?.length || 0;
-      const totalCnt = this.roadProject.totalTiles || builtCnt;
       this.roadProject = null;
-      this.pushEvent(`【取消筑路】「${title}」已取消（已修 ${builtCnt}/${totalCnt} 格）；${freed > 0 ? `${freed} 户修路民夫已归还待分配。` : '无在岗修路民夫。'}`);
-      return { ok: true, msg: `已取消「${title}」，返还 ${freed} 户人力。` };
+      this.pushEvent(`【暂停筑路】已中止「${title}」，${freed} 户筑路民夫归还待分配。`);
+      return { ok: true, msg: `已停工，返还 ${freed} 户人力。` };
     }
 
     isRoadProjectMissingBridge() {
@@ -6292,22 +5891,9 @@ window.HedongSim = (() => {
 
     stepRoadProjectDay() {
       const rp = this.roadProject;
-      if (!rp || !rp.active) return { builtTile: false, completed: false };
-      if (this.isRoadProjectMissingBridge()) {
-        if (rp.stalledReason !== 'missing_bridge') {
-          rp.stalledReason = 'missing_bridge';
-          this.pushEvent(`【筑路停工】「${rp.title}」因跨河缺桥暂缓施工（余 ${rp.pendingIds.length} 格未修），请先架桥。`);
-        }
-        return { builtTile: false, completed: false, stalled: 'missing_bridge' };
+      if (!rp || !rp.active || this.labor.road <= 0 || this.isRoadProjectMissingBridge()) {
+        return { builtTile: false, completed: false };
       }
-      if ((this.labor.road || 0) <= 0) {
-        if (rp.stalledReason !== 'no_labor') {
-          rp.stalledReason = 'no_labor';
-          this.pushEvent(`【筑路停工】「${rp.title}」因缺人停工（当前 0 户在岗，余 ${rp.pendingIds.length} 格未修），调拨民夫后自动复工。`);
-        }
-        return { builtTile: false, completed: false, stalled: 'no_labor' };
-      }
-      rp.stalledReason = null;
       const corveeMult = (this.corveeActiveSeasons || 0) > 0 ? 2.0 : 1.0;
       rp.tileProgress += this.labor.road * 8 * this.getWorkEfficiency() * corveeMult;
       let builtTile = false;
@@ -6347,720 +5933,6 @@ window.HedongSim = (() => {
         return { builtTile: true, completed: true };
       }
       return { builtTile, completed: false };
-    }
-
-    _createCompanionSeat(route = 'farm', difficulty = 'easy') {
-      const optCol = difficulty === 'easy' ? '选项A：略存余资（前3年宽裕）' : '选项B：仓皇避祸（前3年硬核）';
-      const grain = Number(this.keyIndex?.init_public_grain?.[optCol]) || (difficulty === 'easy' ? 500 : 350);
-      const salt = Number(this.keyIndex?.init_public_salt?.[optCol]) || (difficulty === 'easy' ? 60 : 35);
-      const wealth = Number(this.keyIndex?.init_wealth?.[optCol]) || (difficulty === 'easy' ? 120 : 60);
-      const wood = 180;
-      const copper = difficulty === 'easy' ? 12 : 4;
-      const taxRate = Number(this.keyIndex?.default_tax_rate?.['基准数值']) || 0.25;
-      return {
-        seatId: 'companion',
-        route: route === 'bandit' ? 'bandit' : 'farm',
-        difficulty: difficulty === 'hard' ? 'hard' : 'easy',
-        settlementId: null,
-        resources: { grain, salt, wealth, wood, copper },
-        households: { core: 5, inlaw: 4, external: 0, serf: 6 },
-        labor: { farm: 10, water: 2, craft: 1, guard: 2, road: 0, trade: 0, salt: 0, recon: 0, patrol: 0 },
-        taxRate,
-        stability: 60,
-        prestige: route === 'farm' ? 18 : 12,
-        roadProject: null,
-        grainBatches: [{ amount: grain, ageSeasons: 0 }],
-        shortageStreak: 0,
-        lastSeasonSummary: null,
-        exploredProvIds: [],
-        visibleProvIds: [],
-      };
-    }
-
-    getSeatState(seatId = 'player') {
-      if (seatId === 'player') {
-        return {
-          seatId: 'player',
-          route: this.route,
-          difficulty: this.difficulty,
-          settlementId: this.playerSettlementId,
-          resources: this.resources,
-          households: this.households,
-          labor: this.labor,
-          taxRate: this.taxRate,
-          stability: this.stability,
-          prestige: this.prestige,
-          roadProject: this.roadProject,
-        };
-      }
-      if (seatId === 'companion' && this.companionSeat) return this.companionSeat;
-      return null;
-    }
-
-    getSeatSettlement(seatId = 'player') {
-      const seat = this.getSeatState(seatId);
-      if (!seat?.settlementId) return null;
-      const s = this.settlementById.get(seat.settlementId);
-      return (s && !s.is_reserved_slot) ? s : null;
-    }
-
-    getSeatTotalHouseholds(seatId = 'player') {
-      if (seatId === 'player') return this.totalHouseholds();
-      const seat = this.getSeatState(seatId);
-      if (!seat?.households) return 0;
-      const hh = seat.households;
-      return Math.max(0, (hh.core || 0) + (hh.inlaw || 0) + (hh.external || 0) + (hh.serf || 0));
-    }
-
-    _syncCompanionSettlementSnapshot() {
-      const seat = this.companionSeat;
-      if (!seat?.settlementId) return null;
-      const s = this.settlementById.get(seat.settlementId);
-      if (!s || s.is_reserved_slot) return null;
-      s.households = this.getSeatTotalHouseholds('companion');
-      s.stability = Math.max(0, Math.min(100, Number((seat.stability ?? 60).toFixed(1))));
-      s.taxRate = seat.taxRate;
-      s.stock = {
-        grain: Math.max(0, Math.round(seat.resources.grain || 0)),
-        salt: Math.max(0, Number((seat.resources.salt || 0).toFixed(1))),
-        wealth: Math.max(0, Math.round(seat.resources.wealth || 0)),
-        wood: Math.max(0, Math.round(seat.resources.wood || 0)),
-        copper: Math.max(0, Math.round(seat.resources.copper || 0)),
-      };
-      return s;
-    }
-
-    getCompassDirection(fromProvId, toProvId) {
-      const a = this.provById.get(fromProvId);
-      const b = this.provById.get(toProvId);
-      const pa = Array.isArray(a?.centroid_200) ? a.centroid_200 : a?.pos_200;
-      const pb = Array.isArray(b?.centroid_200) ? b.centroid_200 : b?.pos_200;
-      if (!pa || !pb) return { key: 'unknown', label: '未知' };
-      const dx = Number(pb[0]) - Number(pa[0]);
-      const dy = Number(pb[1]) - Number(pa[1]);
-      if (!Number.isFinite(dx) || !Number.isFinite(dy) || (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4)) {
-        return { key: 'unknown', label: '未知' };
-      }
-      const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
-      const norm = ((deg % 360) + 360) % 360;
-      const sectors = [
-        { key: 'E', label: '东' },
-        { key: 'SE', label: '东南' },
-        { key: 'S', label: '南' },
-        { key: 'SW', label: '西南' },
-        { key: 'W', label: '西' },
-        { key: 'NW', label: '西北' },
-        { key: 'N', label: '北' },
-        { key: 'NE', label: '东北' },
-      ];
-      const idx = Math.floor(((norm + 22.5) % 360) / 45);
-      return sectors[idx] || { key: 'unknown', label: '未知' };
-    }
-
-    getSeatFoundingCandidates(seatId = 'companion', opts = {}) {
-      const seat = this.getSeatState(seatId);
-      if (!seat) return [];
-      const limit = Math.max(1, Math.min(16, Number(opts.limit) || 8));
-      const excludeSet = new Set(opts.excludeTileIds || []);
-      const isBandit = seat.route === 'bandit';
-      const requireWater = !isBandit;
-      const index = this._getTerritoryIndex();
-
-      // 第一阶段：O(N) 轻量初筛 + 按空间分桶选代表（避免对全图 11,000+ 格逐一跑完整 T6 领地 BFS 造成卡顿）
-      const buckets = new Map();
-      for (const p of this.provById.values()) {
-        if (!p?.passable || excludeSet.has(p.id)) continue;
-        if (isBandit && !this.isAmbushEligibleTerrain(p)) continue;
-        if (!isBandit && p.terrain_id > 4) continue;
-        if (p.owner !== 'unclaimed' && p.owner !== 'neutral') continue;
-        if (index.occupied.has(p.id) || index.camps.has(p.id)) continue;
-        if (p.kind === 'border_exit' || p.kind === 'tribe') continue;
-        const wInfo = this.getWaterTierInfo(p);
-        if (requireWater && !wInfo.okForFounding) continue;
-        const bx = Math.floor((p.centroid_200?.[0] || 0) / 28);
-        const by = Math.floor((p.centroid_200?.[1] || 0) / 28);
-        const bKey = `${bx}_${by}_${p.terrain_id}`;
-        const list = buckets.get(bKey);
-        if (!list) buckets.set(bKey, [{ p, wInfo }]);
-        else if (list.length < 3) list.push({ p, wInfo });
-      }
-      if (!buckets.size) return [];
-
-      const pool = [];
-      for (const list of buckets.values()) {
-        for (const item of list) pool.push(item);
-      }
-      pool.sort((a, b) => (
-        (isBandit ? (b.p.terrain_id - a.p.terrain_id) : (a.wInfo.wd - b.wInfo.wd))
-        || (a.p.zone - b.p.zone)
-        || (a.p.id - b.p.id)
-      ));
-
-      // 第二阶段：仅对代表池按需校验 previewSettlementFounding，凑齐 limit 个空间分散的合法候选即止
-      const picked = [];
-      const pickedPos = [];
-      const overflow = [];
-      const maxChecks = Math.min(pool.length, Math.max(48, limit * 12));
-      for (let i = 0; i < maxChecks && picked.length < limit; i++) {
-        const { p, wInfo } = pool[i];
-        const pos = p.centroid_200 || [0, 0];
-        const tooClose = pickedPos.some((op) => Math.hypot(op[0] - pos[0], op[1] - pos[1]) < 16);
-        const plan = this.previewSettlementFounding(p.id, requireWater, {
-          index,
-          main: true,
-          banditStronghold: isBandit,
-        });
-        if (!plan.ok) continue;
-        const cleanName = (p.orig_name || p.name || `地块#${p.id}`).replace(/空地|空位|_\d+/g, '').trim() || `河东地块#${p.id}`;
-        const pub = {
-          tileId: p.id,
-          name: cleanName,
-          zone: p.zone,
-          zoneLabel: ['内圈', '中圈', '外圈', '边陲'][p.zone] || '外圈',
-          terrainId: p.terrain_id,
-          terrain: this.getTerrainName(p.terrain_id),
-          waterDist: wInfo.wd,
-          waterTag: wInfo.tag,
-          floodRisk: this.getTileFloodRiskLabel ? this.getTileFloodRiskLabel(p) : (p.flood_prone ? '低洼易涝' : '高爽避涝'),
-          neighborGap: Number.isFinite(plan.gap) ? plan.gap : 4,
-          initialTiles: plan.initial.length,
-        };
-        if (tooClose) {
-          if (overflow.length < limit) overflow.push(pub);
-        } else {
-          picked.push(pub);
-          pickedPos.push(pos);
-        }
-      }
-      for (const item of overflow) {
-        if (picked.length >= limit) break;
-        picked.push(item);
-      }
-      return picked;
-    }
-
-    foundSeatSettlement(seatId, tileId, opts = {}) {
-      if (seatId === 'player') {
-        const created = this.foundSettlement(tileId, 'player', opts.name || null, 6, opts);
-        return created ? { ok: true, settlement: created, msg: `已于【${created.name}】立邑。` } : { ok: false, code: 'invalid_candidate', msg: '所选地块不满足建邑条件。' };
-      }
-      const seat = this.getSeatState(seatId);
-      if (!seat) return { ok: false, code: 'no_seat', msg: '未启用该势力席位。' };
-      if (seat.settlementId && this.settlementById.get(seat.settlementId) && !this.settlementById.get(seat.settlementId).is_reserved_slot) {
-        return { ok: false, code: 'already_founded', msg: '该势力已建邑，不可重复立邑。' };
-      }
-      const tid = Number(tileId);
-      if (!Number.isInteger(tid) || !this.provById.has(tid)) {
-        return { ok: false, code: 'invalid_candidate', msg: '候选地块编号无效，需重新选择。' };
-      }
-      const isBandit = seat.route === 'bandit';
-      const requireWater = !isBandit;
-      const check = this.previewSettlementFounding(tid, requireWater, { main: true, banditStronghold: isBandit });
-      if (!check.ok) {
-        return { ok: false, code: 'invalid_candidate', msg: check.reason || '候选地块已失效或冲突，需重新选择。' };
-      }
-      const anchorProv = this.provById.get(tid);
-      const cleanName = (anchorProv.orig_name || anchorProv.name || '').replace(/空地|空位|野地_\d+|_\d+|匪谷/g, '').trim();
-      const defaultName = opts.name
-        || (isBandit ? `${cleanName || '山险'}山寨` : `${cleanName || '河东'}小邑`);
-      const created = this.foundSettlement(tid, seatId, defaultName, 6, {
-        keepMain: true,
-        isCompanionMain: true,
-        requireWater,
-        banditStronghold: isBandit,
-        customHouseholds: this.getSeatTotalHouseholds(seatId),
-        initialStock: { ...seat.resources },
-      });
-      if (!created) {
-        return { ok: false, code: 'invalid_candidate', msg: '落地校验失败，请重新选择合法地点。' };
-      }
-      seat.settlementId = created.id;
-      created.owner = seatId;
-      created.relation = 'neutral';
-      created.discoveredByPlayer = Boolean(created.tiles.some((id) => this.isExplored(id)));
-      this.settlementRelations[created.id] = 0;
-      this.hostileSettlementIds.delete(created.id);
-      const sight = [...this.bfsGraphDist(created.tiles, false, 3).keys()];
-      seat.visibleProvIds = sight;
-      seat.exploredProvIds = [...new Set([...(seat.exploredProvIds || []), ...sight])];
-      this._syncCompanionSettlementSnapshot();
-      this.dirtyTerritory = true;
-      return { ok: true, settlement: created, msg: `已于【${created.name}】立邑（${created.tiles.length} 细地）。` };
-    }
-
-    adjustSeatLabor(seatId, slot, delta) {
-      if (seatId === 'player') {
-        const ok = this.adjustLabor(slot, delta);
-        return ok ? { ok: true, labor: { ...this.labor }, msg: '劳力分配已调整。' } : { ok: false, msg: '劳力分配不符合规则。' };
-      }
-      const seat = this.getSeatState(seatId);
-      const s = this.getSeatSettlement(seatId);
-      if (!seat || !s) return { ok: false, msg: '该势力尚未建邑，无法调整劳力。' };
-      if (!LABOR_SLOTS.includes(slot) || slot === 'guard') return { ok: false, msg: '不可直接调整该劳力槽位。' };
-      if (typeof delta !== 'number' || !Number.isFinite(delta) || !Number.isInteger(delta) || delta === 0) {
-        return { ok: false, msg: '劳力调整数量须为非零整数。' };
-      }
-      const total = this.getSeatTotalHouseholds(seatId);
-      const used = LABOR_SLOTS.reduce((acc, k) => acc + (seat.labor[k] || 0), 0);
-      if (slot === 'road' && delta > 0 && (!seat.roadProject || !seat.roadProject.active)) {
-        return { ok: false, msg: '尚未开工修路，不可调拨筑路民夫。' };
-      }
-      if (slot === 'salt' && delta > 0) return { ok: false, msg: '尚未解锁土法煎盐。' };
-      if (slot === 'farm' && delta > 0) {
-        const arableCap = this.getSettlementArableCap(s);
-        if ((seat.labor.farm || 0) + delta > arableCap) return { ok: false, msg: `农耕户数已达可耕地上限（${arableCap} 户）。` };
-      }
-      if (slot === 'recon' && (seat.labor.recon || 0) + delta > 2) return { ok: false, msg: '斥候编制上限为 2 户。' };
-      if (slot === 'patrol' && delta > 0 && (s.tier || 1) < 4) return { ok: false, msg: '须升至 T4 邑方能设常驻巡卫。' };
-      if (delta > 0 && used + delta > total) return { ok: false, msg: '空闲民户不足，须先从其他岗位调出。' };
-      if (delta < 0 && (seat.labor[slot] || 0) + delta < 0) return { ok: false, msg: '该岗位无可调出民户。' };
-      seat.labor[slot] = (seat.labor[slot] || 0) + delta;
-      return { ok: true, labor: { ...seat.labor }, msg: `已调整${slot}劳力（${delta > 0 ? '+' : ''}${delta} 户）。` };
-    }
-
-    shiftSeatLabor(seatId, fromSlot, toSlot, count = 1) {
-      const n = Math.max(1, Math.round(Number(count) || 1));
-      if (fromSlot === toSlot) return { ok: false, msg: '源岗位与目标岗位相同。' };
-      if (seatId === 'player') {
-        const before = { ...this.labor };
-        if (!this.adjustLabor(fromSlot, -n)) return { ok: false, msg: '源岗位人数不足或不可调出。' };
-        if (!this.adjustLabor(toSlot, n)) {
-          this.labor = before;
-          return { ok: false, msg: '目标岗位已达上限或未解锁。' };
-        }
-        return { ok: true, labor: { ...this.labor }, msg: `已从 ${fromSlot} 调拨 ${n} 户至 ${toSlot}。` };
-      }
-      const seat = this.getSeatState(seatId);
-      if (!seat) return { ok: false, msg: '未启用该势力席位。' };
-      const snapshot = { ...seat.labor };
-      const dec = this.adjustSeatLabor(seatId, fromSlot, -n);
-      if (!dec.ok) return dec;
-      const inc = this.adjustSeatLabor(seatId, toSlot, n);
-      if (!inc.ok) {
-        seat.labor = snapshot;
-        return inc;
-      }
-      return { ok: true, labor: { ...seat.labor }, msg: `已从 ${fromSlot} 调拨 ${n} 户至 ${toSlot}。` };
-    }
-
-    findSeatRoadConstructionPlan(seatId = 'companion', targetKey = null) {
-      if (seatId === 'player') return this.findRoadConstructionPlan(targetKey);
-      const options = this.getRoadConstructionOptions(seatId, { limit: 8 });
-      if (targetKey) {
-        return options.find((o) => o.key === targetKey || o.targetId === targetKey) || null;
-      }
-      return options[0] || null;
-    }
-
-    _pushSeatEngineEvent(seat, evt) {
-      if (!seat || !evt) return;
-      seat.pendingEngineEvents ||= [];
-      seat.pendingEngineEvents.push(evt);
-      if (seat.pendingEngineEvents.length > 32) seat.pendingEngineEvents.shift();
-    }
-
-    drainSeatEngineEvents(seatId = 'companion') {
-      const seat = this.getSeatState(seatId);
-      if (!seat || !Array.isArray(seat.pendingEngineEvents) || seat.pendingEngineEvents.length === 0) return [];
-      const drained = seat.pendingEngineEvents.splice(0, seat.pendingEngineEvents.length);
-      return drained;
-    }
-
-    cancelSeatRoadProject(seatId = 'companion') {
-      if (seatId === 'player') return this.cancelRoadProject();
-      const seat = this.getSeatState(seatId);
-      const rp = seat?.roadProject;
-      if (!seat || !rp) return { ok: false, msg: '当前无在建官道工程。' };
-      const freed = seat.labor?.road || 0;
-      if (seat.labor) {
-        seat.labor.road = 0;
-        if (freed > 0) seat.labor.farm = (seat.labor.farm || 0) + freed;
-      }
-      const title = rp.title;
-      const builtCnt = rp.builtIds?.length || 0;
-      const totalCnt = rp.totalTiles || builtCnt;
-      seat.roadProject = null;
-      const summary = `${title} 已取消（已修 ${builtCnt}/${totalCnt} 格）；${freed > 0 ? `${freed} 户修路劳力已归农。` : '无在岗修路劳力。'}`;
-      this._pushSeatEngineEvent(seat, {
-        type: 'road_cancelled',
-        dedupKey: `road_cancelled:${this.totalDays}:${rp.key || title}`,
-        day: this.totalDays,
-        projectTitle: title,
-        effect: `已修 ${builtCnt}/${totalCnt} 格，工程中止`,
-        laborCount: freed,
-        laborDestination: freed > 0 ? 'farm' : 'none',
-        summary,
-      });
-      if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-      return { ok: true, msg: summary, freed };
-    }
-
-    getSeatConstructionOptions(seatId = 'player') {
-      const seat = this.getSeatState(seatId);
-      const s = this.getSeatSettlement(seatId);
-      if (!seat || !s) return [];
-      const res = seat.resources;
-      const options = [];
-      // 1. 动工修路（按已探视野列出可选线路，耗 20 木石）或取消在建工程
-      if (seat.roadProject?.active) {
-        options.push({
-          id: 'cancel_road',
-          label: `取消修路工程：${seat.roadProject.title}（已修 ${seat.roadProject.builtIds?.length || 0}/${seat.roadProject.totalTiles || 0} 格）`,
-          cost: {},
-        });
-      } else if ((res.wood || 0) >= 20) {
-        const roadOpts = this.getRoadConstructionOptions(seatId, { limit: 3 });
-        for (const plan of roadOpts) {
-          options.push({
-            id: 'start_road',
-            targetKey: plan.key,
-            label: `动工修路：${plan.title}（约 ${plan.distance} 格 · 耗 20 木石）`,
-            cost: { wood: 20 },
-          });
-        }
-      }
-      // 2. 修筑防洪堤防（Lv.0->1: 25木+15财；Lv.1->2: T2+ & 45木+30财）
-      const curDef = Math.max(0, Math.round(s.floodDefenseLv ?? 0));
-      if (curDef === 0 && (res.wood || 0) >= 25 && (res.wealth || 0) >= 15) {
-        options.push({ id: 'build_flood_defense', label: '修筑一级防洪堤防（耗 25 木石、15 财）', cost: { wood: 25, wealth: 15 } });
-      } else if (curDef === 1 && (s.tier || 1) >= 2 && (res.wood || 0) >= 45 && (res.wealth || 0) >= 30) {
-        options.push({ id: 'build_flood_defense', label: '加固二级防洪堤防（耗 45 木石、30 财）', cost: { wood: 45, wealth: 30 } });
-      }
-      // 3. 扩建公仓深窖（addon_cellar：30木+20财）
-      if (!(s.addons || []).includes('addon_cellar') && (res.wood || 0) >= 30 && (res.wealth || 0) >= 20) {
-        options.push({ id: 'build_granary', label: '营建公仓深窖（耗 30 木石、20 财，稳固仓廪）', cost: { wood: 30, wealth: 20 } });
-      }
-      // 4. 聚落升阶（同主邑升阶条件）
-      const nextSpec = this.getNextUpgradeSpec(s);
-      if (nextSpec && (s.tier || 1) < 6 && nextSpec.upgradeReq) {
-        const req = nextSpec.upgradeReq;
-        const totHh = this.getSeatTotalHouseholds(seatId);
-        if (totHh >= req.minHh && (res.wealth || 0) >= req.wealth && (res.grain || 0) >= req.grain && (res.wood || 0) >= req.wood) {
-          const exp = this.previewSettlementExpansion(s, nextSpec.tier);
-          if (exp.ok) {
-            options.push({
-              id: 'upgrade_settlement',
-              label: `营建升阶至 T${nextSpec.tier} ${nextSpec.name}（耗 ${req.wealth} 财、${req.grain} 粮、${req.wood} 木石）`,
-              cost: { wealth: req.wealth, grain: req.grain, wood: req.wood },
-            });
-          }
-        }
-      }
-      return options;
-    }
-
-    executeSeatConstruction(seatId, projectId, opts = {}) {
-      if (seatId === 'player') {
-        if (projectId === 'start_road') return this.startRoadProject();
-        if (projectId === 'upgrade_settlement') return this.upgradeMainSettlement();
-      }
-      const seat = this.getSeatState(seatId);
-      const s = this.getSeatSettlement(seatId);
-      if (!seat || !s) return { ok: false, msg: '该势力尚未建邑，无法营建。' };
-      const res = seat.resources;
-      if (projectId === 'cancel_road') {
-        return this.cancelSeatRoadProject(seatId);
-      }
-      if (projectId === 'start_road') {
-        if (seat.roadProject?.active) return { ok: false, msg: '已有官道工程正在修筑中。' };
-        const plan = this.findSeatRoadConstructionPlan(seatId, opts?.targetKey || null);
-        if (!plan || !plan.pendingIds.length) return { ok: false, msg: '周边已探明聚落皆已贯通官道，暂无需修筑。' };
-        if ((res.wood || 0) < 20) return { ok: false, msg: '木石不足（需 20 木石）。' };
-        res.wood -= 20;
-        seat.roadProject = {
-          active: true,
-          key: plan.key || opts?.targetKey || 'default',
-          title: plan.title,
-          routeIds: plan.routeIds,
-          pendingIds: plan.pendingIds,
-          builtIds: [],
-          tileProgress: 0,
-          totalTiles: plan.pendingIds.length,
-          stalledReason: null,
-        };
-        if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-        return { ok: true, projectId, msg: `【${s.name}】动工修路（${plan.title}，共 ${plan.pendingIds.length} 格，耗 20 木石）。` };
-      }
-      if (projectId === 'build_flood_defense') {
-        const curDef = Math.max(0, Math.round(s.floodDefenseLv ?? 0));
-        const spec = curDef === 0
-          ? { nextLv: 1, wood: 25, wealth: 15, minTier: 1 }
-          : (curDef === 1 ? { nextLv: 2, wood: 45, wealth: 30, minTier: 2 } : null);
-        if (!spec || (s.tier || 1) < spec.minTier) return { ok: false, msg: '当前防洪堤防等级已满或城阶未达标。' };
-        if ((res.wood || 0) < spec.wood || (res.wealth || 0) < spec.wealth) return { ok: false, msg: '木石或财货不足，无法修筑堤防。' };
-        res.wood -= spec.wood;
-        res.wealth -= spec.wealth;
-        s.floodDefenseLv = spec.nextLv;
-        if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-        return { ok: true, projectId, floodDefenseLv: s.floodDefenseLv, msg: `【${s.name}】修成 ${spec.nextLv} 级防洪堤防（耗 ${spec.wood} 木石、${spec.wealth} 财）。` };
-      }
-      if (projectId === 'build_granary') {
-        s.addons ||= [];
-        if (s.addons.includes('addon_cellar')) return { ok: false, msg: '已建有公仓深窖。' };
-        if ((res.wood || 0) < 30 || (res.wealth || 0) < 20) return { ok: false, msg: '木石或财货不足（需 30 木石、20 财）。' };
-        res.wood -= 30;
-        res.wealth -= 20;
-        s.addons.push('addon_cellar');
-        seat.stability = Math.min(100, Number(((seat.stability || 60) + 3).toFixed(1)));
-        if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-        return { ok: true, projectId, msg: `【${s.name}】营建公仓深窖落成（耗 30 木石、20 财，稳定 +3）。` };
-      }
-      if (projectId === 'upgrade_settlement') {
-        const nextSpec = this.getNextUpgradeSpec(s);
-        if (!nextSpec || (s.tier || 1) >= 6 || !nextSpec.upgradeReq) return { ok: false, msg: '已达当前升阶上限。' };
-        const req = nextSpec.upgradeReq;
-        const totHh = this.getSeatTotalHouseholds(seatId);
-        if (totHh < req.minHh) return { ok: false, msg: `人口不足，须达到 ${req.minHh} 户。` };
-        if ((res.wealth || 0) < req.wealth || (res.grain || 0) < req.grain || (res.wood || 0) < req.wood) {
-          return { ok: false, msg: '资粮木石不足，无法升阶。' };
-        }
-        const expansion = this.previewSettlementExpansion(s, nextSpec.tier);
-        if (!expansion.ok) return { ok: false, msg: expansion.msg || '连片领地不足。' };
-        res.wealth -= req.wealth;
-        res.grain -= req.grain;
-        res.wood -= req.wood;
-        s.tier = nextSpec.tier;
-        this._applySettlementExpansion(s, expansion);
-        s.hierarchy = nextSpec.hierarchy;
-        s.sprite_type = nextSpec.sprite;
-        seat.prestige = Number(((seat.prestige || 0) + (req.prestige || 60)).toFixed(1));
-        if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-        return { ok: true, projectId, tier: s.tier, msg: `【${s.name}】营建升阶为 T${s.tier} ${nextSpec.name}。` };
-      }
-      if (projectId === 'set_tax_rate') {
-        const nextTax = Number(opts.taxRate);
-        if (![0.15, 0.25, 0.40].includes(nextTax)) return { ok: false, msg: '税率仅支持 15%、25% 或 40%。' };
-        seat.taxRate = nextTax;
-        if (seatId === 'player') this.taxRate = nextTax;
-        if (seatId === 'companion') this._syncCompanionSettlementSnapshot();
-        return { ok: true, projectId, taxRate: nextTax, msg: `【${s.name}】田租调整为 ${Math.round(nextTax * 100)}%。` };
-      }
-      return { ok: false, msg: '未知营建项目。' };
-    }
-
-    stepSeatRoadProjectDay(seatId = 'companion') {
-      if (seatId === 'player') return this.stepRoadProjectDay();
-      const seat = this.getSeatState(seatId);
-      const rp = seat?.roadProject;
-      if (!rp || !rp.active) return { builtTile: false, completed: false };
-      if ((seat.labor?.road || 0) <= 0) {
-        if (rp.stalledReason !== 'no_labor') {
-          rp.stalledReason = 'no_labor';
-          const summary = `${rp.title} 因缺人停工（当前 0 户在岗，余 ${rp.pendingIds.length} 格未修）；待调拨修路劳力后复工。`;
-          this._pushSeatEngineEvent(seat, {
-            type: 'road_stalled',
-            dedupKey: `road_stalled:${rp.key || rp.title}:${rp.pendingIds.length}`,
-            day: this.totalDays,
-            projectTitle: rp.title,
-            effect: `停工待人（余 ${rp.pendingIds.length} 格）`,
-            laborCount: 0,
-            laborDestination: 'none',
-            summary,
-          });
-        }
-        return { builtTile: false, completed: false, stalled: 'no_labor' };
-      }
-      rp.stalledReason = null;
-      rp.tileProgress = (rp.tileProgress || 0) + seat.labor.road * 8;
-      let builtTile = false;
-      while (rp.tileProgress >= 100 && rp.pendingIds.length > 0) {
-        rp.tileProgress -= 100;
-        const doneId = rp.pendingIds.shift();
-        const pr = this.provById.get(doneId);
-        if (pr) {
-          pr.is_official_road = true;
-          pr.road_label = '官道干线（自筑通途 · 移速+35%）';
-        }
-        rp.builtIds.push(doneId);
-        builtTile = true;
-        const idx = rp.routeIds.indexOf(doneId);
-        if (idx > 0 && this.provById.get(rp.routeIds[idx - 1])?.is_official_road) {
-          this.officialRoadSegments.push([rp.routeIds[idx - 1], doneId]);
-        }
-        if (idx >= 0 && idx + 1 < rp.routeIds.length && this.provById.get(rp.routeIds[idx + 1])?.is_official_road) {
-          this.officialRoadSegments.push([doneId, rp.routeIds[idx + 1]]);
-        }
-      }
-      if (rp.pendingIds.length === 0) {
-        seat.prestige = Number(((seat.prestige || 0) + 8).toFixed(1));
-        const freed = seat.labor.road || 0;
-        seat.labor.road = 0;
-        if (freed > 0) seat.labor.farm = (seat.labor.farm || 0) + freed;
-        const doneTitle = rp.title;
-        const builtTotal = rp.builtIds?.length || rp.totalTiles || 0;
-        const doneKey = rp.key || doneTitle;
-        seat.roadProject = null;
-        const summary = `${doneTitle} 已通（威望 +8，共筑 ${builtTotal} 格）；${freed > 0 ? `${freed} 户修路劳力已归农。` : '无在岗修路劳力。'}`;
-        this._pushSeatEngineEvent(seat, {
-          type: 'road_completed',
-          dedupKey: `road_completed:${doneKey}`,
-          day: this.totalDays,
-          projectTitle: doneTitle,
-          effect: `全线贯通（共 ${builtTotal} 格，威望 +8）`,
-          laborCount: freed,
-          laborDestination: freed > 0 ? 'farm' : 'none',
-          summary,
-        });
-        return { builtTile: true, completed: true, freed, summary };
-      }
-      return { builtTile, completed: false };
-    }
-
-    forecastSeatSeason(seatId = 'player') {
-      if (seatId === 'player') return this.forecastSeason();
-      const seat = this.getSeatState(seatId);
-      const s = this.getSeatSettlement(seatId);
-      if (!seat || !s) return null;
-      const anchor = this.provById.get(s.anchor_id);
-      const wd = anchor ? this.getProvWaterDist(anchor) : 2;
-      const mult = this.getWaterYieldMultiplier(wd, anchor?.water_source || 'river');
-      const highStabBonusMult = (seat.stability || 0) >= 80 ? 1.10 : 1.0;
-      const arable = this.getSettlementArableBreakdown(s);
-      const baseYr = Number(this.keyIndex?.base_farm_yield_yr?.['基准数值']) || 105;
-      const gearBonus = seat.difficulty === 'easy' ? 0.08 : 0.0;
-      const effYieldYr = baseYr * mult * (1 + gearBonus) * highStabBonusMult;
-      const hh = seat.households;
-      const freeHh = (hh.core || 0) + (hh.inlaw || 0) + (hh.external || 0);
-      const total = Math.max(1, this.getSeatTotalHouseholds(seatId));
-      const effectiveFarmCap = Math.max(0, arable.arableCap);
-      const effectiveFarmHh = Math.min(Math.max(0, seat.labor.farm || 0), effectiveFarmCap);
-      const effectiveFarmingTotal = Math.min(total, effectiveFarmCap);
-      const farmingScale = effectiveFarmingTotal / total;
-      const fullAnnualGross = (freeHh * effYieldYr * (seat.taxRate || 0.25) + (hh.serf || 0) * effYieldYr) * farmingScale;
-      const floodDefLv = this.getSettlementFloodDefenseLv(s);
-      const effFloodLv = this.floodActive ? Math.max(1, this.currentFloodLevel || this.plannedFloodLevel || 1) : 0;
-      const floodStage = effFloodLv >= 1 ? this.getTileFloodStage(anchor, effFloodLv) : 0;
-      let floodDrop = 0;
-      if (floodStage >= 1) {
-        const gap = Math.max(0, floodStage - floodDefLv);
-        if (gap === 1) floodDrop = 0.65;
-        else if (gap >= 2) floodDrop = 1.00;
-      }
-      const seasonShare = [0.0, 0.20, 0.80, 0.0][this.seasonIndex] || 0;
-      const farmRatio = Math.min(1, effectiveFarmHh / Math.max(1, effectiveFarmingTotal));
-      const grossPublic = Number((fullAnnualGross * seasonShare * farmRatio * (1 - floodDrop)).toFixed(1));
-      const serfFood = (hh.serf || 0) * (Number(this.keyIndex?.serf_grain_qtr?.['基准数值']) || 8);
-      const urbanNonFarmFreeHh = Math.max(0, freeHh - effectiveFarmCap);
-      const civilianGrainNeed = serfFood + Math.round(urbanNonFarmFreeHh * 2.1);
-      const rawSaltNeed = freeHh * (Number(this.keyIndex?.free_salt_qtr?.['基准数值']) || 1)
-        + (hh.serf || 0) * (Number(this.keyIndex?.serf_salt_qtr?.['基准数值']) || 0.5);
-      const saltNeed = Number((rawSaltNeed * 0.65).toFixed(1));
-      const woodGain = Math.round((seat.labor.craft || 0) * 8 * highStabBonusMult);
-      const wealthGain = Math.round(freeHh * (seat.taxRate || 0.25) * 3.2 + (seat.labor.trade || 0) * 8);
-      return {
-        waterDist: wd,
-        mult,
-        arableCap: effectiveFarmCap,
-        effectiveFarmHh,
-        floodDefenseLv: floodDefLv,
-        floodDropPct: Math.round(floodDrop * 100),
-        grossPublic,
-        civilianGrainNeed,
-        netPublicGrain: Math.round(grossPublic - civilianGrainNeed),
-        saltNeed,
-        woodGain,
-        wealthGain,
-      };
-    }
-
-    settleSeatSeason(seatId = 'companion') {
-      if (seatId === 'player') return this.settleSeason();
-      const seat = this.getSeatState(seatId);
-      const s = this.getSeatSettlement(seatId);
-      if (!seat || !s) return null;
-      const f = this.forecastSeatSeason(seatId);
-      if (!f) return null;
-      seat.resources.grain = Math.max(0, Math.round((seat.resources.grain || 0) + f.grossPublic - f.civilianGrainNeed));
-      seat.resources.wood = Math.max(0, Math.round((seat.resources.wood || 0) + f.woodGain));
-      seat.resources.salt = Math.max(0, Number(((seat.resources.salt || 0) - f.saltNeed).toFixed(1)));
-      seat.resources.wealth = Math.max(0, Math.round((seat.resources.wealth || 0) + f.wealthGain));
-      // 稳定度与自然生息（与玩家同口径）
-      if (seat.resources.grain <= 0) {
-        seat.shortageStreak = (seat.shortageStreak || 0) + 1;
-        seat.stability = Math.max(0, Number(((seat.stability || 60) - 6).toFixed(1)));
-      } else {
-        seat.shortageStreak = 0;
-      }
-      if (seat.resources.salt <= 0) {
-        seat.stability = Math.max(0, Number(((seat.stability || 60) - 4).toFixed(1)));
-      } else {
-        const gain = seat.taxRate <= 0.15 ? 4 : (seat.taxRate >= 0.40 ? -2 : 2);
-        seat.stability = Math.max(0, Math.min(100, Number(((seat.stability || 60) + gain).toFixed(1))));
-      }
-      const popCap = this.getSettlementPopCap(s);
-      const totalHh = this.getSeatTotalHouseholds(seatId);
-      if ((this.seasonIndex === 0 || this.seasonIndex === 2) && seat.resources.grain >= 120 && seat.resources.salt >= 10 && seat.stability >= 50 && totalHh < popCap) {
-        seat.households.external = (seat.households.external || 0) + 1;
-        const arableCap = this.getSettlementArableCap(s);
-        if ((seat.labor.farm || 0) < arableCap) seat.labor.farm = (seat.labor.farm || 0) + 1;
-        else seat.labor.craft = (seat.labor.craft || 0) + 1;
-      }
-      seat.lastSeasonSummary = {
-        seasonCount: this.seasonCount,
-        netGrain: f.netPublicGrain,
-        woodGain: f.woodGain,
-        wealthGain: f.wealthGain,
-        saltNeed: f.saltNeed,
-      };
-      this._syncCompanionSettlementSnapshot();
-      return seat.lastSeasonSummary;
-    }
-
-    getPolityDisplayName(key) {
-      if (!key) return '';
-      if (key === 'player') return '宗社';
-      const bySettle = this.settlementById?.get(key);
-      if (bySettle?.name) return bySettle.name.replace(/城$|邑$|镇$/, '') + '势力';
-      const names = {
-        jieyi: '解邑势力',
-        quwo: '曲沃势力',
-        jin_yi: '晋侯势力',
-        state_huo: '霍国势力',
-        state_geng: '耿国势力',
-        state_wei: '魏国势力',
-        state_yu: '虞国势力',
-        state_guo: '虢国势力',
-        state_qin: '秦国势力',
-        state_zhou: '东周王室',
-        state_liang: '梁国势力',
-        state_rui: '芮国势力',
-        haochi_npc: '榆丘坞势力',
-        companion: 'AI 陪玩势力',
-      };
-      return names[key] || `${key}势力`;
-    }
-
-    getSettlementDiplomaticTags(settlementId) {
-      const s = settlementId ? this.settlementById.get(settlementId) : null;
-      if (!s || s.is_reserved_slot) {
-        return { relation: '尚未立邑', relationKey: 'unfounded', vassal: null, suzerainKey: null, tags: [{ kind: 'relation', key: 'unfounded', text: '尚未立邑' }] };
-      }
-      // 1. 真实对玩家外交关系（独立计算）
-      const allied = Boolean(this.getNpcAlliance(s.id));
-      const hostile = Boolean(this.isSettlementHostile(s));
-      const relationKey = allied ? 'ally' : (hostile ? 'hostile' : 'neutral');
-      const relation = allied ? '盟友' : (hostile ? '敌对' : '中立');
-
-      // 2. 真实附庸/宗主归属（独立计算，同时成立时分两个标签显示）
-      let suzerainKey = null;
-      let suzerainLabel = null;
-      if (s.owner === 'player' && (s.isVassal || s.subType === 'vassal')) {
-        suzerainKey = 'player';
-        suzerainLabel = '宗社';
-      } else if (s.suzerainSettlementId) {
-        suzerainKey = s.suzerainSettlementId;
-        suzerainLabel = this.getPolityDisplayName(s.suzerainSettlementId);
-      } else if (s.protectorId && !this.isPlayerNominal(s)) {
-        suzerainKey = s.protectorId;
-        suzerainLabel = this.getPolityDisplayName(s.protectorId);
-      } else if (s.suzerainId && !this.isPlayerNominal(s)) {
-        suzerainKey = s.suzerainId;
-        suzerainLabel = this.getPolityDisplayName(s.suzerainId);
-      }
-      const vassal = suzerainLabel ? `${suzerainLabel}的附庸` : null;
-      const tags = [{ kind: 'relation', key: relationKey, text: relation }];
-      if (vassal) tags.push({ kind: 'vassal', key: suzerainKey, text: vassal });
-      return { relation, relationKey, vassal, suzerainKey, tags };
     }
 
     getPrestigeFloor() {
@@ -8312,9 +7184,6 @@ window.HedongSim = (() => {
       }
 
       this.wealthGiftSeasonCounts = {};
-      if (this.companionSeat?.settlementId) {
-        this.settleSeatSeason('companion');
-      }
       this._advanceSeasonCalendar(prevSeason);
       this._settleWorldSeason();
 
@@ -8594,7 +7463,7 @@ window.HedongSim = (() => {
       );
 
       for (const s of this.settlements) {
-        if (s.is_reserved_slot || s.id === this.playerSettlementId || s.id === this.companionSeat?.settlementId) continue;
+        if (s.is_reserved_slot || s.id === this.playerSettlementId) continue;
         const st = this.ensureSettlementStock(s);
         if ((s.tier || 1) >= 5 && s.kind !== 'bandit') {
           const curH = this.ensureSettlementHorseStock(s);
@@ -10384,128 +9253,6 @@ window.HedongSim = (() => {
       return Math.max(0, (this.cbFabricateCooldowns[key] || 0) - this.totalDays);
     }
 
-    getFabricateCbStatus(settlementOrId) {
-      const s = typeof settlementOrId === 'string'
-        ? this.settlementById.get(settlementOrId)
-        : settlementOrId;
-      if (!s || s.is_reserved_slot || s.owner === 'player' || s.id === this.playerSettlementId) {
-        return {
-          ok: false,
-          reasonCode: 'invalid',
-          cooldownDays: 0,
-          activeRemainingDays: 0,
-          buttonLabel: '遣使生衅造宣战理 (25财·30日)',
-          hint: '仅可向非己方已立聚落遣使生衅。',
-          title: '仅可向非己方已立聚落遣使生衅。',
-        };
-      }
-      if (s.kind === 'bandit') {
-        const hint = '匪巢豁免宣战理由与礼法罚，可直接出兵清剿。';
-        return {
-          ok: false,
-          reasonCode: 'bandit',
-          cooldownDays: 0,
-          activeRemainingDays: 0,
-          buttonLabel: '匪巢免生衅',
-          hint,
-          title: hint,
-        };
-      }
-      if (s.owner === 'player_bandit') {
-        return {
-          ok: false,
-          reasonCode: 'invalid',
-          cooldownDays: 0,
-          activeRemainingDays: 0,
-          buttonLabel: '遣使生衅造宣战理 (25财·30日)',
-          hint: '仅可向非己方已立聚落遣使生衅。',
-          title: '仅可向非己方已立聚落遣使生衅。',
-        };
-      }
-      const activeJob = this.cbFabrications.find((f) => f.settlementId === s.id);
-      if (activeJob) {
-        const left = Math.max(1, activeJob.finishDay - this.totalDays);
-        const hint = `已遣使往【${s.name}】制造田界争端，尚余 ${left} 日授予 360 日宣战理由。`;
-        return {
-          ok: false,
-          reasonCode: 'in_progress',
-          cooldownDays: this.getFabricateCbCooldownDays(s),
-          activeRemainingDays: left,
-          buttonLabel: `生衅进行中（余 ${left} 日）`,
-          hint,
-          title: hint,
-        };
-      }
-      const cbInfo = this.evaluateWarJustification(s, false);
-      if (cbInfo.exempt && cbInfo.hasCb) {
-        const hint = '当前与该方已处于交战状态，豁免宣战理由，无需再遣使生衅。';
-        return {
-          ok: false,
-          reasonCode: 'at_war',
-          cooldownDays: this.getFabricateCbCooldownDays(s),
-          activeRemainingDays: 0,
-          buttonLabel: '交战中免生衅',
-          hint,
-          title: hint,
-        };
-      }
-      if (cbInfo.hasCb) {
-        const left = Math.max(1, cbInfo.cb?.remainingDays || 0);
-        const reason = cbInfo.cb?.reason || '正当宣战理由';
-        const hint = `我宗已持有对【${s.name}】的「${reason}」（尚余 ${left} 日），可直接正式宣战。`;
-        return {
-          ok: false,
-          reasonCode: 'has_cb',
-          cooldownDays: this.getFabricateCbCooldownDays(s),
-          activeRemainingDays: 0,
-          buttonLabel: `已有宣战理（余 ${left} 日）`,
-          hint,
-          title: hint,
-        };
-      }
-      const cooldownDays = this.getFabricateCbCooldownDays(s);
-      if (cooldownDays > 0) {
-        const polityKey = this.getPolityKeyForSettlement(s);
-        const scopeLabel = polityKey
-          ? `【${this.getPolityDisplayName(polityKey)}】`
-          : `【${s.name}】`;
-        const shareNote = polityKey ? '，同势力聚落共享 120 日冷却' : '，冷却 120 日';
-        const hint = `对${scopeLabel}遣使生衅冷却中（尚余 ${cooldownDays} 日${shareNote}）。`;
-        return {
-          ok: false,
-          reasonCode: 'cooldown',
-          cooldownDays,
-          activeRemainingDays: 0,
-          buttonLabel: `生衅冷却（余 ${cooldownDays} 日）`,
-          hint,
-          title: hint,
-        };
-      }
-      const wealth = Math.floor(this.resources?.wealth || 0);
-      if (wealth < 25) {
-        const hint = `财货不足 25 财（当前 ${wealth} 财），难以打点游说。`;
-        return {
-          ok: false,
-          reasonCode: 'no_wealth',
-          cooldownDays: 0,
-          activeRemainingDays: 0,
-          buttonLabel: '生衅需 25 财',
-          hint,
-          title: hint,
-        };
-      }
-      const hint = '耗 25 财 · 威望 -3 · 30 日后授予 360 日宣战理由（同势力冷却 120 日）。';
-      return {
-        ok: true,
-        reasonCode: 'ok',
-        cooldownDays: 0,
-        activeRemainingDays: 0,
-        buttonLabel: '遣使生衅造宣战理 (25财·30日)',
-        hint,
-        title: hint,
-      };
-    }
-
     startFabricateCb(settlementId) {
       const s = this.settlementById.get(settlementId);
       if (!s || s.is_reserved_slot || s.owner === 'player' || s.owner === 'player_bandit') {
@@ -10551,7 +9298,6 @@ window.HedongSim = (() => {
         return { ok: false, msg: '公仓存粮不足 80。' };
       }
       this.resources.grain -= 80;
-      this.applySettlementStockDelta(s, { grain: 80 });
       const relBefore = this.getSettlementRelScore(s.id);
       const rel = this.adjustSettlementRelScore(s.id, 25);
       const presNet = this.applyPrestigeDelta(8, 'small');
@@ -10599,7 +9345,6 @@ window.HedongSim = (() => {
         return { ok: false, cost: q.cost, msg: q.reason || '无法赠礼通好。' };
       }
       this.resources.wealth -= q.cost;
-      this.applySettlementStockDelta(s, { wealth: q.cost });
       this.wealthGiftSeasonCounts = this.wealthGiftSeasonCounts || {};
       this.wealthGiftSeasonCounts[s.id] = (this.wealthGiftSeasonCounts[s.id] || 0) + 1;
       const before = this.getSettlementRelScore(s.id);
@@ -10642,7 +9387,6 @@ window.HedongSim = (() => {
       const { settlement: s, picked } = chk;
       this.resources.wealth -= 60;
       this.resources.grain -= 50;
-      this.applySettlementStockDelta(s, { wealth: 60, grain: 50 });
       this.studyCooldownDay = this.totalDays + 60;
       this.flags.recentPublicStudyDay = this.totalDays;
       this.adjustSettlementRelScore(s.id, 6);
@@ -10714,14 +9458,13 @@ window.HedongSim = (() => {
     }
 
     isDiplomaticNpc(s) {
-      return Boolean(s && !s.is_reserved_slot && s.owner !== 'player' && s.owner !== 'player_bandit' && (s.owner === 'companion' || s.kind !== 'bandit'));
+      return Boolean(s && !s.is_reserved_slot && s.owner !== 'player' && s.owner !== 'player_bandit' && s.kind !== 'bandit');
     }
 
     getNpcAlliance(settlementId) {
       const pact = this.npcAlliances[settlementId];
       const s = this.settlementById.get(settlementId);
-      const hasExternalSuzerain = Boolean((s?.protectorId && !this.isPlayerNominal(s)) || s?.suzerainSettlementId || (s?.suzerainId && !this.isPlayerNominal(s)));
-      return pact?.wars && this.isDiplomaticNpc(s) && !hasExternalSuzerain &&
+      return pact?.wars && this.isDiplomaticNpc(s) && (!s.protectorId || this.isPlayerNominal(s)) && !s.suzerainSettlementId &&
         (s.entityUid || s.id) === pact.uid && s.owner === pact.owner && !this.isSettlementHostile(s) ? pact : null;
     }
 
@@ -10742,8 +9485,7 @@ window.HedongSim = (() => {
 
     canFormNpcAlliance(settlementId, options = {}) {
       const s = this.settlementById.get(settlementId);
-      const hasExternalSuzerain = Boolean((s?.protectorId && !this.isPlayerNominal(s)) || s?.suzerainSettlementId || (s?.suzerainId && !this.isPlayerNominal(s)));
-      if (this.phase !== 'playing' || !this.isDiplomaticNpc(s) || hasExternalSuzerain || this.isSettlementHostile(s)) {
+      if (this.phase !== 'playing' || !this.isDiplomaticNpc(s) || s.protectorId || s.suzerainSettlementId || this.isSettlementHostile(s)) {
         return { ok: false, msg: '可向能够自主外交的非敌对聚落请求联盟。' };
       }
       if (this.getNpcAlliance(settlementId)) return { ok: false, msg: '双方已缔结联盟。' };
@@ -13370,9 +12112,6 @@ window.HedongSim = (() => {
 
     stepDailyTimers() {
       this.stepGrainShipmentsDay();
-      if (this.companionSeat?.roadProject?.active) {
-        this.stepSeatRoadProjectDay('companion');
-      }
       for (const id of Object.keys(this.npcAlliances)) {
         if (!this.getNpcAlliance(id)) delete this.npcAlliances[id];
       }
@@ -13975,39 +12714,23 @@ window.HedongSim = (() => {
       if (nc.lastTradeSeasonKey === sk) {
         return { ok: false, msg: `本季已与散户【${nc.name}】互市，请待下季。` };
       }
-      const grainRule = this.getPlayerExportRule('grain');
-      if (!grainRule.allowSell) {
-        return { ok: false, msg: '你已将「粮食」设为对外禁售，请在「治政 · 对外交易底线」允许出售后再互市。' };
+      if (this.resources.grain < 25) {
+        return { ok: false, msg: '公仓余粮不足 25 单位，难以以粟易货。' };
       }
-      const tradableGrain = this.getPlayerTradableSurplus('grain');
-      if (tradableGrain < 25) {
-        return { ok: false, msg: `公仓可交易余粮不足 25 单位（当前 ${Math.floor(this.resources.grain || 0)}，留底 ${grainRule.floor}，可售 ${tradableGrain}）。` };
-      }
+      this.resources.grain -= 25;
+      this.resources.wealth += 22;
+      this.resources.salt = Number((this.resources.salt + 8).toFixed(1));
       const nSt = this.ensureNomadStock(nc);
-      const wealthGain = Math.min(22, Math.max(0, Math.floor(nSt?.wealth || 0)));
-      const saltGain = Math.min(8, Math.max(0, Math.floor(nSt?.salt || 0)));
-      const copperWant = nc.branch === 'quanrong' ? (6 + 2 * (nc.tier || 1)) : 0;
-      const copperGain = Math.min(copperWant, Math.max(0, Math.floor(nSt?.copper || 0)));
-      if (wealthGain <= 0 && saltGain <= 0 && copperGain <= 0) {
-        return { ok: false, msg: `【${nc.name}】本季可换财货与岩盐已告罄，请待下季补货。` };
-      }
-      this.resources.grain = Number(((this.resources.grain || 0) - 25).toFixed(1));
-      this.resources.wealth = Number(((this.resources.wealth || 0) + wealthGain).toFixed(1));
-      this.resources.salt = Number(((this.resources.salt || 0) + saltGain).toFixed(1));
-      if (copperGain > 0) this.resources.copper = Number(((this.resources.copper || 0) + copperGain).toFixed(1));
-      if (nSt) {
-        nSt.grain = Math.max(0, Number(((nSt.grain || 0) + 25).toFixed(1)));
-        nSt.wealth = Math.max(0, Number(((nSt.wealth || 0) - wealthGain).toFixed(1)));
-        nSt.salt = Math.max(0, Number(((nSt.salt || 0) - saltGain).toFixed(1)));
-        if (copperGain > 0) nSt.copper = Math.max(0, Number(((nSt.copper || 0) - copperGain).toFixed(1)));
-      }
+      if (nSt) nSt.grain = Math.max(0, (nSt.grain || 0) + 25);
       nc.lastTradeSeasonKey = sk;
       if (nc.branch === 'quanrong') {
-        this.pushEvent(`【关西良马兵戈】以 25 粮与【${nc.name}】实账互市，入账 +${wealthGain} 财、+${saltGain} 盐、+${copperGain} 铜铁。`);
-        return { ok: true, wealth: wealthGain, salt: saltGain, copper: copperGain };
+        const copper = 6 + 2 * nc.tier;
+        this.resources.copper += copper;
+        this.pushEvent(`【关西良马兵戈】以 25 粮与【${nc.name}】互市，入账 +22 财、+8 盐、+${copper} 铜铁。`);
+        return { ok: true, copper };
       }
-      this.pushEvent(`【边地互市】以 25 粮向【散户 · ${nc.name}】实账换取生皮与岩盐，入账 +${wealthGain} 财 + ${saltGain} 盐！`);
-      return { ok: true, wealth: wealthGain, salt: saltGain };
+      this.pushEvent(`【边地互市】以 25 粮向【散户 · ${nc.name}】换取生皮与岩盐，入账 +22 财 + 8 盐！`);
+      return { ok: true };
     }
 
     subjugateNomadBand(campIdx, hasEnoughTroops = false) {
@@ -14092,120 +12815,9 @@ window.HedongSim = (() => {
       };
     }
 
-    _createDefaultExportPolicy() {
-      return {
-        grain: { allowSell: true, floor: 200 },
-        salt: { allowSell: true, floor: 25 },
-        wealth: { allowSell: true, floor: 60 },
-        wood: { allowSell: true, floor: 60 },
-        copper: { allowSell: true, floor: 10 },
-      };
-    }
-
-    _normalizeExportPolicy(raw) {
-      const defaults = this._createDefaultExportPolicy();
-      const out = {};
-      for (const key of Object.keys(defaults)) {
-        const src = raw && typeof raw === 'object' ? raw[key] : null;
-        out[key] = {
-          allowSell: src && typeof src.allowSell === 'boolean' ? src.allowSell : defaults[key].allowSell,
-          floor: src && Number.isFinite(Number(src.floor))
-            ? Math.max(0, Math.round(Number(src.floor)))
-            : defaults[key].floor,
-        };
-      }
-      return out;
-    }
-
-    getPlayerExportPolicy() {
-      if (!this.tradeConfig) {
-        this.tradeConfig = {
-          buyGoal: 'smart',
-          sellCargo: 'smart',
-          routePref: 'smart',
-          priorityTargetId: null,
-          exportPolicy: this._createDefaultExportPolicy(),
-        };
-      }
-      if (!this.tradeConfig.exportPolicy) {
-        this.tradeConfig.exportPolicy = this._createDefaultExportPolicy();
-      } else {
-        this.tradeConfig.exportPolicy = this._normalizeExportPolicy(this.tradeConfig.exportPolicy);
-      }
-      return this.tradeConfig.exportPolicy;
-    }
-
-    getPlayerExportRule(resKey) {
-      const mapKey = resKey === 'metal' ? 'copper' : (resKey === 'bitter_salt' ? 'salt' : resKey);
-      const policy = this.getPlayerExportPolicy();
-      return policy[mapKey] ? { ...policy[mapKey] } : { allowSell: true, floor: 0 };
-    }
-
-    setPlayerExportRule(resKey, patch = {}) {
-      const mapKey = resKey === 'metal' ? 'copper' : (resKey === 'bitter_salt' ? 'salt' : resKey);
-      const policy = this.getPlayerExportPolicy();
-      if (!policy[mapKey]) return null;
-      if (typeof patch.allowSell === 'boolean') policy[mapKey].allowSell = patch.allowSell;
-      if (patch.floor !== undefined && Number.isFinite(Number(patch.floor))) {
-        policy[mapKey].floor = Math.max(0, Math.round(Number(patch.floor)));
-      }
-      return { ...policy[mapKey] };
-    }
-
-    getPlayerTradableSurplus(resKey) {
-      const mapKey = resKey === 'metal' ? 'copper' : (resKey === 'bitter_salt' ? 'salt' : resKey);
-      const rule = this.getPlayerExportRule(mapKey);
-      if (!rule.allowSell) return 0;
-      const cur = Number(this.resources?.[mapKey]) || 0;
-      return Math.max(0, Math.floor(cur - rule.floor));
-    }
-
-    applySettlementStockDelta(settlementOrId, deltas = {}) {
-      const s = typeof settlementOrId === 'string'
-        ? this.settlementById.get(settlementOrId)
-        : settlementOrId;
-      if (!s || s.is_reserved_slot || !deltas || typeof deltas !== 'object') return null;
-      const keys = ['grain', 'salt', 'wealth', 'wood', 'copper'];
-      if (s.id === this.playerSettlementId) {
-        for (const k of keys) {
-          const d = Number(deltas[k]);
-          if (!Number.isFinite(d) || d === 0) continue;
-          this.resources[k] = Math.max(0, Number(((Number(this.resources[k]) || 0) + d).toFixed(1)));
-        }
-        return this.resources;
-      }
-      if (this.companionSeat?.settlementId && s.id === this.companionSeat.settlementId) {
-        const res = this.companionSeat.resources || (this.companionSeat.resources = { grain: 0, salt: 0, wealth: 0, wood: 0, copper: 0 });
-        for (const k of keys) {
-          const d = Number(deltas[k]);
-          if (!Number.isFinite(d) || d === 0) continue;
-          res[k] = Math.max(0, Number(((Number(res[k]) || 0) + d).toFixed(1)));
-        }
-        this._syncCompanionSettlementSnapshot();
-        return s.stock;
-      }
-      const st = this.ensureSettlementStock(s);
-      if (!st) return null;
-      for (const k of keys) {
-        const d = Number(deltas[k]);
-        if (!Number.isFinite(d) || d === 0) continue;
-        st[k] = Math.max(0, Number(((Number(st[k]) || 0) + d).toFixed(1)));
-      }
-      if (s.crisisState && (st.grain || 0) > 25 && (st.salt || 0) > 3) {
-        s.crisisState = null;
-      }
-      return st;
-    }
-
     setTradeConfig(patch = {}) {
       if (!this.tradeConfig) {
-        this.tradeConfig = {
-          buyGoal: 'smart',
-          sellCargo: 'smart',
-          routePref: 'smart',
-          priorityTargetId: null,
-          exportPolicy: this._createDefaultExportPolicy(),
-        };
+        this.tradeConfig = { buyGoal: 'smart', sellCargo: 'smart', routePref: 'smart', priorityTargetId: null };
       }
       if (patch.buyGoal && ['smart', 'salt', 'wealth', 'grain', 'wood', 'metal', 'slave'].includes(patch.buyGoal)) {
         this.tradeConfig.buyGoal = patch.buyGoal;
@@ -14219,13 +12831,7 @@ window.HedongSim = (() => {
       if (Object.prototype.hasOwnProperty.call(patch, 'priorityTargetId')) {
         this.tradeConfig.priorityTargetId = patch.priorityTargetId || null;
       }
-      if (patch.exportPolicy && typeof patch.exportPolicy === 'object') {
-        this.tradeConfig.exportPolicy = this._normalizeExportPolicy({
-          ...this.getPlayerExportPolicy(),
-          ...patch.exportPolicy,
-        });
-      }
-      return { ...this.tradeConfig, exportPolicy: this._normalizeExportPolicy(this.tradeConfig.exportPolicy) };
+      return { ...this.tradeConfig };
     }
 
     ensureSettlementStock(s) {
@@ -14489,16 +13095,9 @@ window.HedongSim = (() => {
       const tierSpec = opts.tierSpec || null;
       const isNomad = Boolean(opts.isNomad);
       const ignoreFloors = Boolean(opts.ignoreFloors);
-      const exportPolicy = this.getPlayerExportPolicy();
       const FLOORS = ignoreFloors
         ? { grain: 0, salt: 0, wealth: 0, wood: 0, slave: 0 }
-        : {
-            grain: exportPolicy.grain.floor,
-            salt: exportPolicy.salt.floor,
-            wealth: exportPolicy.wealth.floor,
-            wood: exportPolicy.wood.floor,
-            slave: 0,
-          };
+        : { grain: 150, salt: 20, wealth: 30, wood: 30, slave: 0 };
       const resName = { grain: '粮食', salt: '食盐', wealth: '财货', wood: '木石', copper: '铜铁', slave: '奴隶' };
       const profile = this.getTargetTradeProfile(targetObj, isNomad);
       const effMult = targetObj ? Math.min(volumeMult, profile.maxVolumeMult || volumeMult) : volumeMult;
@@ -14567,7 +13166,6 @@ window.HedongSim = (() => {
         for (const k of ['grain', 'wood', 'wealth', 'bitter_salt']) {
           const cand = sellSpecs[k];
           if (cand.costKey === buySpec.gainKey) continue;
-          if (!ignoreFloors && !this.getPlayerExportRule(cand.costKey).allowSell) continue;
           const cur = getPlayerStockForCostKey(cand.costKey);
           const surplus = cur - cand.floor;
           const minLot = Math.max(1, Math.ceil(cand.baseCost * 0.4));
@@ -14579,15 +13177,12 @@ window.HedongSim = (() => {
           }
         }
         if (!sellSpec) {
-          return { ok: false, standby: true, reason: '存货不足或已禁售待命（遵循公仓对外交易底线）' };
+          return { ok: false, standby: true, reason: '存货不足待命（粮<150/盐<20/财<30/木<30 触发留底保护）' };
         }
       } else {
         sellSpec = sellSpecs[chosenSellKey] || sellSpecs.grain;
         if (sellSpec.costKey === buySpec.gainKey) {
           return { ok: false, standby: true, reason: `求购与出货物资同为${resName[sellSpec.costKey]}，请调整商贸选择` };
-        }
-        if (!ignoreFloors && sellSpec.costKey !== 'slave' && !this.getPlayerExportRule(sellSpec.costKey).allowSell) {
-          return { ok: false, standby: true, reason: `${sellSpec.label}已设为对外禁售，自动商队待命` };
         }
         const cur = getPlayerStockForCostKey(sellSpec.costKey);
         const surplus = cur - sellSpec.floor;
@@ -14677,81 +13272,6 @@ window.HedongSim = (() => {
       return this.computeTradeQuote({ volumeMult, targetObj, tierSpec, isNomad, ignoreFloors: false });
     }
 
-    computeSeatTradeQuote(seatId = 'companion', opts = {}) {
-      const seat = this.getSeatState(seatId);
-      const targetObj = typeof opts.targetObj === 'string'
-        ? this.settlementById.get(opts.targetObj)
-        : (opts.targetObj || null);
-      if (!seat || !targetObj || targetObj.is_reserved_slot || targetObj.id === seat.settlementId) {
-        return { ok: false, reason: '无效商贸目标。' };
-      }
-      const resName = { grain: '粮食', salt: '食盐', wealth: '财货', wood: '木石', copper: '铜铁' };
-      const profile = this.getTargetTradeProfile(targetObj, false);
-      const volumeMult = Math.min(Number(opts.volumeMult) > 0 ? Number(opts.volumeMult) : 1.0, profile.maxVolumeMult || 1.4);
-      const buySpecs = {
-        salt: { gainKey: 'salt', label: '食盐', unitPrice: profile.saltUnitPrice || 2.8 },
-        wealth: { gainKey: 'wealth', label: '财货', unitPrice: 1.0 },
-        grain: { gainKey: 'grain', label: '粮食', unitPrice: 0.68 },
-        wood: { gainKey: 'wood', label: '木石', unitPrice: 0.85 },
-        copper: { gainKey: 'copper', label: '铜铁', unitPrice: 4.5 },
-        metal: { gainKey: 'copper', label: '铜铁', unitPrice: 4.5 },
-      };
-      const sellSpecs = {
-        grain: { costKey: 'grain', label: '粮食', baseCost: 30, floor: 80, unitVal: 0.78 },
-        wealth: { costKey: 'wealth', label: '财货', baseCost: 28, floor: 15, unitVal: 1.0 },
-        wood: { costKey: 'wood', label: '木石', baseCost: 25, floor: 20, unitVal: 0.82 },
-        salt: { costKey: 'salt', label: '食盐', baseCost: 8, floor: 10, unitVal: 3.2 },
-      };
-      const buySpec = buySpecs[opts.buyKey || 'salt'];
-      const sellSpec = sellSpecs[opts.sellKey || 'wealth'];
-      if (!buySpec || !sellSpec || sellSpec.costKey === buySpec.gainKey) {
-        return { ok: false, reason: '商贸品类无效或买卖相同。' };
-      }
-      const isPlayerTarget = targetObj.id === this.playerSettlementId;
-      let availTargetStock = 0;
-      if (isPlayerTarget) {
-        const rule = this.getPlayerExportRule(buySpec.gainKey);
-        if (!rule.allowSell) {
-          return { ok: false, outOfStock: true, blockedByPolicy: true, reason: `【${targetObj.name}】已将${buySpec.label}设为禁售` };
-        }
-        availTargetStock = this.getPlayerTradableSurplus(buySpec.gainKey);
-      } else {
-        const st = this.ensureSettlementStock(targetObj);
-        availTargetStock = Math.max(0, Math.floor(st?.[buySpec.gainKey] || 0));
-      }
-      if (availTargetStock <= 0) {
-        return { ok: false, outOfStock: true, reason: `【${targetObj.name}】暂无可售${buySpec.label}` };
-      }
-      const curAmt = Number(seat.resources?.[sellSpec.costKey]) || 0;
-      const floor = opts.ignoreFloors ? 0 : sellSpec.floor;
-      const surplus = Math.max(0, Math.floor(curAmt - floor));
-      const minLot = Math.max(1, Math.ceil(sellSpec.baseCost * 0.25));
-      if (surplus < minLot) {
-        return { ok: false, reason: `己方${sellSpec.label}不足（当前 ${Math.floor(curAmt)}，留底 ${floor}）` };
-      }
-      let cost = Math.min(Math.max(1, Math.round(sellSpec.baseCost * volumeMult)), surplus);
-      const priceFactor = (sellSpec.unitVal * (profile.sellMult || 1.0)) / Math.max(0.1, buySpec.unitPrice);
-      let gain = Math.max(1, Math.round(cost * priceFactor));
-      if (gain > availTargetStock) {
-        gain = availTargetStock;
-        cost = Math.max(1, Math.min(cost, Math.ceil(availTargetStock / Math.max(0.05, priceFactor))));
-      }
-      const costLabel = resName[sellSpec.costKey] || sellSpec.label;
-      const gainLabel = resName[buySpec.gainKey] || buySpec.label;
-      return {
-        ok: true,
-        costKey: sellSpec.costKey,
-        cost,
-        costLabel,
-        gainKey: buySpec.gainKey,
-        gain,
-        gainLabel,
-        targetId: targetObj.id,
-        targetName: targetObj.name,
-        label: `出${cost}${costLabel}→换${gain}${gainLabel}`,
-      };
-    }
-
     exportState() {
       return {
         version: 'v7.2',
@@ -14827,7 +13347,6 @@ window.HedongSim = (() => {
         moneyRecruitConfig: { ...this._normalizeMoneyRecruitConfig(this.moneyRecruitConfig) },
         moneyRecruitAutoStats: { ...this._normalizeMoneyRecruitAutoStats(this.moneyRecruitAutoStats) },
         roadProject: this.roadProject ? JSON.parse(JSON.stringify(this.roadProject)) : null,
-        companionSeat: this.companionSeat ? JSON.parse(JSON.stringify(this.companionSeat)) : null,
         playerSettlementId: this.playerSettlementId,
         diplomacy: { ...this.diplomacy },
         hostileSettlementIds: Array.from(this.hostileSettlementIds),
@@ -14949,7 +13468,7 @@ window.HedongSim = (() => {
           campaignDeclared: Boolean(s.campaignDeclared),
           autonomousWarfare: s.autonomousWarfare !== false,
           suzerainSettlementId: s.suzerainSettlementId || null,
-          suzerainId: this.isPlayerNominal(s) ? "player" : (s.suzerainId || null),
+          suzerainId: this.isPlayerNominal(s) ? "player" : null,
           stability: this.getNpcStability(s),
           moneyRecruitSeason: s.moneyRecruitSeason ?? null,
           lastNpcWarSeason: s.lastNpcWarSeason ?? null,
@@ -14983,10 +13502,6 @@ window.HedongSim = (() => {
           abandonedDay: s.abandonedDay ?? null,
         })),
         nomadDiscovered: this.nomadCamps.map((c) => Boolean(c.discoveredByPlayer)),
-        frontierOutposts: JSON.parse(JSON.stringify(this.frontierOutposts || [])),
-        customPatrolWaypoints: [...(this.customPatrolWaypoints || [])],
-        patrolBaseOutpostId: this.patrolBaseOutpostId || null,
-        caravanHomeOutpostId: this.caravanHomeOutpostId || null,
         nomadCampsState: this.nomadCamps.map((c) => ({
           id: c.id,
           name: c.name,
@@ -15291,7 +13806,6 @@ window.HedongSim = (() => {
         routePref: 'smart',
         priorityTargetId: null,
         ...(saved.tradeConfig || {}),
-        exportPolicy: this._normalizeExportPolicy(saved.tradeConfig?.exportPolicy),
       };
       this.moneyRecruitConfig = this._normalizeMoneyRecruitConfig(saved.moneyRecruitConfig);
       this.moneyRecruitAutoStats = this._normalizeMoneyRecruitAutoStats(saved.moneyRecruitAutoStats);
@@ -15353,15 +13867,6 @@ window.HedongSim = (() => {
       this.totalWarSeasonsLeft = saved.totalWarSeasonsLeft || 0;
       this.reformCooldown = saved.reformCooldown || 0;
       this.casualtyFifths = Math.max(0, Math.round(Number(saved.casualtyFifths) || 0));
-      this.frontierOutposts = Array.isArray(saved.frontierOutposts)
-        ? JSON.parse(JSON.stringify(saved.frontierOutposts))
-        : [];
-      if (this.frontierOutposts.length === 0) this._initFrontierOutposts();
-      this.customPatrolWaypoints = Array.isArray(saved.customPatrolWaypoints)
-        ? saved.customPatrolWaypoints.filter((id) => Number.isInteger(Number(id))).map(Number)
-        : [];
-      this.patrolBaseOutpostId = saved.patrolBaseOutpostId || null;
-      this.caravanHomeOutpostId = saved.caravanHomeOutpostId || null;
       this.patrolGuardState = saved.patrolGuardState
         ? { inDefenseZone: true, inSiegeZone: true, liveDefenseHp: saved.patrolGuardState.hp || 0, ...JSON.parse(JSON.stringify(saved.patrolGuardState)) }
         : { unlocked: false, hp: 0, mode: 'patrol', inDefenseZone: false, inSiegeZone: false, liveDefenseHp: 0 };
@@ -15434,9 +13939,6 @@ window.HedongSim = (() => {
         ? JSON.parse(JSON.stringify(saved.hegemonState))
         : this._createDefaultHegemonState();
       this.spectatorMode = Boolean(saved.spectatorMode);
-      this.companionSeat = saved.companionSeat && typeof saved.companionSeat === 'object'
-        ? JSON.parse(JSON.stringify(saved.companionSeat))
-        : null;
       if (!this.hegemonState.incumbent && this.hegemonStatus) {
         this.hegemonState.incumbent = { ...this.hegemonStatus };
         this.hegemonState.everCrowned = true;
@@ -15587,9 +14089,7 @@ window.HedongSim = (() => {
           poachedVassalGrudge: Boolean(st.poachedVassalGrudge),
           campaignDeclared: Boolean(st.campaignDeclared),
           suzerainSettlementId: st.suzerainSettlementId || null,
-          suzerainId: st.suzerainId === "player"
-            ? (st.owner === "neutral" && st.subType === "nominal" ? "player" : null)
-            : (typeof st.suzerainId === "string" && st.suzerainId ? st.suzerainId : null),
+          suzerainId: st.suzerainId === "player" && st.owner === "neutral" && st.subType === "nominal" ? "player" : null,
           stability: this.getNpcStability(st),
           moneyRecruitSeason: Number.isInteger(st.moneyRecruitSeason) ? st.moneyRecruitSeason : null,
           lastNpcWarSeason: Number.isInteger(st.lastNpcWarSeason) ? st.lastNpcWarSeason : null,
