@@ -54,6 +54,7 @@ const groups = {
     check('refugee_bandit_evolution_v012', 'refugee-settlement', 'camp-lifecycle'),
   ],
   'migration-long': [check('refugee_bandit_evolution_v012', 'long-run')],
+  territory: [check('territory_rings_v98'), check('settlement_capacity')],
   browser: [browser],
   desktop: [desktop],
   performance: [performance],
