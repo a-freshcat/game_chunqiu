@@ -470,4 +470,33 @@ Math.random = () => {
   console.log('[PASS] 4. 4x auto-refresh skips hidden sub-tabs, enforces 120ms throttle, flushes on restore & wild/razed inspect safe');
 }
 
+// 5. Held city retains a usable relocation entry after the conquest window closes.
+{
+  const ctrl = HedongHUD.createGameController('farm', 'easy', 'solo');
+  const { sim } = ctrl;
+  const oldHome = sim.foundSettlement(sim.findBestFoundingCandidate(), 'player');
+  oldHome.tier = 2;
+  sim.households = { core: 5, inlaw: 4, external: 8, serf: 2 };
+  sim.resources.grain = 500;
+  sim.reconcileHouseholdsAndLabor();
+  const city = sim.settlementById.get('town_quwo');
+  city.households = sim.getSettlementPopCap(city);
+  assert.ok(sim.holdConqueredTown(city).ok);
+  ctrl.renderer.cb.onLeftClick(sim.provById.get(city.anchor_id), null);
+  assert.equal(ctrl.getUiState().activeSubTabs.inspect, 'military');
+  assert.equal(dom.els.get('inspect-capital-move-card').hidden, false);
+  assert.equal(dom.els.get('inspect-capital-move').disabled, true);
+  assert.match(dom.els.get('inspect-capital-move-desc').textContent, /空额不足/);
+  const oldConfirm = window.confirm;
+  window.confirm = () => true;
+  try {
+    dom.els.get('inspect-capital-make-room').click();
+    assert.equal(dom.els.get('inspect-capital-move').disabled, false);
+    dom.els.get('inspect-capital-move').click();
+    assert.equal(sim.playerSettlementId, city.id);
+    assert.equal(dom.els.get('inspect-capital-move-card').hidden, true);
+  } finally { window.confirm = oldConfirm; ctrl.destroy(); }
+  console.log('[PASS] 5. Held city: open Military, show capacity block, free space and click to relocate');
+}
+
 console.log('ALL V9.6 SIDEBAR UI VERIFICATION CHECKS PASSED!');

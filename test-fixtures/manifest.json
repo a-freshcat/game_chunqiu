@@ -1,0 +1,59 @@
+{
+  "version": "0.1.4.5",
+  "replaySeeds": [
+    145061,
+    145062,
+    145063,
+    145064,
+    145065
+  ],
+  "fixtures": {
+    "rui-t3-before-hire": {
+      "file": "rui-t3-before-hire.json",
+      "initializationSeed": 145033,
+      "day": 4052,
+      "tier": 3,
+      "tile": 1517,
+      "target": "town_rui",
+      "targetOwner": "state_liang",
+      "sha256": "259b64dc8567a646d881476b986124292b3a36fe4b68b842d3fbdd726f0cd4d0"
+    },
+    "zhou-coalition-before-dispatch": {
+      "file": "zhou-coalition-before-dispatch.json",
+      "initializationSeed": 145022,
+      "day": 72,
+      "tier": 3,
+      "tile": 10472,
+      "target": "v_henei_zhiguan",
+      "targetOwner": "player",
+      "sha256": "2d8b2c206e31ee372fa9208ad667c74b78a41ef8f4e53cc39f6d7e2d0f153029"
+    },
+    "north-frontier-day1": {
+      "file": "north-frontier-day1.json",
+      "initializationSeed": 145012,
+      "day": 1,
+      "tier": 1,
+      "tile": 168,
+      "difficulty": "hard",
+      "sha256": "edee5ce621e3dc82d9c90b35acf434d5f73f6c0522ac6c5fc66b2c472d43b753"
+    },
+    "dongshan-frontier-day1": {
+      "file": "dongshan-frontier-day1.json",
+      "initializationSeed": 145041,
+      "day": 1,
+      "tier": 1,
+      "tile": 2716,
+      "difficulty": "easy",
+      "sha256": "b365cdac3f55c39319862e81f0a51933adde3507f881a1ad9ee35e8493fa171b"
+    },
+    "hexi-frontier-day1": {
+      "file": "hexi-frontier-day1.json",
+      "initializationSeed": 145033,
+      "day": 1,
+      "tier": 1,
+      "tile": 1517,
+      "difficulty": "easy",
+      "sha256": "573c0bc9a8023ebcccad5f38caf7560a00961256e5e75cc67ac6d6bb6035282c"
+    }
+  }
+}

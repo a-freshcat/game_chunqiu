@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.4.5 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.5 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -34,7 +34,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.4.5 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.5 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -1117,6 +1117,10 @@
                       <button class="npc-btn" type="button" data-zhou-tribute="salt">贡盐 · 120 财 + 15 盐</button>
                       <button class="npc-btn" type="button" data-zhou-tribute="copper">贡铜 · 120 财 + 12 铜</button>
                     </div>
+                    <div id="zhou-royal-peace-box" hidden style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);">
+                      <p class="hint-text" id="zhou-royal-peace-summary"></p>
+                      <button class="npc-btn warn" id="btn-zhou-royal-peace" type="button" style="width:100%;margin-top:4px;">🕊 向周室认罚议和</button>
+                    </div>
                   </div>
                   <button class="act-btn" id="act-money-recruit" type="button">
                     <span class="act-head"><b>重金招户</b><span class="badge-tag" id="money-recruit-policy-badge">待查</span></span>
@@ -1327,6 +1331,13 @@
 
               <!-- 方舆 · 军政 -->
               <div class="sub-tabpanel" id="subpanel-inspect-military" role="tabpanel" aria-labelledby="subtab-inspect-military" data-subpanel="inspect:military" hidden>
+                <div class="npc-card" id="inspect-capital-move-card" hidden>
+                  <div class="npc-subhead">直领城邑 · 迁都</div>
+                  <button type="button" class="npc-btn gold" id="inspect-capital-move">迁宗入城 · 立为主邑</button>
+                  <p class="hint-text" id="inspect-capital-move-desc"></p>
+                  <button type="button" class="npc-btn" id="inspect-capital-make-room">调户腾位</button>
+                  <p class="hint-text" id="inspect-capital-make-room-desc"></p>
+                </div>
                 <!-- 附庸 / 宗亲分封治理 -->
                 <div class="sub-block" id="vassal-manage-wrap" style="margin-top:0;padding-top:0;border-top:0" hidden>
                   <div class="sub-title">
@@ -1491,7 +1502,11 @@
                     <div id="nomad-tribe-actions" hidden>
                       <div class="npc-inline-row">
                         <select id="nomad-target-select" aria-label="选择袭扰目标"></select>
-                        <button class="npc-btn warn" id="btn-hire-nomad" type="button">雇佣袭扰 (60粮10盐)</button>
+                        <select id="nomad-raid-mode-select" aria-label="选择雇骑作战方式">
+                          <option value="harass">袭扰外屯（减城防·掠补给）</option>
+                          <option value="assault">强攻城镇（真实围城破阵）</option>
+                        </select>
+                        <button class="npc-btn warn" id="btn-hire-nomad" type="button">雇佣出击 (60粮10盐)</button>
                       </div>
                     </div>
                     <div id="nomad-great-actions" class="npc-btn-grid" hidden>
@@ -1855,6 +1870,10 @@
           </div>
           <p class="hint-text" id="conquest-subvassal-hint"></p>
         </div>
+        <button class="conquest-btn" id="conquest-opt-hold-town" type="button" hidden>
+          <strong>保留城邑 · 日后迁都</strong>
+          <span>保留原住户，城归直领，不占附庸名额。腾出空位后，在该城「军政」页可再次选择迁都。</span>
+        </button>
         <button class="conquest-btn kin" id="conquest-opt-capital" type="button" hidden>
           <strong>迁宗入城 · 立为主邑</strong>
           <span id="conquest-capital-desc"></span>

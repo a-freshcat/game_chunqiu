@@ -491,6 +491,7 @@ window.HedongHUD = (() => {
       if (s && !s.is_reserved_slot) {
         if (s.id === sim.playerSettlementId) return 'player_main';
         if (sim.isDirectPlayerSubject(s)) return 'direct_subject';
+        if (sim.isHeldPlayerTown(s)) return 'player_city';
         return 'npc_settlement';
       }
       if (prov.kind === 'tribe') return 'nomad_camp';
@@ -1702,14 +1703,12 @@ window.HedongHUD = (() => {
       const patrolModeTxt = sim.patrolGuardState?.mode === 'campaign'
         ? '出征中(主城空城)'
         : (sim.patrolGuardState?.inSiegeZone ? '在城协防(<=3格)' : '外巡远郊(>3格)');
-      const mainDefSpec = (ps && (ps.tier || 1) >= 4 && typeof actorsMgr._getSiegeGarrisonSpec === 'function')
-        ? actorsMgr._getSiegeGarrisonSpec(ps)
+      const mainDefInfo = (ps && (ps.tier || 1) >= 4 && typeof actorsMgr.getSettlementGarrisonDisplayInfo === 'function')
+        ? actorsMgr.getSettlementGarrisonDisplayInfo(ps)
         : null;
-      const mainGarrisonLine = mainDefSpec
-        ? (mainDefSpec.isEmptyTown
-          ? `空城 50 人（巡防未在 3 格内，仅余 50 城卒）`
-          : `${mainDefSpec.expectedHp} 人（50 城卒 + ${mainDefSpec.patrolHp} 在防巡卫）`)
-        : '民丁乡勇守村（T4「邑」起改为 50+巡卫）';
+      const mainGarrisonLine = mainDefInfo
+        ? mainDefInfo.detailText
+        : '民丁乡勇守村（T4「邑」起改为 50 城卒 + 巡卫 + 驻军）';
       $('village-defense-status').innerHTML = `
         <div><b>主邑征兵：</b>${levyMenNow}/${maxArmyCap} 人（非脱产民户 ${(sim.totalHouseholds() - patrolMenNow - (sim.labor?.recon || 0))}×${(sim.totalWarSeasonsLeft || 0) > 0 ? '0.68' : '0.50'}）</div>
         <div><b>常驻巡卫：</b>${(ps && (ps.tier || 1) >= 4) ? `${patrolMenNow}/${patrolCapNow} 人（${patrolModeTxt} · 巡防${patrolRadNow}格/视野4格 · 于「治邑」调户 · 免劳作折减）` : '未解锁（T4 邑开启）'}</div>
@@ -1806,6 +1805,26 @@ window.HedongHUD = (() => {
         const quote = sim.getZhouTributeQuote(button.dataset.zhouTribute);
         button.disabled = !quote.ok;
         button.title = quote.msg || '遣使贡洛邑';
+      }
+      const peaceBox = $('zhou-royal-peace-box');
+      if (peaceBox && typeof sim.getZhouRoyalPeaceQuote === 'function') {
+        const pq = sim.getZhouRoyalPeaceQuote();
+        peaceBox.hidden = !pq.ok;
+        if (pq.ok) {
+          const p = pq.prices;
+          const inc = pq.income;
+          const sub = pq.annualizedSubtotals;
+          const royalNames = pq.royalSitesToReturn.length ? pq.royalSitesToReturn.map((r) => r.name).join('、') : '无';
+          const cedeText = pq.canAfford
+            ? `可足额赔财 ${pq.totalIndemnity}（现存 ${pq.currentWealth} 财）`
+            : (pq.vassalsToCede.length
+              ? `财不足，将交出全部 ${pq.vassalsToCede.length} 处附庸（${pq.vassalsToCede.map((v) => `${v.name}→${v.willBecomeIndependent ? '独立' : '归还原主'}`).join('、')}），保留主邑`
+              : '⚠ 财不足且无附庸可割：确认后将交出主邑并进入游戏结束！');
+          $('zhou-royal-peace-summary').textContent =
+            `统计 ${pq.countableDays} 日${pq.isLegacyPartial ? '（旧档可核实流水）' : ''} · 年化×${pq.annualizeMult} | `
+            + `财${inc.wealth}×${p.wealth}=${sub.wealth} · 粮${inc.grain}×${p.grain}=${sub.grain} · 盐${inc.salt}×${p.salt}=${sub.salt} · 木石${inc.wood}×${p.wood}=${sub.wood} | `
+            + `总赔额 ${pq.totalIndemnity} 财 | 须归还王畿：${royalNames} | 结算：${cedeText}`;
+        }
       }
     }
 
@@ -2648,6 +2667,8 @@ window.HedongHUD = (() => {
       const p = pid ? sim.provById.get(pid) : null;
       const outpost = sim.frontierOutposts.find((op) => op.id === inspectedOutpostId && op.anchor_id === pid);
       $('outpost-inspect-card').hidden = true;
+      const capitalCard = $('inspect-capital-move-card');
+      if (capitalCard) capitalCard.hidden = true;
       const wrap = $('village-action-wrap');
       const setInspectSticky = ({ kicker = '方舆 · 地块与列邦', name = '未选定目标', tier = '地图择境', owner = '-', rel = '-', stab = '-' } = {}) => {
         if ($('inspect-sticky-kicker')) $('inspect-sticky-kicker').textContent = kicker;
@@ -2752,6 +2773,19 @@ window.HedongHUD = (() => {
 
       const s = p.settlement_id ? sim.settlementById.get(p.settlement_id) : null;
       const subjectParent = sim.getSubjectSuzerain(s);
+      if (capitalCard && sim.isHeldPlayerTown(s)) {
+        capitalCard.hidden = false;
+        const migration = $('inspect-capital-move');
+        const roomButton = $('inspect-capital-make-room');
+        migration.dataset.sid = s.id;
+        roomButton.dataset.sid = s.id;
+        renderCapitalRelocationOption('inspect-capital-move', 'inspect-capital-move-desc', s.id);
+        const quote = sim.canTransferKinPopulation(s.id, 'to_main', 'free', { readOnly: true });
+        roomButton.disabled = !quote.ok;
+        roomButton.textContent = quote.ok ? '调 ' + quote.count + ' 户自由户到现主邑' : '调户腾位';
+        $('inspect-capital-make-room-desc').textContent = quote.ok
+          ? '耗 10 粮，按本季名额迁户。两地户口总数不变。' : quote.msg;
+      }
       if (doMilitary) renderCampaignForm(s);
       const stance = sim.getFactionStance(s ? s.owner : p.owner, s);
       const wInfo = sim.getWaterTierInfo(p);
@@ -2851,11 +2885,11 @@ window.HedongHUD = (() => {
         ? (sim.settlementById.get(s.protectorId)?.name || (s.protectorId === 'town_quwo' ? '曲沃邑' : '解邑城'))
         : '解邑城';
       const isHegemonCap = s && sim.isHegemonCapital ? sim.isHegemonCapital(s) : false;
-      const gInspSpec = (s && !s.is_reserved_slot && (s.tier || 1) >= 4 && typeof actorsMgr._getSiegeGarrisonSpec === 'function')
-        ? actorsMgr._getSiegeGarrisonSpec(s)
+      const gInspInfo = (s && !s.is_reserved_slot && (s.tier || 1) >= 4 && typeof actorsMgr.getSettlementGarrisonDisplayInfo === 'function')
+        ? actorsMgr.getSettlementGarrisonDisplayInfo(s)
         : null;
-      const inspDefTag = gInspSpec
-        ? (gInspSpec.isEmptyTown ? ' · 空城50守卒' : ` · 50+${gInspSpec.patrolHp}守城`)
+      const inspDefTag = gInspInfo
+        ? (gInspInfo.known ? ` · ${gInspInfo.detailText}` : ' · 守军不明')
         : '';
       const settleScopeStr = s
         ? (s.is_reserved_slot
@@ -3742,7 +3776,12 @@ window.HedongHUD = (() => {
           const targets = sim.settlements.filter((it) => actorsMgr.canHireNomadRaidAgainst(it));
           const sel = $('nomad-target-select');
           const old = sel.value;
-          sel.innerHTML = targets.map((t) => `<option value="${t.id}">驱逐袭扰：${t.name}</option>`).join('');
+          sel.innerHTML = targets.map((t) => {
+            const mDeb = Math.round((sim.getMercDefenseDebuff?.(t.id) || 0) * 100);
+            const aDays = sim.getSettlementMercAlertRemainingDays?.(t.id) || 0;
+            const tag = `${mDeb > 0 ? ` · 雇防-${mDeb}%` : ''}${aDays > 0 ? ` · 戒备${aDays}日` : ''}`;
+            return `<option value="${t.id}">目标：${t.name}${tag}</option>`;
+          }).join('');
           if (targets.some((t) => t.id === old)) sel.value = old;
           $('btn-hire-nomad').dataset.campIdx = String(campIdx);
           $('btn-hire-nomad').disabled = targets.length === 0 || sim.resources.grain < (isGreat ? 90 : 60)
@@ -4009,7 +4048,9 @@ window.HedongHUD = (() => {
 
         $('conquest-title').textContent = `已破【${cs.name}】，请定战后处置`;
         const canShowMigration = renderCapitalRelocationOption('conquest-opt-capital', 'conquest-capital-desc', cs.id, { capture: true });
-        $('conquest-desc').textContent = `战前 ${preHh} 户 · 此役战损 -${lostHh} 户 · 现存 ${p.survivingHouseholds} 户。可纳为外姓附庸，或夷平掳口${canShowMigration ? '；也可保留城中居民、迁宗立为主邑' : '（不可直接派宗亲接管外姓败村）'}。`;
+        const holdBtn = $('conquest-opt-hold-town');
+        if (holdBtn) holdBtn.hidden = !canShowMigration;
+        $('conquest-desc').textContent = `战前 ${preHh} 户 · 此役战损 -${lostHh} 户 · 现存 ${p.survivingHouseholds} 户。可纳为外姓附庸，或夷平掳口${canShowMigration ? '；也可先保留城邑，待有空位再迁都，或直接迁宗立邑' : '（不可直接派宗亲接管外姓败村）'}。`;
         const enslaveDescEl = $('conquest-enslave-desc');
         if (enslaveDescEl) {
           const serfHtml = p.overflowSerfs > 0
@@ -7561,7 +7602,8 @@ window.HedongHUD = (() => {
       audio.unlock();
       const idx = Number(e.currentTarget.dataset.campIdx);
       const tSid = $('nomad-target-select').value;
-      const r = actorsMgr.hireNomadRaid(idx, tSid);
+      const mode = $('nomad-raid-mode-select')?.value === 'assault' ? 'assault' : 'harass';
+      const r = actorsMgr.hireNomadRaid(idx, tSid, { mode });
       if (!r.ok && r.msg) sim.pushEvent(r.msg);
       refreshAll();
     });
@@ -7666,7 +7708,7 @@ window.HedongHUD = (() => {
       refreshAll();
     });
 
-    for (const [elId, mode] of [['conquest-opt-enslave', 'enslave'], ['conquest-opt-vassal', 'vassal']]) {
+    for (const [elId, mode] of [['conquest-opt-enslave', 'enslave'], ['conquest-opt-vassal', 'vassal'], ['conquest-opt-hold-town', 'hold_town']]) {
       $(elId).addEventListener('click', () => {
         audio.unlock();
         const r = actorsMgr.resolvePendingConquest(mode, { keepCampaign: true });
@@ -7678,6 +7720,26 @@ window.HedongHUD = (() => {
     $('conquest-opt-capital')?.addEventListener('click', () => {
       audio.unlock();
       afterCapitalRelocation(actorsMgr.resolvePendingConquest('capital', { keepCampaign: true }));
+      refreshAll();
+    });
+    $('inspect-capital-move')?.addEventListener('click', (event) => {
+      const sid = event.currentTarget.dataset.sid;
+      const plan = sim.getCapitalRelocationPreview(sid);
+      if (!plan.ok) { sim.emitToast(plan.reason); refreshAll(); return; }
+      if (!window.confirm('确定迁都至【' + plan.target.name + '】？将迁入 ' + plan.core + ' 户宗亲与 '
+          + plan.inlaw + ' 户姻亲，旧邑仍归你治理。')) return;
+      audio.unlock();
+      afterCapitalRelocation(sim.relocatePlayerCapital(sid));
+      refreshAll();
+    });
+    $('inspect-capital-make-room')?.addEventListener('click', (event) => {
+      const sid = event.currentTarget.dataset.sid;
+      if (!sim.isHeldPlayerTown(sim.settlementById.get(sid))) return;
+      const quote = sim.canTransferKinPopulation(sid, 'to_main', 'free', { readOnly: true });
+      if (!quote.ok) { sim.emitToast(quote.msg); refreshAll(); return; }
+      if (!window.confirm('花费 10 粮，将 ' + quote.count + ' 户自由户调往现主邑？旧城将腾出等量空位。')) return;
+      const result = sim.transferKinPopulation(sid, 'to_main', 'free', quote.count);
+      if (!result.ok) sim.emitToast(result.msg);
       refreshAll();
     });
     $('major-victory-capital')?.addEventListener('click', () => {
@@ -7692,6 +7754,23 @@ window.HedongHUD = (() => {
       afterCapitalRelocation(result);
       refreshAll();
     });
+    $('btn-zhou-royal-peace')?.addEventListener('click', () => {
+      audio.unlock();
+      const pq = sim.getZhouRoyalPeaceQuote?.();
+      if (!pq?.ok) return;
+      const royalNames = pq.royalSitesToReturn.length ? pq.royalSitesToReturn.map((r) => r.name).join('、') : '无';
+      const consequence = pq.canAfford
+        ? `支付赔额 ${pq.totalIndemnity} 财`
+        : (pq.vassalsToCede.length
+          ? `无力支付 ${pq.totalIndemnity} 财，将交出全部 ${pq.vassalsToCede.length} 处附庸（${pq.vassalsToCede.map((v) => v.name).join('、')}），保留主邑`
+          : `无力支付 ${pq.totalIndemnity} 财且无附庸，将交出主邑并直接游戏结束！`);
+      const promptMsg = `【向周室认罚议和确认】\n归还王畿据点：${royalNames}\n结算结果：${consequence}\n确认立即议和并撤回各路王命讨伐军？`;
+      if (typeof window.confirm === 'function' && !window.confirm(promptMsg)) return;
+      const res = sim.settleZhouRoyalPeace(actorsMgr);
+      if (res?.msg) sim.pushEvent(res.msg);
+      refreshAll();
+    });
+
     $('major-victory-claim')?.addEventListener('click', () => {
       audio.unlock();
       sim.flags.victoryType = 'conquest_jieyi';

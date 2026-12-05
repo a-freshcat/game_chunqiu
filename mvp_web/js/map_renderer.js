@@ -2198,6 +2198,12 @@ window.HedongRenderer = (() => {
             }
             if (!this._macroBorders || s.tiles.includes(this.selectedProvId) || s.tiles.includes(this.hoveredProvId)) {
               this._drawLabel(cx, cy + (s.tier >= 4 ? 25 : (s.tier >= 3 ? 21 : 16)), title, fg, bg, border);
+              if ((s.tier || 1) >= 4 && typeof this.actorsMgr?.getSettlementGarrisonDisplayInfo === 'function') {
+                const gInfo = this.actorsMgr.getSettlementGarrisonDisplayInfo(s);
+                if (gInfo) {
+                  this._drawLabel(cx, cy + 41, gInfo.badgeText, gInfo.known ? '#f2e8cf' : '#c8c2b4', 'rgba(22, 26, 22, 0.88)', gInfo.known ? '#8ea874' : '#7a7568');
+                }
+              }
             }
           }
 
