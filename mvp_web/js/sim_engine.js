@@ -196,29 +196,41 @@ window.HedongSim = (() => {
         const calFloodDef = (s.id === 'cap_luoyi' || s.id === 'cap_jieyi' || s.id === 'cap_yi' || s.id === 'town_quwo')
           ? 3
           : ((calHier === 'town' || calHier === 'city' || s.id === 'v_yuqiu') ? 2 : (s.subType === 'direct' ? 1 : 0));
+        // 晋南无明确开局归属依据的村邑（柏社、韩坡、安邑及榆丘坞）开局保持独立中立，后续由求庇/归附/兼并自然形成关系
+        const neutralOpeningIds = new Set(['v_baishe', 'v_hanpo', 'v_anyi', 'v_yuqiu']);
+        const forceNeutralOpening = !s.is_reserved_slot && neutralOpeningIds.has(s.id);
+        const initOwner = forceNeutralOpening ? 'neutral' : s.owner;
+        const initSubType = forceNeutralOpening
+          ? 'neutral'
+          : (s.subType || ((s.id === 'cap_jieyi' || s.id === 'cap_yi') ? 'capital' : ((s.id === 'town_quwo' || calHier === 'town' || calHier === 'city') ? 'town' : (s.is_reserved_slot ? 'reserved_slot' : 'neutral'))));
+        const initProtectorId = forceNeutralOpening ? null : (s.protectorId ?? null);
+        const initRelation = forceNeutralOpening ? 'neutral' : s.relation;
         return {
           ...s,
           name: calName,
           tier: calTier,
           hierarchy: calHier,
           households: calHh,
+          owner: initOwner,
+          affiliation: forceNeutralOpening ? 'neutral' : (s.affiliation || initOwner),
+          relation: initRelation,
           stability: s.id === 'cap_yi' ? 56 : (s.id === 'town_quwo' ? 78 : this.getNpcStability(s)),
           floodDefenseLv: calFloodDef,
           ...(s.id === 'cap_luoyi' ? { cityDefense: 95 } : {}),
           entityUid: `${s.id}_0`,
           tiles: [...s.tiles],
-          subType: s.subType || ((s.id === 'cap_jieyi' || s.id === 'cap_yi') ? 'capital' : ((s.id === 'town_quwo' || calHier === 'town' || calHier === 'city') ? 'town' : (s.is_reserved_slot ? 'reserved_slot' : 'neutral'))),
-          protectorId: s.protectorId ?? null,
+          subType: initSubType,
+          protectorId: initProtectorId,
           orig_anchor_id: s.anchor_id,
           orig_name: calName,
           orig_pos_200: [...s.pos_200],
           orig_pos_px: [...s.pos_px],
           orig_zone: s.zone,
           orig_tiles: [...s.tiles],
-          orig_subType: s.subType || (s.is_reserved_slot ? 'reserved_slot' : 'neutral'),
-          orig_protectorId: s.protectorId ?? null,
+          orig_subType: initSubType,
+          orig_protectorId: initProtectorId,
           orig_hierarchy: calHier,
-          orig_owner: s.owner,
+          orig_owner: initOwner,
           orig_tier: calTier,
           orig_households: calHh,
           orig_sprite_type: s.sprite_type,
@@ -414,6 +426,8 @@ window.HedongSim = (() => {
       this.zhouRoyalPunitive = this._createDefaultZhouRoyalPunitive();
       this.playerIncomeLedger = [];
       this.settlementDraftCooldowns = {};
+      this.settlementLevyModifiers = {};
+      this._initDefaultSettlementLevyModifiers();
       this.nomadExpeditionSequence = 0;
       this.pendingBanditCampWithdrawals = [];
       this.pendingPioneerDispatches = [];
@@ -1544,6 +1558,7 @@ window.HedongSim = (() => {
 
     recordNpcBattleLoss(s) {
       if (!this.isDiplomaticNpc(s)) return;
+      s.lastBattleLossDay = this.totalDays || 1;
       this.applyNpcStabilityShock(s, 15, { reason: '战败' });
     }
 
@@ -2052,30 +2067,305 @@ window.HedongSim = (() => {
           yiTurmoilLevel: 1,
           zhouAuthority: 100,
           quwoLegitimized: false,
+          militaryAnnexed: false,
+          militaryAnnexYearBce: null,
+          royalInvestitureYearBce: null,
+          alteredHistory: false,
           yiRestorations: 0,
           lastQuwoRaidYear: 0,
           lastReliefYear: 0,
           outcome: 'ongoing',
           playerAidedYi: 0,
           playerAidedQuwo: 0,
+          playerDirectInterventions: [],
         };
+      }
+      if (!Array.isArray(this.jinStrife.playerDirectInterventions)) {
+        this.jinStrife.playerDirectInterventions = [];
       }
       return this.jinStrife;
     }
 
+    recordPlayerJinStrifeIntervention(entry = {}) {
+      const js = this.ensureJinStrifeState();
+      const yearBce = this.getHistoricalYearBce ? this.getHistoricalYearBce(this.year) : (730 - ((this.year || 1) - 1));
+      const rec = {
+        day: this.totalDays || 1,
+        yearBce,
+        kind: entry.kind || 'direct_battle',
+        side: entry.side || 'yi',
+        repelledQuwo: Boolean(entry.repelledQuwo),
+        battleId: entry.battleId || null,
+        note: entry.note || '玩家直接参战介入翼曲战局',
+      };
+      if (rec.battleId && js.playerDirectInterventions.some((x) => x.battleId === rec.battleId)) {
+        return rec;
+      }
+      js.playerDirectInterventions.push(rec);
+      return rec;
+    }
+
+    _initDefaultSettlementLevyModifiers() {
+      const nowDay = this.totalDays || 1;
+      this.settlementLevyModifiers = {
+        cap_yi: {
+          persistent: [
+            {
+              id: 'yi_clan_turmoil',
+              label: '宗室动荡',
+              ownerRequired: 'jin_yi',
+              basis: '前739年潘父弑晋昭侯纳曲沃桓叔未遂，晋人诛潘父立孝侯后公室积弱',
+              scope: '仅作用于翼城征召兵额（常备巡军不受影响）',
+              triggerCondition: '开局剧本事件状态；遭攻克复立或大战失血时升级（最高3层）',
+              clearCondition: '连续 4 季无战败失血且安定 ≥ 70、存粮充裕，或曲沃威胁解除后每 4 季缓和 1 层',
+              level: 1,
+              maxLevel: 3,
+              baseDelta: -0.10,
+              deltaPerLevel: -0.10,
+              recoveryStreak: 0,
+            },
+          ],
+          shortTerm: [
+            {
+              id: 'yi_regicide_shock',
+              label: '潘父弑君余震',
+              ownerRequired: 'jin_yi',
+              basis: '前739—730年公室动荡短期余波',
+              scope: '仅作用于翼城征召兵额（常备巡军不受影响）',
+              triggerCondition: '开局短期事件冲击',
+              clearCondition: '持续 180 日到期自动消退',
+              delta: -0.15,
+              appliedDay: nowDay,
+              expiresDay: nowDay + 180,
+            },
+          ],
+        },
+        cap_luoyi: {
+          persistent: [
+            {
+              id: 'zhou_east_relocation_strain',
+              label: '东迁王畿初定',
+              ownerRequired: 'state_zhou',
+              basis: '前770年平王东迁洛邑丧西土，王畿六百里兵赋疲敝且犬戎余患未靖',
+              scope: '仅作用于洛邑征召兵额（王城禁卫常备巡军不受影响）',
+              triggerCondition: '开局剧本事件状态（3层 -50%）；犬戎犯畿时另叠加短期冲击',
+              clearCondition: '王畿诸邑未失、连续 4 季无犬戎犯畿且安定 ≥ 75、存粮充裕时每 4 季缓和 1 层（-50%→-35%→-20%→0%）',
+              level: 3,
+              maxLevel: 3,
+              baseDelta: -0.05,
+              deltaPerLevel: -0.15,
+              recoveryStreak: 0,
+            },
+          ],
+          shortTerm: [],
+        },
+      };
+    }
+
+    _ensureSettlementLevyModBucket(sid) {
+      if (!this.settlementLevyModifiers || typeof this.settlementLevyModifiers !== 'object') {
+        this.settlementLevyModifiers = {};
+      }
+      if (!this.settlementLevyModifiers[sid]) {
+        this.settlementLevyModifiers[sid] = { persistent: [], shortTerm: [] };
+      }
+      const b = this.settlementLevyModifiers[sid];
+      if (!Array.isArray(b.persistent)) b.persistent = [];
+      if (!Array.isArray(b.shortTerm)) b.shortTerm = [];
+      return b;
+    }
+
+    addShortTermLevyModifier(sid, mod) {
+      if (!sid || !mod || !mod.id) return null;
+      const bucket = this._ensureSettlementLevyModBucket(sid);
+      const nowDay = this.totalDays || 1;
+      const durationDays = Math.max(30, Math.round(Number(mod.durationDays) || 180));
+      const entry = {
+        id: mod.id,
+        label: mod.label || mod.id,
+        ownerRequired: mod.ownerRequired || null,
+        basis: mod.basis || '事件短期影响',
+        scope: mod.scope || '仅作用于本邑征召兵额（不影响常备巡军）',
+        triggerCondition: mod.triggerCondition || '实发事件触发',
+        clearCondition: mod.clearCondition || `持续 ${durationDays} 日到期自动消退`,
+        delta: Math.max(-0.35, Math.min(0.25, Number(mod.delta) || 0)),
+        appliedDay: nowDay,
+        expiresDay: nowDay + durationDays,
+      };
+      const idx = bucket.shortTerm.findIndex((x) => x.id === entry.id);
+      if (idx >= 0) bucket.shortTerm[idx] = entry;
+      else bucket.shortTerm.push(entry);
+      return entry;
+    }
+
+    setPersistentLevyCrisis(sid, spec) {
+      if (!sid || !spec || !spec.id) return null;
+      const bucket = this._ensureSettlementLevyModBucket(sid);
+      const idx = bucket.persistent.findIndex((x) => x.id === spec.id);
+      const maxLevel = Math.max(1, Math.round(Number(spec.maxLevel) || (idx >= 0 ? bucket.persistent[idx].maxLevel : 3)));
+      const level = Math.max(0, Math.min(maxLevel, Math.round(Number(spec.level) || 0)));
+      if (level <= 0) {
+        if (idx >= 0) bucket.persistent.splice(idx, 1);
+        return null;
+      }
+      const next = {
+        ...(idx >= 0 ? bucket.persistent[idx] : {}),
+        ...spec,
+        level,
+        maxLevel,
+        baseDelta: Number.isFinite(spec.baseDelta) ? spec.baseDelta : (idx >= 0 ? bucket.persistent[idx].baseDelta : -0.10),
+        deltaPerLevel: Number.isFinite(spec.deltaPerLevel) ? spec.deltaPerLevel : (idx >= 0 ? bucket.persistent[idx].deltaPerLevel : -0.10),
+        recoveryStreak: Number.isFinite(spec.recoveryStreak) ? spec.recoveryStreak : 0,
+      };
+      if (idx >= 0) bucket.persistent[idx] = next;
+      else bucket.persistent.push(next);
+      return next;
+    }
+
+    getSettlementLevyModifierBreakdown(s) {
+      if (!s || s.is_reserved_slot || s.owner === 'player') {
+        return { mult: 1.0, persistentDelta: 0, shortTermDelta: 0, persistent: [], shortTerm: [] };
+      }
+      const nowDay = this.totalDays || 1;
+      const bucket = this.settlementLevyModifiers?.[s.id];
+      const persistent = [];
+      const shortTerm = [];
+      let persistentDelta = 0;
+      let shortTermDelta = 0;
+
+      // 保持与 jinStrife.yiTurmoilLevel 的同步（兼容外部测试或事件直接改写 yiTurmoilLevel）
+      if (s.id === 'cap_yi' && s.owner === 'jin_yi') {
+        const js = this.ensureJinStrifeState();
+        const lv = Math.max(0, Math.min(3, Number(js.yiTurmoilLevel) || 0));
+        const curYi = bucket?.persistent?.find((p) => p.id === 'yi_clan_turmoil');
+        if ((curYi?.level || 0) !== lv) {
+          this.setPersistentLevyCrisis('cap_yi', {
+            id: 'yi_clan_turmoil',
+            label: '宗室动荡',
+            ownerRequired: 'jin_yi',
+            basis: '前739年潘父弑晋昭侯纳曲沃桓叔未遂，晋人立孝侯后公室积弱',
+            scope: '仅作用于翼城征召兵额（常备巡军不受影响）',
+            triggerCondition: '开局剧本事件状态；遭攻克复立或大战失血时升级（最高3层）',
+            clearCondition: '连续 4 季无战败失血且安定 ≥ 70、存粮充裕，或曲沃威胁解除后每 4 季缓和 1 层',
+            level: lv,
+            maxLevel: 3,
+            baseDelta: -0.10,
+            deltaPerLevel: -0.10,
+            recoveryStreak: curYi?.recoveryStreak || 0,
+          });
+        }
+      }
+
+      const liveBucket = this.settlementLevyModifiers?.[s.id];
+      if (liveBucket) {
+        for (const p of liveBucket.persistent || []) {
+          if (!p || (p.level || 0) <= 0) continue;
+          if (p.ownerRequired && s.owner !== p.ownerRequired) continue;
+          const d = Number(((p.baseDelta || 0) + (p.level || 0) * (p.deltaPerLevel || 0)).toFixed(3));
+          persistentDelta += d;
+          persistent.push({ ...p, currentDelta: d });
+        }
+        liveBucket.shortTerm = (liveBucket.shortTerm || []).filter((st) => st && nowDay < (st.expiresDay || 0));
+        for (const st of liveBucket.shortTerm) {
+          if (st.ownerRequired && s.owner !== st.ownerRequired) continue;
+          const d = Number((st.delta || 0).toFixed(3));
+          shortTermDelta += d;
+          shortTerm.push({ ...st, remainingDays: Math.max(0, (st.expiresDay || 0) - nowDay), currentDelta: d });
+        }
+      }
+
+      const rawMult = 1.0 + persistentDelta + shortTermDelta;
+      // 叠加上限钳位：[0.45, 1.25]（减益最多 -55%，增益最多 +25%）
+      const mult = Number(Math.max(0.45, Math.min(1.25, rawMult)).toFixed(3));
+      return {
+        mult,
+        persistentDelta: Number(persistentDelta.toFixed(3)),
+        shortTermDelta: Number(shortTermDelta.toFixed(3)),
+        persistent,
+        shortTerm,
+      };
+    }
+
+    tickSettlementLevyModifiers({ seasonal = false } = {}) {
+      if (!this.settlementLevyModifiers || typeof this.settlementLevyModifiers !== 'object') return;
+      const nowDay = this.totalDays || 1;
+      for (const [sid, bucket] of Object.entries(this.settlementLevyModifiers)) {
+        const s = this.settlementById?.get(sid);
+        if (!bucket) continue;
+        // 1. 短期冲击到期自动消退
+        if (Array.isArray(bucket.shortTerm) && bucket.shortTerm.length > 0) {
+          const kept = [];
+          for (const st of bucket.shortTerm) {
+            if (!st) continue;
+            if (nowDay >= (st.expiresDay || 0)) {
+              if (s && !s.is_reserved_slot && (!st.ownerRequired || s.owner === st.ownerRequired)) {
+                this.pushEvent(`【征召恢复】【${s.name}】短期事件影响「${st.label}」已届期消退。`);
+              }
+            } else {
+              kept.push(st);
+            }
+          }
+          bucket.shortTerm = kept;
+        }
+        if (!seasonal || !s || s.is_reserved_slot || s.owner === 'player') continue;
+        // 2. 持续危机：仅当造成危机的条件真实缓解时按季逐步恢复（不随年份自动锁定）
+        for (let i = (bucket.persistent || []).length - 1; i >= 0; i--) {
+          const p = bucket.persistent[i];
+          if (!p || (p.level || 0) <= 0) { bucket.persistent.splice(i, 1); continue; }
+          if (p.ownerRequired && s.owner !== p.ownerRequired) {
+            bucket.persistent.splice(i, 1);
+            continue;
+          }
+          const st = this.ensureSettlementStock(s);
+          const stab = this.getNpcStability(s);
+          let relieved = false;
+          if (p.id === 'yi_clan_turmoil') {
+            const quwo = this.settlementById.get('town_quwo');
+            const quwoGone = !quwo || quwo.is_reserved_slot || quwo.owner !== 'quwo';
+            if (quwoGone) {
+              bucket.persistent.splice(i, 1);
+              this.ensureJinStrifeState().yiTurmoilLevel = 0;
+              continue;
+            }
+            const recentLoss = (this.totalDays || 1) - (s.lastBattleLossDay || -999) < 180;
+            const underSiege = Boolean(this._actorsMgr?.combats?.some((c) => c.targetSettlement?.id === s.id));
+            relieved = !recentLoss && !underSiege && stab >= 70 && (st.grain || 0) >= 600;
+          } else if (p.id === 'zhou_east_relocation_strain') {
+            const royalBorderIntact = ['v_luoyi_west', 'town_henei'].every((id) => {
+              const rs = this.settlementById.get(id);
+              return !rs || rs.is_reserved_slot || rs.owner === 'state_zhou';
+            });
+            const recentLoss = (this.totalDays || 1) - (s.lastBattleLossDay || -999) < 360;
+            relieved = royalBorderIntact && !recentLoss && stab >= 75 && (st.grain || 0) >= 1200;
+          } else {
+            relieved = stab >= 75 && (st.grain || 0) >= 400;
+          }
+          if (relieved) {
+            p.recoveryStreak = (p.recoveryStreak || 0) + 1;
+            if (p.recoveryStreak >= 4) {
+              p.recoveryStreak = 0;
+              p.level = Math.max(0, (p.level || 1) - 1);
+              if (p.id === 'yi_clan_turmoil') {
+                this.ensureJinStrifeState().yiTurmoilLevel = p.level;
+              }
+              this.pushEvent(`【危机缓和】【${s.name}】局势渐稳，「${p.label}」降为 ${p.level} 层${p.level === 0 ? '（已彻底解除）' : ''}。`);
+              if (p.level <= 0) bucket.persistent.splice(i, 1);
+            }
+          } else {
+            p.recoveryStreak = 0;
+          }
+        }
+      }
+    }
+
     getYiMobilizationMult(s) {
       if (!s || s.id !== 'cap_yi' || s.owner !== 'jin_yi') return 1.0;
-      const lv = Math.max(0, Math.min(4, Number(this.jinStrife?.yiTurmoilLevel) || 0));
-      if (lv <= 0) return 1.0;
-      return Math.max(0.40, 1 - (0.25 + lv * 0.10));
+      return this.getSettlementLevyModifierBreakdown(s).mult;
     }
 
     getSettlementMobilizationMult(s) {
       if (!s || s.is_reserved_slot) return 1.0;
-      if (s.id === 'cap_yi' && s.owner === 'jin_yi') return this.getYiMobilizationMult(s);
-      if (s.id === 'cap_luoyi' && s.owner === 'state_zhou') return 0.38;
-      if (s.id === 'town_qin_border' && s.owner === 'state_qin') return 1.45;
-      return 1.0;
+      return this.getSettlementLevyModifierBreakdown(s).mult;
     }
 
     getSettlementLevyPool(s, mult = 0.50) {
@@ -2087,20 +2377,31 @@ window.HedongSim = (() => {
     getSettlementTraits(s) {
       if (!s || s.is_reserved_slot) return [];
       const js = this.ensureJinStrifeState();
+      const levyMod = this.getSettlementLevyModifierBreakdown(s);
       const traits = [];
+      for (const p of levyMod.persistent) {
+        const pct = Math.round(Math.abs(p.currentDelta) * 100);
+        const sign = p.currentDelta < 0 ? '-' : '+';
+        traits.push({
+          id: p.id === 'yi_clan_turmoil' ? 'yi_turmoil' : p.id,
+          name: `${p.label} · ${p.level}层（持续危机）`,
+          kind: p.currentDelta < 0 ? 'debuff' : 'buff',
+          summary: `征召兵 ${sign}${pct}%（不影响常备巡军）`,
+          detail: `来源：${p.basis}。适用范围：${p.scope}。解除条件：${p.clearCondition}。`,
+        });
+      }
+      for (const st of levyMod.shortTerm) {
+        const pct = Math.round(Math.abs(st.currentDelta) * 100);
+        const sign = st.currentDelta < 0 ? '-' : '+';
+        traits.push({
+          id: st.id,
+          name: `${st.label}（短期冲击 · 余${st.remainingDays}日）`,
+          kind: st.currentDelta < 0 ? 'debuff' : 'buff',
+          summary: `征召兵 ${sign}${pct}%（到期自动消退）`,
+          detail: `来源：${st.basis}。适用范围：${st.scope}。解除条件：${st.clearCondition}。`,
+        });
+      }
       if (s.id === 'cap_yi' && s.owner === 'jin_yi') {
-        const lv = Math.max(0, Math.min(4, Number(js.yiTurmoilLevel) || 0));
-        if (lv > 0) {
-          const mobPen = Math.round((1 - this.getYiMobilizationMult(s)) * 100);
-          const stabPen = 10 + lv * 5;
-          traits.push({
-            id: 'yi_turmoil',
-            name: `宗室动荡 · ${lv}层`,
-            kind: 'debuff',
-            summary: `征兵 -${mobPen}% · 安定上限 -${stabPen}`,
-            detail: `潘父弑君以来公室衰微（已复立 ${js.yiRestorations || 0} 次）：安定上限 -${stabPen}、可征兵效率 -${mobPen}%、每季人口微跌；消灭曲沃或获大宗中兴后可解除。`,
-          });
-        }
         traits.push({
           id: 'yi_orthodoxy',
           name: '大宗正统',
@@ -2115,8 +2416,8 @@ window.HedongSim = (() => {
             id: 'quwo_strong_clan',
             name: '沃野强宗',
             kind: 'buff',
-            summary: '安定+10 · 精锐65% · 季增+1.2%',
-            detail: '曲沃沃野膏腴、宗族凝肃：安定基准 +10、常备精锐率 65%、每季户数自然增长 +1.2%（上限 9,800 户）。',
+            summary: '安定+10 · 户众粮足 · 季增+1.2%',
+            detail: '曲沃沃野膏腴、宗族凝肃：安定基准 +10、以真实户口兵源与粮储见长，每季户数自然增长 +1.2%（上限 9,800 户）。',
           });
         }
         if (!js.quwoLegitimized) {
@@ -2143,7 +2444,7 @@ window.HedongSim = (() => {
           name: '解池盐富',
           kind: 'neutral',
           summary: '商贸富庶 · 盐邑小邦',
-          detail: '坐拥河东解池盐利，财货充沛且维持亲卫战车，然论户籍兵源实属河东中小盐邦，远不及翼曲双雄。',
+          detail: '坐拥河东解池盐利，财货充沛，然论户籍兵源实属河东中小盐邦，远不及翼曲双雄。',
         });
       }
       if (s.id === 'cap_luoyi' && s.owner === 'state_zhou') {
@@ -2151,8 +2452,8 @@ window.HedongSim = (() => {
           id: 'zhou_ceremonial_weak',
           name: '礼尊兵微',
           kind: 'neutral',
-          summary: '王都商盛 · 直控兵力 -62%',
-          detail: '平王东迁洛邑后唯余王畿六百里，虽为天下最大王都且握天子册命之权，然直控王师有限，常须诏令虢公等卿士诸侯出兵。',
+          summary: '王都商盛 · 倚重卿士勤王',
+          detail: '平王东迁洛邑后唯余王畿六百里，虽握天子册命之权，然征召兵额受东迁持续危机约束（可随王畿长期安定逐步恢复），常须诏令虢公等卿士出兵。',
         });
       }
       if (s.id === 'town_guo' && s.owner === 'state_guo') {
@@ -2169,11 +2470,138 @@ window.HedongSim = (() => {
           id: 'qin_martial_frontier',
           name: '秦风尚武',
           kind: 'buff',
-          summary: '关中后援 · 边戍动员 +45%',
-          detail: '秦文公大破犬戎收复岐西后设彭衙东进重镇，军制森严、常备锐士比例极高，虎视河西梁芮。',
+          summary: '河西前哨 · 战事动员凭实兵实粮',
+          detail: '秦文公东设彭衙重镇，常备与征召均依真实户口粮草核算，东出战事触发时可获短期事件征召鼓舞。',
         });
       }
       return traits;
+    }
+
+    transferDefeatedPolitySubjects(fromPolity, toPolity, newSuzerainId = null, opts = {}) {
+      if (!fromPolity || !toPolity || fromPolity === toPolity) return [];
+      const newSuz = newSuzerainId ? this.settlementById.get(newSuzerainId) : this.getPolityCapital(toPolity);
+      const fromCapitalId = opts.fromCapitalId || (fromPolity === 'jin_yi' ? 'cap_yi' : null);
+      const transferred = [];
+      for (const s of this.settlements || []) {
+        if (!s || s.is_reserved_slot || s.owner === 'player' || s.owner === 'player_bandit') continue;
+        if (this.getRoyalCapitalAttackBlock?.(s)) continue;
+        const isActualSubject = s.owner === fromPolity;
+        const isActualNominal = s.subType === 'nominal' && (
+          (fromCapitalId && s.protectorId === fromCapitalId)
+          || s.nominalProtectorKey === fromPolity
+        );
+        // 严格只转属实际隶属或名义受其庇护的城村，绝不误划入独立中立村或第三方势力
+        if (!isActualSubject && !isActualNominal) continue;
+        const isSeat = (s.tier || 1) >= 4 || s.hierarchy === 'capital' || s.hierarchy === 'city' || s.hierarchy === 'town';
+        const isNominal = s.subType === 'nominal';
+        s.owner = isNominal ? 'neutral' : toPolity;
+        if (isActualSubject && isNominal) s.owner = toPolity;
+        s.affiliation = toPolity;
+        if (isSeat) {
+          s.subType = s.hierarchy === 'capital' ? 'city' : (s.subType || 'town');
+          s.protectorId = null;
+          s.suzerainSettlementId = null;
+          s.suzerainEntityUid = null;
+        } else if (isNominal) {
+          s.subType = 'nominal';
+          s.protectorId = newSuz?.id || null;
+          s.nominalProtectorUid = newSuz?.entityUid || null;
+          s.nominalProtectorKey = toPolity;
+          s.suzerainSettlementId = null;
+          s.suzerainEntityUid = null;
+        } else {
+          s.subType = 'direct';
+          s.protectorId = newSuz?.id || null;
+          s.suzerainSettlementId = newSuz?.id || null;
+          s.suzerainEntityUid = newSuz?.entityUid || null;
+        }
+        s.relation = this.isFactionHostile(toPolity)
+          ? 'hostile'
+          : (toPolity === 'jieyi' ? 'friendly' : (toPolity === 'quwo' ? 'quwo' : toPolity));
+        for (const tid of (s.tiles || [])) {
+          const tp = this.provById.get(tid);
+          if (tp && tp.owner !== 'player') tp.owner = toPolity;
+        }
+        transferred.push(s.id);
+      }
+      if (transferred.length > 0) {
+        this._actorsMgr?.reassignTransferredPatrols?.(transferred, toPolity);
+        this.dirtyTerritory = true;
+      }
+      return transferred;
+    }
+
+    evaluateJinStrifeFinale() {
+      const js = this.ensureJinStrifeState();
+      const quwo = this.settlementById.get('town_quwo');
+      const yi = this.settlementById.get('cap_yi');
+      const quwoAlive = Boolean(quwo && !quwo.is_reserved_slot && quwo.owner === 'quwo');
+      const yiOwnedByQuwo = Boolean(yi && !yi.is_reserved_slot && yi.owner === 'quwo');
+      const yiOwnedByJinYi = Boolean(yi && !yi.is_reserved_slot && yi.owner === 'jin_yi');
+      const playerHoldsKey = Boolean(
+        (yi && !yi.is_reserved_slot && yi.owner === 'player')
+        || (quwo && !quwo.is_reserved_slot && quwo.owner === 'player')
+      );
+      const hasDirectBattle = Array.isArray(js.playerDirectInterventions) && js.playerDirectInterventions.length > 0;
+      const repelledCount = (js.playerDirectInterventions || []).filter((x) => x.repelledQuwo).length;
+
+      // 结局严格按实际战果判定：
+      // 1. 若曲沃已实际攻克翼城，即便前期曾遭玩家短暂击退延缓，结局仍归曲沃统一
+      if (yiOwnedByQuwo && quwoAlive) {
+        return { branch: 'quwo_unified', altered: false, hadEarlierDelay: repelledCount > 0, reason: '曲沃已实克翼城，按实际战果进入曲沃统一晋国线' };
+      }
+      // 2. 若玩家直接攻占翼城或曲沃 -> 改史（玩家晋地线）
+      if (playerHoldsKey) {
+        return { branch: 'player_jin', altered: true, hadEarlierDelay: repelledCount > 0, reason: '我宗直接攻据翼曲要地，晋国大局已改写' };
+      }
+      // 3. 只有局势仍因玩家直接参战而改变（翼城仍为晋大宗所守且玩家直接参战护翼，或曲沃已灭），才进入改史大宗中兴分支
+      if (yiOwnedByJinYi && (!quwoAlive || (hasDirectBattle && repelledCount > 0))) {
+        return { branch: 'yi_revived', altered: true, hadEarlierDelay: repelledCount > 0, reason: '因我宗直接参战力保翼城未陷，进入大宗中兴改史分支' };
+      }
+      return { branch: 'quwo_pending_conquest', altered: false, hadEarlierDelay: repelledCount > 0, reason: '翼城尚未易主，曲沃仍可续行军事兼并' };
+    }
+
+    resolveJinRoyalInvestiture678(opts = {}) {
+      const js = this.ensureJinStrifeState();
+      const yearBce = this.getHistoricalYearBce ? this.getHistoricalYearBce(this.year) : (730 - ((this.year || 1) - 1));
+      const finale = this.evaluateJinStrifeFinale();
+      if (finale.branch === 'quwo_unified') {
+        if (!js.quwoLegitimized) {
+          js.quwoLegitimized = true;
+          js.outcome = 'quwo_unified';
+          js.alteredHistory = false;
+          js.royalInvestitureYearBce = opts.yearBce || yearBce;
+          this.recordRoyalMandate679?.('quwo', 'cap_yi', `前${js.royalInvestitureYearBce}年周釐王命曲沃武公为一军为晋侯`);
+          this.addShortTermLevyModifier('town_quwo', {
+            id: 'quwo_royal_mandate_boost',
+            label: '受命晋侯号召',
+            ownerRequired: 'quwo',
+            basis: '周釐王遣虢公命曲沃武公为一军列为晋侯，晋境宗族归心',
+            triggerCondition: '曲沃实克翼城并获周室册命',
+            clearCondition: '持续 180 日到期自动消退',
+            delta: 0.10,
+            durationDays: 180,
+          });
+          this.pushEvent(`【周室册命 · 前 ${js.royalInvestitureYearBce} 年】周釐王遣虢公赐命曲沃武公以一军为晋侯，曲沃代翼正式承继晋国正朔！`);
+        }
+        this.flags.quwoUnifiedJin679 = true;
+        return { ok: true, branch: 'quwo_unified', altered: false, yearBce: js.royalInvestitureYearBce };
+      }
+      if (finale.branch === 'yi_revived') {
+        js.outcome = 'yi_revived';
+        js.alteredHistory = true;
+        this.relieveYiTurmoil?.(4, '翼城保境中兴 · 晋室重振');
+        this.flags.yiRevivedJin679 = true;
+        this.recordRoyalMandate679?.('jin_yi', 'cap_yi', `前${yearBce}年周室重申翼城大宗正朔`);
+        this.pushEvent(`【改史 · 大宗中兴】因我宗直接参战力挽狂澜，翼城迄未失守，周室重申翼城大宗正朔，曲沃代翼之局就此改写！`);
+        return { ok: true, branch: 'yi_revived', altered: true, yearBce };
+      }
+      if (finale.branch === 'player_jin') {
+        js.outcome = 'player_jin';
+        js.alteredHistory = true;
+        return { ok: true, branch: 'player_jin', altered: true, yearBce };
+      }
+      return { ok: false, branch: finale.branch, altered: false, yearBce };
     }
 
     recordJinStrifeRestoration(opts = {}) {
@@ -2185,8 +2613,33 @@ window.HedongSim = (() => {
       const minFloor = Math.max(1200, Number(opts.minFloor) || 1400);
       const lostHh = Math.max(0, Math.min(Math.round(beforeHh * frac), Math.max(0, beforeHh - minFloor)));
       yi.households = Math.max(minFloor, beforeHh - lostHh);
+      yi.lastBattleLossDay = this.totalDays || 1;
       js.yiRestorations = (js.yiRestorations || 0) + 1;
-      js.yiTurmoilLevel = Math.min(4, (js.yiTurmoilLevel || 1) + 1);
+      js.yiTurmoilLevel = Math.min(3, (js.yiTurmoilLevel || 1) + 1);
+      this.setPersistentLevyCrisis('cap_yi', {
+        id: 'yi_clan_turmoil',
+        label: '宗室动荡',
+        ownerRequired: 'jin_yi',
+        basis: opts.reason || '翼曲战乱复立动荡',
+        scope: '仅作用于翼城征召兵额（常备巡军不受影响）',
+        triggerCondition: '翼城遭攻克复立或大战失血时升级（最高3层）',
+        clearCondition: '连续 4 季无战败失血且安定 ≥ 70、存粮充裕，或曲沃威胁解除后每 4 季缓和 1 层',
+        level: js.yiTurmoilLevel,
+        maxLevel: 3,
+        baseDelta: -0.10,
+        deltaPerLevel: -0.10,
+        recoveryStreak: 0,
+      });
+      this.addShortTermLevyModifier('cap_yi', {
+        id: 'yi_restoration_shock',
+        label: '复立军心震荡',
+        ownerRequired: 'jin_yi',
+        basis: opts.reason || '晋人复立新君短期震荡',
+        triggerCondition: '翼城战败失血或复立触发',
+        clearCondition: '持续 180 日到期自动消退',
+        delta: -0.15,
+        durationDays: 180,
+      });
       js.zhouAuthority = Math.max(0, Math.round((js.zhouAuthority ?? 100) - (Number.isFinite(opts.authDrop) ? opts.authDrop : 12)));
       yi.stability = Math.max(32, Math.min(this.getNpcStability(yi), 52 - js.yiTurmoilLevel * 4));
       this.pendingNpcRefugeeSpawns.push({
@@ -2203,6 +2656,20 @@ window.HedongSim = (() => {
       const js = this.ensureJinStrifeState();
       const before = Math.max(0, Number(js.yiTurmoilLevel) || 0);
       js.yiTurmoilLevel = Math.max(0, before - Math.max(1, Number(amount) || 1));
+      this.setPersistentLevyCrisis('cap_yi', {
+        id: 'yi_clan_turmoil',
+        label: '宗室动荡',
+        ownerRequired: 'jin_yi',
+        basis: '前739年潘父弑晋昭侯后公室积弱',
+        scope: '仅作用于翼城征召兵额（常备巡军不受影响）',
+        triggerCondition: '开局剧本状态；战败复立升级',
+        clearCondition: '连续 4 季无战败失血且安定 ≥ 70、存粮充裕，或曲沃威胁解除后每 4 季缓和 1 层',
+        level: js.yiTurmoilLevel,
+        maxLevel: 3,
+        baseDelta: -0.10,
+        deltaPerLevel: -0.10,
+        recoveryStreak: 0,
+      });
       if (js.yiTurmoilLevel === 0 && reason) {
         this.pushEvent(`【翼城中兴】${reason}，翼城「宗室动荡」之患已彻底平复！`);
       }
@@ -2211,7 +2678,7 @@ window.HedongSim = (() => {
 
     stepJinStrifeSeason() {
       const js = this.ensureJinStrifeState();
-      if (js.outcome && js.outcome !== 'ongoing') return;
+      if (js.outcome && js.outcome !== 'ongoing' && js.outcome !== 'quwo_annexed_pending_mandate') return;
       const yi = this.settlementById.get('cap_yi');
       const quwo = this.settlementById.get('town_quwo');
       const guo = this.settlementById.get('town_guo');
@@ -2233,7 +2700,12 @@ window.HedongSim = (() => {
       // 3. 若玩家同时掌控翼城与曲沃 -> 玩家自立晋宗
       if (yi?.owner === 'player' && quwo?.owner === 'player') {
         js.outcome = 'player_jin';
+        js.alteredHistory = true;
         return;
+      }
+      // 4. 周室册命（史载参考公元前 678 年，克翼次年周釐王遣虢公命曲沃武公为一军为晋侯）
+      if (yearBce <= 678 && js.militaryAnnexed && !js.quwoLegitimized && yi?.owner === 'quwo' && quwo?.owner === 'quwo') {
+        this.resolveJinRoyalInvestiture678({ yearBce });
       }
     }
 
@@ -3257,7 +3729,14 @@ window.HedongSim = (() => {
         return { key: rel || 'quwo', short: '◆ 邑', prefix: '◆ 邑 · ', label: `T4 邑【${s.name}】`, color: '#b88ad6' };
       }
       if (s.hierarchy === 'stronghold' || s.owner === 'haochi_npc') {
-        return { key: 'stronghold', short: '▲ 垒鄙', prefix: '▲ 鄙 · ', label: 'T3 垒壁大鄙【榆丘坞】（铜褐 · 抗衡曲沃邑）', color: '#d69852' };
+        const protS = s.protectorId ? this.settlementById.get(s.protectorId) : null;
+        if (s.subType === 'direct' && protS) {
+          return { key: rel || 'stronghold', short: '▲ 辖鄙', prefix: '▲ 鄙 · ', label: `T${s.tier || 3} 垒壁大鄙【${s.name}】（直辖属【${protS.name}】）`, color: '#d69852' };
+        }
+        if (s.subType === 'nominal' && protS) {
+          return { key: rel || 'stronghold', short: '▲ 庇鄙', prefix: '▲ 鄙 · ', label: `T${s.tier || 3} 垒壁大鄙【${s.name}】（名义受【${protS.name}】庇护）`, color: '#d69852' };
+        }
+        return { key: 'stronghold', short: '▲ 垒鄙', prefix: '▲ 鄙 · ', label: `T${s.tier || 3} 垒壁大鄙【${s.name}】（独立中立 · 无城邑庇护）`, color: '#d69852' };
       }
       const protS = s.protectorId ? this.settlementById.get(s.protectorId) : null;
       const pName = protS?.name || (s.protectorId === 'town_quwo' ? '曲沃邑' : '解邑城');
@@ -3446,9 +3925,9 @@ window.HedongSim = (() => {
       }
       if (ownerOrFaction === 'haochi_npc') {
         if (this.diplomacy.haochi_npc === 'hostile') {
-          return { key: 'hostile', short: '敌对', label: '▲ 垒壁榆丘坞（已宣战交恶！）', color: '#ff5d4a' };
+          return { key: 'hostile', short: '敌对', label: '▲ 垒壁大鄙【榆丘坞】（已宣战交恶！）', color: '#ff5d4a' };
         }
-        return { key: 'stronghold', short: '▲ 垒鄙', label: '▲ 垒壁榆丘坞（铜褐大鄙 · 抗衡曲沃邑）', color: '#d69852' };
+        return { key: 'stronghold', short: '▲ 垒鄙', label: '▲ 独立大鄙【榆丘坞】（中立自治）', color: '#d69852' };
       }
       if (ownerOrFaction === 'di_tribes' || ownerOrFaction === 'bandits') {
         return {
@@ -9555,6 +10034,7 @@ window.HedongSim = (() => {
 
     _stepNpcEconomySeason() {
       this.stepJinStrifeSeason();
+      this.tickSettlementLevyModifiers({ seasonal: true });
       const jieyi = this.settlementById.get('cap_jieyi');
       const quwo = this.settlementById.get('town_quwo');
       const seasonShare = [0.05, 0.35, 0.95, 0.05][this.seasonIndex];
@@ -10601,6 +11081,11 @@ window.HedongSim = (() => {
       return settlementId;
     }
 
+    _getCalendarDayIndex() {
+      const dps = this.daysPerSeason || 90;
+      return Math.max(0, ((this.year || 1) - 1) * dps * 4 + (this.seasonIndex || 0) * dps + (this.day || 1));
+    }
+
     getSettlementDraftCooldown(settlementId) {
       const sid = this._normalizeDraftOriginId(settlementId);
       const nowDay = this.totalDays || 1;
@@ -10608,13 +11093,20 @@ window.HedongSim = (() => {
       if (!rec || !Number.isFinite(rec.readyDay)) {
         return { settlementId: sid, onCooldown: false, remainingDays: 0, readyDay: nowDay, lastDraftDay: null };
       }
-      const remainingDays = Math.max(0, Math.ceil(rec.readyDay - nowDay));
+      const lastDraftDay = rec.lastDraftDay ?? (rec.readyDay - DRAFT_COOLDOWN_DAYS);
+      const elapsedByTotal = nowDay - lastDraftDay;
+      const elapsedByCal = Number.isFinite(rec.lastDraftCalDay)
+        ? (this._getCalendarDayIndex() - rec.lastDraftCalDay)
+        : elapsedByTotal;
+      const elapsed = Math.max(elapsedByTotal, elapsedByCal);
+      const span = Math.max(1, Math.ceil(rec.readyDay - lastDraftDay));
+      const remainingDays = Math.max(0, Math.ceil(span - elapsed));
       return {
         settlementId: sid,
         onCooldown: remainingDays > 0,
         remainingDays,
         readyDay: rec.readyDay,
-        lastDraftDay: rec.lastDraftDay ?? (rec.readyDay - DRAFT_COOLDOWN_DAYS),
+        lastDraftDay,
       };
     }
 
@@ -10624,6 +11116,7 @@ window.HedongSim = (() => {
       this.settlementDraftCooldowns ||= {};
       this.settlementDraftCooldowns[sid] = {
         lastDraftDay: nowDay,
+        lastDraftCalDay: this._getCalendarDayIndex(),
         readyDay: nowDay + DRAFT_COOLDOWN_DAYS,
       };
       return this.getSettlementDraftCooldown(sid);
@@ -16790,6 +17283,7 @@ window.HedongSim = (() => {
         zhouRoyalPunitive: JSON.parse(JSON.stringify(this._ensureZhouRoyalPunitive())),
         playerIncomeLedger: JSON.parse(JSON.stringify(this.playerIncomeLedger || [])),
         settlementDraftCooldowns: JSON.parse(JSON.stringify(this.settlementDraftCooldowns || {})),
+        settlementLevyModifiers: JSON.parse(JSON.stringify(this.settlementLevyModifiers || {})),
         nomadExpeditionSequence: this.nomadExpeditionSequence,
         pendingBanditCampWithdrawals: [...(this.pendingBanditCampWithdrawals || [])],
         pendingPioneerDispatches: JSON.parse(JSON.stringify(this.pendingPioneerDispatches || [])),
@@ -16986,6 +17480,8 @@ window.HedongSim = (() => {
           grainSaltShortageStreak: s.grainSaltShortageStreak || 0,
           abandonedByPlayer: Boolean(s.abandonedByPlayer),
           abandonedDay: s.abandonedDay ?? null,
+          gateGarrisonHp: Number.isFinite(s.gateGarrisonHp) ? Math.max(0, Math.round(s.gateGarrisonHp)) : null,
+          gateGarrisonMaxHp: Number.isFinite(s.gateGarrisonMaxHp) ? Math.max(0, Math.round(s.gateGarrisonMaxHp)) : null,
         })),
         nomadDiscovered: this.nomadCamps.map((c) => Boolean(c.discoveredByPlayer)),
         outpostsInitialized: this.outpostsInitialized,
@@ -17234,6 +17730,11 @@ window.HedongSim = (() => {
       // 旧档迁移：若已有可靠的按邑冷却日期则原样恢复，否则留空待下次成功征召起计，绝不重读刷新
       this.settlementDraftCooldowns = saved.settlementDraftCooldowns && typeof saved.settlementDraftCooldowns === 'object'
         ? JSON.parse(JSON.stringify(saved.settlementDraftCooldowns)) : {};
+      if (saved.settlementLevyModifiers && typeof saved.settlementLevyModifiers === 'object') {
+        this.settlementLevyModifiers = JSON.parse(JSON.stringify(saved.settlementLevyModifiers));
+      } else {
+        this._initDefaultSettlementLevyModifiers();
+      }
       this.nomadExpeditions = Array.isArray(saved.nomadExpeditions) ? JSON.parse(JSON.stringify(saved.nomadExpeditions)) : [];
       this.nomadExpeditionSequence = Number(saved.nomadExpeditionSequence) || 0;
       this.pendingBanditCampWithdrawals = Array.isArray(saved.pendingBanditCampWithdrawals) ? [...saved.pendingBanditCampWithdrawals] : [];
@@ -17258,12 +17759,17 @@ window.HedongSim = (() => {
         yiTurmoilLevel: 1,
         zhouAuthority: 100,
         quwoLegitimized: false,
+        militaryAnnexed: false,
+        militaryAnnexYearBce: null,
+        royalInvestitureYearBce: null,
+        alteredHistory: false,
         yiRestorations: 0,
         lastQuwoRaidYear: 0,
         lastReliefYear: 0,
         outcome: 'ongoing',
         playerAidedYi: 0,
         playerAidedQuwo: 0,
+        playerDirectInterventions: [],
         ...(saved.jinStrife && typeof saved.jinStrife === 'object' ? saved.jinStrife : {}),
       };
       this.resources = { ...saved.resources };
@@ -17414,6 +17920,8 @@ window.HedongSim = (() => {
         ? { ...saved.flags.mercAlertUntilDay } : {};
       this.flags.mercCaptiveIntelLogged = (saved.flags?.mercCaptiveIntelLogged && typeof saved.flags.mercCaptiveIntelLogged === 'object')
         ? { ...saved.flags.mercCaptiveIntelLogged } : {};
+      this.flags.npcDefenseThreats = (saved.flags?.npcDefenseThreats && typeof saved.flags.npcDefenseThreats === 'object')
+        ? JSON.parse(JSON.stringify(saved.flags.npcDefenseThreats)) : {};
       this.zhouFavor = Number.isFinite(saved.zhouFavor) ? Math.max(-100, Math.min(100, saved.zhouFavor)) : 15;
       this.lastZhouTributeSeason = Number.isInteger(saved.lastZhouTributeSeason) ? saved.lastZhouTributeSeason : null;
       this.zhouRelief = saved.zhouRelief && typeof saved.zhouRelief === 'object' ? { ...saved.zhouRelief } : null;
@@ -17653,6 +18161,8 @@ window.HedongSim = (() => {
           banditDrySeasons: Math.max(0, Math.round(Number(st.banditDrySeasons) || 0)),
           abandonedByPlayer: Boolean(st.abandonedByPlayer),
           abandonedDay: Number.isFinite(st.abandonedDay) ? st.abandonedDay : null,
+          ...(Number.isFinite(st.gateGarrisonHp) ? { gateGarrisonHp: Math.max(0, Math.round(st.gateGarrisonHp)) } : {}),
+          ...(Number.isFinite(st.gateGarrisonMaxHp) ? { gateGarrisonMaxHp: Math.max(0, Math.round(st.gateGarrisonMaxHp)) } : {}),
         };
         if (isLegacyGeoMigration && tpl) {
           const zhouTemplate = st.id === 'v_luoyi_west' && st.owner === 'state_zhou' && st.protectorId === 'town_guo'

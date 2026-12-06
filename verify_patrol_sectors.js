@@ -36,13 +36,15 @@ const squadsOf = (townId) => actors.actors.filter((a) => a.role === 'patrol' && 
 const quwoSquads = squadsOf('town_quwo');
 const luoyiSquads = squadsOf('cap_luoyi');
 const guoSquads = squadsOf('town_guo');
+const jieyiSquads = squadsOf('cap_jieyi');
 const huoSquads = squadsOf('town_huo');
 const qinSquads = squadsOf('town_qin_border');
 
 assert.equal(quwoSquads.length, 3, `曲沃应拆成 3 支城外巡哨分队，实际 ${quwoSquads.length}`);
 assert.ok((sim.settlementById.get('town_quwo').gateGarrisonHp || 0) >= 80, '曲沃应保留约 35% 城门留守');
 assert.equal(luoyiSquads.length, 3, `洛邑应拆成 3 支城外巡哨分队，实际 ${luoyiSquads.length}`);
-assert.equal(guoSquads.length, 2, `虢国应拆成 2 支城外巡哨分队，实际 ${guoSquads.length}`);
+assert.equal(guoSquads.length, 3, `虢国取消固定折算后常备巡军 >=180，应拆成 3 支城外巡哨分队，实际 ${guoSquads.length}`);
+assert.equal(jieyiSquads.length, 2, `T5 解邑（<180 常备）应拆成 2 支城外巡哨分队，实际 ${jieyiSquads.length}`);
 assert.equal(huoSquads.length, 1, 'T4 霍邑应保持 1 支巡逻队');
 assert.equal(qinSquads.length, 1, 'T4 彭衙秦戍应保持 1 支巡逻队');
 

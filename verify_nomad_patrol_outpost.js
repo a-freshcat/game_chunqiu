@@ -213,7 +213,7 @@ function makeWorld() {
   const woodBefore = sim2.resources.wood;
   const wealthBefore = sim2.resources.wealth;
   reopened.enemy.morale = 1;
-  reopened.stance = 'assault';
+  assert.ok(actors2.issueCombatCommand('cmd_all_out', reopened.id).ok);
   actors2._tickCombatDay();
   assert.ok(!sim2.frontierOutposts.some((o) => o.id === outpost.id),
     'A winning assault must dismantle the outpost. Guard: ' + sim2.frontierOutposts.find((o) => o.id === outpost.id)?.garrisonMen);

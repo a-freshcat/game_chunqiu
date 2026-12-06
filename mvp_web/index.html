@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.5 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.5.2 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -34,7 +34,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.5 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.5.2 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -1697,7 +1697,7 @@
       <div class="combat-cmds" id="combat-command-controls">
         <button class="cmd-btn" data-stance="hold" type="button"><b>扼守险隘</b><small>伤亡-40% 消耗拖延</small></button>
         <button class="cmd-btn active" data-stance="steady" type="button"><b>稳阵交锋</b><small>攻守均衡 待援添油</small></button>
-        <button class="cmd-btn" data-stance="assault" type="button"><b>全军突击</b><small>攻+30% 敌士气重挫</small></button>
+        <button class="cmd-btn" id="btn-combat-assault" data-cmd="cmd_all_out" type="button"><b>全军突击</b><small id="combat-assault-hint">单场1次 · 1回合短令</small></button>
         <button class="cmd-btn retreat" id="btn-combat-retreat" data-cmd="cmd_disengage" type="button"><b>断尾撤退</b><small id="combat-retreat-hint">前3日锁死</small></button>
       </div>
       <div class="combat-log tab-scroll-area" id="combat-log"></div>

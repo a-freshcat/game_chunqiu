@@ -1082,6 +1082,8 @@ select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px s
 .combat-units-list { margin-top: 5px; font-size: 10px; color: #b9b09a; line-height: 1.35; }
 .combat-cmds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
 .cmd-btn.active { border-color: #f0c25e; background: rgba(74, 52, 18, 0.94); color: #ffe7a8; }
+.cmd-btn.assault-armed { border-color: #e87a48; background: rgba(102, 34, 20, 0.94); color: #ffd9b8; }
+.cmd-btn.assault-used { opacity: 0.42; border-color: #494338; }
 .cmd-btn.retreat { border-color: #a84e42; }
 .cmd-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .combat-pill-btn {

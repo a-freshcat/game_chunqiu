@@ -1039,6 +1039,16 @@ window.HedongEvents = (() => {
           stock.grain = Math.max(0, stock.grain - 60);
           this.sim.recordNpcBattleLoss(west);
         }
+        this.sim.addShortTermLevyModifier?.('cap_luoyi', {
+          id: 'zhou_quanrong_shock',
+          label: '犬戎犯畿震荡',
+          ownerRequired: 'state_zhou',
+          basis: '犬戎袭扰洛邑西畿，王畿短期军政受创',
+          triggerCondition: '犬戎犯畿未能及时解围',
+          clearCondition: '持续 180 日到期自动消退',
+          delta: -0.15,
+          durationDays: 180,
+        });
         this.sim.changeZhouFavor(-15);
         this.sim.applyPrestigeDelta(-10, 'major');
         for (const camp of this.sim.nomadCamps) {
@@ -1122,18 +1132,18 @@ window.HedongEvents = (() => {
           this.sim.adjustSettlementRelScore('cap_yi', -20);
           if (js) js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 25;
           this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.14 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐' });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐', campaignKey: 'HIST_724_ZHUANGBO_SLAYS_XIAOHU', storyQuota: 30, storySourceLabel: '曲沃庄伯宗族私兵', storyMission: '前724庄伯伐翼战役' });
           break;
         case 'y724_neutral':
           this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.12 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐' });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐', campaignKey: 'HIST_724_ZHUANGBO_SLAYS_XIAOHU', storyQuota: 30, storySourceLabel: '曲沃庄伯宗族私兵', storyMission: '前724庄伯伐翼战役' });
           break;
         case 'y718_aid_yi':
           this.sim.adjustSettlementRelScore('cap_yi', 25);
           this.sim.adjustSettlementRelScore('town_quwo', -20);
           this.sim.flags.zhouIntervened718 = 'yi';
           if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 30;
-          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军' });
+          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '王命虢公勤王特遣', storyMission: '前718王命勤王援翼战役' });
           break;
         case 'y718_side_quwo':
           this.sim.adjustSettlementRelScore('town_quwo', 25);
@@ -1143,12 +1153,12 @@ window.HedongEvents = (() => {
             js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 30;
             js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 80) - 22);
           }
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军' });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '曲沃伐翼宗族精锐', storyMission: '前718曲沃伐翼战役' });
           break;
         case 'y718_neutral':
           this.sim.flags.zhouIntervened718 = 'neutral';
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军' });
-          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军' });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '曲沃伐翼宗族精锐', storyMission: '前718曲沃伐翼战役' });
+          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '王命虢公勤王特遣', storyMission: '前718王命勤王援翼战役' });
           break;
         case 'y705_aid_yi':
           this.sim.adjustSettlementRelScore('cap_yi', 30);
@@ -1164,49 +1174,46 @@ window.HedongEvents = (() => {
             js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 50) - 25);
           }
           this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.16 });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '武公伐翼军', campaignKey: 'HIST_705_WUGONG_KILLS_XIAOZI', storyQuota: 35, storySourceLabel: '曲沃武公亲军', storyMission: '前705曲沃伐翼战役' });
           break;
         case 'y705_neutral':
           this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.14 });
+          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '武公伐翼军', campaignKey: 'HIST_705_WUGONG_KILLS_XIAOZI', storyQuota: 35, storySourceLabel: '曲沃武公亲军', storyMission: '前705曲沃伐翼战役' });
           break;
         case 'y679_unify_accept':
         case 'y679_unify_defy': {
           const q = getS('town_quwo');
           const y = getS('cap_yi');
-          const yiRevived = Boolean(
-            y && !y.is_reserved_slot && y.owner === 'jin_yi'
-            && (
-              js?.outcome === 'yi_revived'
-              || (!q || q.is_reserved_slot || q.owner !== 'quwo')
-              || ((js?.playerAidedYi || 0) >= 55 && (y.households || 0) >= 3600)
-            )
-          );
-          if (yiRevived) {
-            if (js) {
-              js.outcome = 'yi_revived';
-              this.sim.relieveYiTurmoil?.(4, '前679大宗中兴 · 晋室重振');
-            }
+          const curYearBce = this.sim.getHistoricalYearBce ? this.sim.getHistoricalYearBce(this.sim.year) : (730 - ((this.sim.year || 1) - 1));
+          const finale = this.sim.evaluateJinStrifeFinale();
+          // 仅当结局判定时局势仍因玩家直接参战（或玩家直接控有翼曲/曲沃已灭）而改变，才进入改史分支
+          if (finale.branch === 'yi_revived') {
             if (action === 'y679_unify_accept') this.sim.adjustSettlementRelScore('cap_yi', 30);
-            this.sim.flags.yiRevivedJin679 = true;
-            this.sim.recordRoyalMandate679?.('jin_yi', 'cap_yi', '翼城大宗重申晋侯正朔');
-            this.sim.pushEvent('【大宗中兴】翼城晋侯历数十载苦撑终保宗庙，周室重申大宗正朔，曲沃代翼之局就此改写！');
+            this.sim.resolveJinRoyalInvestiture678({ yearBce: Math.min(curYearBce, 678) });
+            break;
+          }
+          if (finale.branch === 'player_jin') {
+            this.sim.resolveJinRoyalInvestiture678({ yearBce: curYearBce });
             break;
           }
           if (action === 'y679_unify_accept') {
             this.sim.adjustSettlementRelScore('town_quwo', 25);
             this.sim.adjustSettlementRelScore('cap_yi', 25);
           }
+          // 阶段一（军事兼并 + 动态转属）：仅转属实际隶属/名义受翼城庇护的城村，绝不误划中立村
           if (q && !q.is_reserved_slot && q.owner === 'quwo') {
-            this._transferNpcSettlementSafely('cap_yi', 'quwo', null, 'city');
-            this._transferNpcSettlementSafely('v_tianma_qucun', 'quwo', 'town_quwo', 'direct');
-            this._transferNpcSettlementSafely('v_jiangyi', 'quwo', 'town_quwo', 'direct');
-            this._transferNpcSettlementSafely('v_fushan', 'quwo', 'town_quwo', 'nominal');
-            if (js) {
-              js.quwoLegitimized = true;
-              js.outcome = 'quwo_unified';
+            if (!js.militaryAnnexed && y && !y.is_reserved_slot && y.owner === 'jin_yi') {
+              const moved = this.sim.transferDefeatedPolitySubjects('jin_yi', 'quwo', 'town_quwo', { fromCapitalId: 'cap_yi' });
+              js.militaryAnnexed = true;
+              js.militaryAnnexYearBce = curYearBce;
+              js.outcome = 'quwo_annexed_pending_mandate';
+              this.sim.pushEvent(`【前 ${curYearBce} 年 · 曲沃克翼】曲沃武公军事兼并翼城并收编其实际属邑（共 ${moved.length} 处），待周室册命晋侯。`);
             }
-            this.sim.recordRoyalMandate679?.('quwo', 'cap_yi', '曲沃武公受命为晋侯');
+            // 阶段二（周室册命，史载参考前 678 年）：若已至前 678 年或非分步推演则立即册命，否则于前 678 年独立触发册命
+            if (!ev?.deferInvestitureTo678 && (curYearBce <= 678 || !ev?.chronicleScheduled)) {
+              this.sim.resolveJinRoyalInvestiture678({ yearBce: Math.min(curYearBce, 678) });
+            }
           }
-          this.sim.flags.quwoUnifiedJin679 = true;
           break;
         }
         case 'y661_jin_annex':
@@ -1246,9 +1253,33 @@ window.HedongEvents = (() => {
         case 'y704_aid_rui':
           if (getS('town_rui')?.owner === 'state_rui') this.sim.adjustSettlementRelScore('town_rui', 25);
           this.sim.flags.hexiFerryGuardUntilDay = Math.max(this.sim.flags.hexiFerryGuardUntilDay || 0, this.sim.totalDays + 360);
+          if (getS('town_qin_border')?.owner === 'state_qin') {
+            this.sim.addShortTermLevyModifier?.('town_qin_border', {
+              id: 'qin_eastward_muster',
+              label: '秦师东出河西动员',
+              ownerRequired: 'state_qin',
+              basis: '前704年芮伯万之乱，秦遣边军东出河西',
+              triggerCondition: '河西纪年战事节点触发',
+              clearCondition: '持续 360 日到期自动消退',
+              delta: 0.20,
+              durationDays: 360,
+            });
+          }
           break;
         case 'y704_trade_qin':
-          if (getS('town_qin_border')?.owner === 'state_qin') this.sim.adjustSettlementRelScore('town_qin_border', 15);
+          if (getS('town_qin_border')?.owner === 'state_qin') {
+            this.sim.adjustSettlementRelScore('town_qin_border', 15);
+            this.sim.addShortTermLevyModifier?.('town_qin_border', {
+              id: 'qin_eastward_muster',
+              label: '秦师东出河西动员',
+              ownerRequired: 'state_qin',
+              basis: '前704年芮伯万之乱，秦遣边军东出河西',
+              triggerCondition: '河西纪年战事节点触发',
+              clearCondition: '持续 360 日到期自动消退',
+              delta: 0.20,
+              durationDays: 360,
+            });
+          }
           break;
         case 'y704_refugees':
         case 'y645_market':

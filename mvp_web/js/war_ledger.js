@@ -369,6 +369,19 @@ window.HedongWar = (() => {
         this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id)) || (war.warKind === 'nomad_expedition' && this.sim.spectatorMode)));
     }
 
+    isVanguardDetachment(army, war = null) {
+      if (!army) return false;
+      if (army.expeditionRole === 'vanguard' || army.recruitedByAi === 'ordinary_ai_cavalry') return true;
+      if (war && army.unitKey === 'unit_nomad' && army.id !== war.armyId) return true;
+      return false;
+    }
+
+    _isMainExpeditionArmyViable(army, war = null) {
+      if (!army || (army.hp || 0) < 8) return false;
+      if (war?.warKind === 'expansion' && Number.isFinite(army.marchGrain) && army.marchGrain <= 0) return false;
+      return true;
+    }
+
     stepHistorical() {
       for (const war of this.wars.slice()) {
         if (!war.campaignKey || war.status !== 'active' || war.warKind === 'nomad_expedition') continue;
@@ -383,8 +396,30 @@ window.HedongWar = (() => {
           for (const combat of activeSieges) this.actors.joinVassalDisputeDefenders(combat);
         }
 
+        // 拓土远征军行军每日按标准军粮折耗随军口粮（0.85粮/季 ≈ 0.0095粮/人/日）
+        if (war.warKind === 'expansion') {
+          for (const army of liveArmies) {
+            if (Number.isFinite(army.marchGrain) && !this.actors.isActorInCombat(army.id)) {
+              army.marchGrain = Math.max(0, Number((army.marchGrain - Math.max(1, army.hp || 0) * 0.0095).toFixed(3)));
+            }
+          }
+        }
+
+        const mainArmies = liveArmies.filter((a) => !this.isVanguardDetachment(a, war));
+        const viableMainArmies = mainArmies.filter((a) => this._isMainExpeditionArmyViable(a, war));
+
         if (liveArmies.length === 0 && activeSieges.length === 0) {
           this._endHistorical(war, '军势已衰，按实际占领结算宣战目标。');
+          continue;
+        }
+        if (war.warKind === 'expansion' && mainArmies.length > 0 && viableMainArmies.length === 0 && activeSieges.length === 0) {
+          const grainDry = mainArmies.every((a) => Number.isFinite(a.marchGrain) && a.marchGrain <= 0);
+          this._endHistorical(war, grainDry ? '主力随军余粮不足，撤军结束远征。' : '主力折损过甚，撤军结束远征。', liveArmies[0] || null);
+          continue;
+        }
+        if (mainArmies.length === 0 && liveArmies.length > 0 && activeSieges.length === 0
+          && liveArmies.every((a) => this.isVanguardDetachment(a, war) && a.vanguardSpentForTargetId)) {
+          this._endHistorical(war, '主力已失，先遣余骑无力独克，结束远征。', liveArmies[0] || null);
           continue;
         }
         if (!origin || origin.is_reserved_slot || origin.owner !== war.attacker || this.sim.totalDays >= war.deadline) {
@@ -427,13 +462,40 @@ window.HedongWar = (() => {
             war.passed = army.provId === waypoint.anchor_id;
           }
           const goal = waypoint && !war.passed ? waypoint.anchor_id : settlement.anchor_id;
-          if (army.provId !== goal) {
-            if (army.path.at(-1) !== goal) army.path = this.actors.findPathAStar(army.provId, goal);
+          const isVanguard = this.isVanguardDetachment(army, war);
+          const leadMain = viableMainArmies.find((m) => m.id !== army.id) || mainArmies.find((m) => m.id !== army.id) || null;
+          const existingCombat = this.actors.getCombatAtProv(goal);
+
+          // 若先遣游骑已经在该目标外围受挫且主力尚在途，先退回靠拢主力；待主力开打正式攻城时再合流参战
+          if (isVanguard && army.vanguardSpentForTargetId === target.id && leadMain
+            && !(existingCombat && existingCombat.historicalWarId === war.id && !existingCombat.isVanguardSkirmish)) {
+            if (army.provId !== leadMain.provId && army.path.at(-1) !== leadMain.provId) {
+              army.path = this.actors.findPathAStar(army.provId, leadMain.provId);
+            }
             continue;
           }
-          if (this.actors.getCombatAtProv(goal)) continue;
-          if (this.actors.beginHistoricalSiege(army, settlement, war.id, target.defender, war.warKind === 'vassal_dispute')) {
-            war.phase = 'siege';
+
+          if (army.provId !== goal) {
+            if (army.path.at(-1) !== goal) army.path = this.actors.findPathAStar(army.provId, goal);
+            // 远征/历史军队行军途经守方侦察网时，触发真实侦察、常备巡防截击与城邑征援评估
+            if (goal === settlement.anchor_id && settlement.owner !== 'player') {
+              this.actors._respondNpcVillageRaidThreat?.(army, settlement);
+            }
+            continue;
+          }
+          if (existingCombat) {
+            if (existingCombat.historicalWarId === war.id) {
+              if (this.actors._joinExistingCombat(existingCombat, army, true, war.id) && !isVanguard) {
+                // 主力抵达加入先遣交战 -> 正式升级为全军主力攻城
+                existingCombat.isVanguardSkirmish = false;
+                war.phase = 'siege';
+              }
+            }
+            continue;
+          }
+          const hasMainEnRoute = isVanguard && viableMainArmies.some((m) => m.id !== army.id && m.provId !== goal);
+          if (this.actors.beginHistoricalSiege(army, settlement, war.id, target.defender, war.warKind === 'vassal_dispute', { isVanguardSkirmish: hasMainEnRoute })) {
+            war.phase = hasMainEnRoute ? 'vanguard' : 'siege';
           }
         }
       }
@@ -443,17 +505,53 @@ window.HedongWar = (() => {
       const war = this.find(combat.historicalWarId);
       const target = war?.targets.find((item) => item.id === combat.targetSettlement?.id && item.state === 'pending');
       if (!target) return;
+      const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
+      const liveArmies = armyIds
+        .map((aid) => this.actors.actors.find((a) => a.id === aid && (a.hp || 0) > 0))
+        .filter(Boolean);
+      const remainingMainArmies = liveArmies.filter((a) => !this.isVanguardDetachment(a, war));
+      const anyActiveSiege = this.actors.combats.some((c) => c.historicalWarId === war.id && c.id !== combat.id);
+      const battle = war.battles.find((entry) => entry.id === combat.id);
+
+      // 先遣交战与正式攻城分开结算：先遣游骑败退只结算该队损失，不替在途主力判定攻坚失败或结束远征
+      if (combat.isVanguardSkirmish && outcome !== 'win') {
+        if (battle) {
+          battle.engagementKind = 'vanguard';
+          battle.disposition = '先遣失利';
+        }
+        war.phase = 'march';
+        const viableMain = remainingMainArmies.filter((a) => this._isMainExpeditionArmyViable(a, war));
+        const leadMain = viableMain[0] || remainingMainArmies[0] || null;
+        for (const u of (combat.playerUnits || [])) {
+          const act = this.actors.actors.find((a) => a.id === u.id && (a.hp || 0) > 0);
+          if (act && this.isVanguardDetachment(act, war)) {
+            act.vanguardSpentForTargetId = target.id;
+            if (leadMain && act.provId !== leadMain.provId) {
+              act.path = this.actors.findPathAStar(act.provId, leadMain.provId);
+            }
+          }
+        }
+        if (viableMain.length > 0 && this.sim.totalDays < war.deadline) {
+          const mainMen = viableMain.reduce((sum, a) => sum + Math.max(0, Math.round(a.hp || 0)), 0);
+          this.sim.pushEvent(`【先遣受挫】${war.title}先遣游骑于【${target.name}】外围交战失利（仅结算先遣队损失），主力 ${mainMen} 人兵粮犹足，仍在途继续推进！`);
+          return;
+        }
+        target.state = 'repelled';
+        if (!anyActiveSiege) {
+          this._endHistorical(war, '先遣失利且主力兵粮不足或已逾限，结束远征。');
+        }
+        return;
+      }
+
       target.state = outcome === 'win' && this.historicalTarget(target) ? 'occupied' : 'repelled';
       war.phase = 'march';
       if (target.state === 'occupied') {
-        const battle = war.battles.find((entry) => entry.id === combat.id);
         if (battle) battle.disposition = '占领';
         if (war.targets.length === 1 && !['expansion', 'vassal_dispute'].includes(war.warKind)) this._settleHistoricalTarget(war, target);
+      } else if (battle) {
+        battle.disposition = '攻坚受挫';
       }
-      const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
-      const remainingArmies = armyIds.filter((aid) => this.actors.actors.some((a) => a.id === aid && (a.hp || 0) > 0));
-      const anyActiveSiege = this.actors.combats.some((c) => c.historicalWarId === war.id && c.id !== combat.id);
-      if (outcome !== 'win' && remainingArmies.length === 0 && !anyActiveSiege) {
+      if (outcome !== 'win' && liveArmies.length === 0 && !anyActiveSiege) {
         this._endHistorical(war, '攻军败退，按实际占领结算。');
       } else if (!war.targets.some((item) => item.state === 'pending') && !anyActiveSiege) {
         this._endHistorical(war, '按实际占领结算宣战目标。', combat.player);
