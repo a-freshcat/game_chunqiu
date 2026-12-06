@@ -1,24 +1,26 @@
-# 河东残鼎 · v0.1.5.2
+# 河东残鼎 · v0.1.5.4
 
 以春秋时期河东与晋地为背景的单人大战略游戏。开局踏勘立社，经营聚落、拓展道路与水利，参与诸侯外交、战争和历史战役。
 
 ## 下载正式版
 
-- [GitHub Release v0.1.5.2](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.2) · [双端游玩包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.2/hedong-v0.1.5.2-play.zip) · [工程与验收包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.2/hedong-v0.1.5.2-engineering.zip)
+- [GitHub Release v0.1.5.4](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.4) · [双端游玩包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.4/hedong-v0.1.5.4-play.zip) · [工程与验收包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.4/hedong-v0.1.5.4-engineering.zip)
 - 工程与验收包用于开发和测试；游玩请下载双端游玩包。
 
-## v0.1.5.2 更新
+## v0.1.5.4 更新（含 v0.1.5.3 全部内容）
 
-- **主城告急与紧急动员**：确认敌军主力来攻后，守方召回部队并分批征召。只有已到位的部队才计入守军。
-- **全军突击**：改为每方每场战斗限用一次、只持续一回合的命令，受士气和前排兵力限制，突击时前排承伤增加。
-- [完整更新说明](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.2)
+- **战时求援与战后讨伐分流**：敌方主力逼近并确实威胁城邑时复用主城动员账提早求援，按真实行军、兵粮、留守、他战与道路判定同意/拒绝；及时到场入阵，来不及的可守边接应，并支持有共同威胁邻城议定限时联防。
+- **局部联合讨伐与诸侯级联合讨伐**：同一主部落在 270 日滚动窗口内对同一城镇防区完成第 2 次独立实际劫掠时触发局部联合讨伐（击退未得手不计次、同波分队合并）；仅当 T4+ 城镇真正除籍瓦解或史实名邑政权停摆时按顺位主盟触发诸侯级联合讨伐，组建中局部联军就地升格复用；支持按部落身份重侦迁徙主帐、集结不足取消与有限目标返乡。
+- **可操作的玩家参战邀约事件 UI**：统一接入既有盟友战事、蛮族战时求援与联合讨伐邀约，复用通用事件弹窗与待办入口；4× 倍速即时暂停弹窗，支持接受、拒绝与稍后处理（暂存待办不视作拒绝），绝不代玩家缔盟、出兵或扣资源。
+- **承接 v0.1.5.3 改动**：「扼守险隘」单次减伤与地形/隔桥判定修复、城镇分级预警与中立逼近提前备战、大帐与王庭正式战斗及回援、破邑重掠真实人口损失与史实名邑停摆、游骑部落主动迁主帐与散骑重建小帐、4× 性能去重与实验观战、蛮族 90/180 日避锋。
+- [完整更新说明](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.4)
 
 ## 开始游玩
 
 - Windows 桌面端。完整解压后运行 **河东残鼎_桌面端.exe**。
 - 网页端。在解压后的目录（包含 `mvp_web/`）运行 `python -m http.server 8000 --bind 127.0.0.1`，浏览器打开 [游戏入口](http://127.0.0.1:8000/mvp_web/)。
 
-普通单人存档沿用原有存档槽。战争簿记录战斗、战果、历史战役和议和。
+普通单人存档沿用原有存档槽。战争簿记录战斗、战果、求援/联军邀约、历史战役和议和。
 
 ## 开发
 

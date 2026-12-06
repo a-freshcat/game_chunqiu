@@ -135,16 +135,25 @@ window.HedongCompanionPanel = (() => {
         const dispatched = war.armyIds?.length || (war.armyId ? 1 : 0);
         article.append(el('p', '实际出征 · ' + dispatched + ' 路'));
       }
+      if (war.rally?.name) {
+        article.append(el('p', '约定会师 · ' + war.rally.name
+          + (war.rally.deadlineDay != null ? '（截止第 ' + war.rally.deadlineDay + ' 日）' : '')
+          + (war.coalitionSummary?.outcomeReason ? ' · ' + war.coalitionSummary.outcomeReason : '')));
+      }
       if (war.allianceInvites?.length) {
         const diplomacy = el('details');
         diplomacy.dataset.reportKind = 'alliance';
-        diplomacy.append(el('summary', '战时求盟 · ' + war.allianceInvites.length));
+        diplomacy.append(el('summary', (war.warKind === 'nomad_punitive' ? '联军邀约 · ' : '战时求盟 · ') + war.allianceInvites.length));
         const invitations = el('ul');
         for (const invite of war.allianceInvites) {
+          const roleTag = invite.missionRole === 'border_guard' ? '守边接应 · ' : (invite.missionRole === 'convener' ? '主盟 · ' : '');
           const outcome = invite.status === 'refused' ? '婉拒 · ' + invite.reason
-            : ['已派 ' + invite.dispatchedHp + ' 人出发',
-              invite.arrivedDay != null ? '第 ' + invite.arrivedDay + ' 日抵达' : '',
-              invite.engagedDay != null ? '第 ' + invite.engagedDay + ' 日接战' : '无接战记录'].filter(Boolean).join(' · ');
+            : invite.status === 'pending' ? '待决 · ' + (invite.reason || '等待回复')
+              : [roleTag + (invite.dispatchedHp > 0 ? '已派 ' + invite.dispatchedHp + ' 人出发' : (invite.reason || '已应约')),
+                invite.arrivedDay != null ? '第 ' + invite.arrivedDay + ' 日抵达' : '',
+                invite.engagedDay != null ? '第 ' + invite.engagedDay + ' 日接战' : (invite.missionRole === 'border_guard' ? '守边待命' : '无接战记录'),
+                invite.withdrewDay != null ? '第 ' + invite.withdrewDay + ' 日退兵' : '',
+                invite.returnedDay != null ? '第 ' + invite.returnedDay + ' 日返乡' : ''].filter(Boolean).join(' · ');
           invitations.append(el('li', ledger.name(invite.requester) + '向' + ledger.name(invite.ally)
             + '求援 · ' + outcome));
         }

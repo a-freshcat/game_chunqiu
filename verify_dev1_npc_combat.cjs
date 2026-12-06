@@ -168,8 +168,9 @@ try {
         const game = loadFixture(ruiBytes, seed);
         const { sim, actorsMgr: actors } = game;
         const target = sim.settlementById.get('town_rui');
-        // Make T4 weak-defense: remove its defending patrols so only 50 city watch remain
+        // Make T4 weak-defense: remove its defending patrols & place ordinary draft on cooldown so only 50 city watch remain
         actors.actors = actors.actors.filter((a) => !(a.role === 'patrol' && a.sourceSettlementId === target.id));
+        sim.recordSettlementDraftSuccess(target.id);
         const reg = {
           id: `test_reg_${seed}`, name: '我方步卒', faction: 'player', role: 'player_army',
           unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze', provId: target.anchor_id,
@@ -190,6 +191,7 @@ try {
         const { sim, actorsMgr: actors } = game;
         const target = sim.settlementById.get('town_rui');
         actors.actors = actors.actors.filter((a) => !(a.role === 'patrol' && a.sourceSettlementId === target.id));
+        sim.recordSettlementDraftSuccess(target.id);
         const campIdx = sim.nomadCamps.findIndex((c) => c.id === 'camp_rong_dali');
         sim.resources.grain += 500;
         sim.resources.salt += 100;

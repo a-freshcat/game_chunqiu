@@ -305,22 +305,20 @@ try {
     const em = actors.capitalEmergencies[jieyi.id];
     const dispDay0 = actors.getSettlementGarrisonDisplayInfo(jieyi);
     assert.equal(dispDay0.totalHp, actors._getSiegeGarrisonSpec(jieyi).expectedHp, 'Panel totalHp matches exact on-site combat spec');
-    assert.equal(dispDay0.musteredLevyHp, 0, 'Day 0 unmustered batches MUST NOT count as on-site garrison');
+    assert.equal(dispDay0.onSiteLevyHp, em.onSiteLevyMen, 'Day 0 on-site ordinary levy shows in onSiteLevyHp');
+    assert.equal(dispDay0.musteredEmergencyHp, 0, 'Day 0 unmustered emergency batches MUST NOT count as on-site garrison');
     assert.equal(dispDay0.enRouteReliefHp, p2.hp + (em.vassalMusterMen || 0), 'Recalled en-route patrol + vassal muster show in enRouteReliefHp, NOT totalHp');
-    assert.equal(dispDay0.musteringHp, em.plannedMusterTotal, 'Pending batches show in musteringHp');
+    assert.equal(dispDay0.musteringHp, em.emergencyBatchPlanned, 'Pending emergency batches show in musteringHp');
+    assert.equal(em.onSiteLevyMen + em.emergencyBatchPlanned, em.plannedMusterTotal, 'On-site + pending batches conserve total mobilization pool');
 
     // Now test exact 1.5x sortie math: place 342 on-site defenders vs 167 confirmed enemy -> minStay = 251, maxSortie = 91!
     p2.provId = jieyi.anchor_id; p2.path = [];
-    const reserveUnit = {
-      id: 'cap_emerg_test_res', name: '解邑城紧急保城军', faction: 'jieyi', role: 'town_purge',
-      isCapitalEmergencyUnit: true, sourceSettlementId: jieyi.id, homeSettlementId: jieyi.id,
-      provId: jieyi.anchor_id, hp: 141, maxHp: 141, morale: 80, maxMorale: 80, unitKey: 'unit_inf_bronze',
-      nomadResponse: { isTownDefense: true, isCapitalEmergency: true, townId: jieyi.id, targetSiteId: jieyi.id, dest: jieyi.anchor_id, grain: 80, state: 'hold', due: 200 },
-      path: [], stepProgress: 0,
-    };
-    actors.actors.push(reserveUnit);
-    em.emergencyUnitIds.push(reserveUnit.id);
-    // Expected on-site: 50 watch + 53 gate + 49 p1 + 49 p2 + 141 reserve = 342!
+    // Adjust on-site unit HP to exact 141 so total on-site = 50 watch + 53 gate + 49 p1 + 49 p2 + 141 = 342
+    const onSiteUnit = actors.actors.find((a) => a.id === em.onSiteUnitId);
+    assert.ok(onSiteUnit, 'On-site ordinary levy unit must exist');
+    onSiteUnit.hp = 141;
+    onSiteUnit.maxHp = 141;
+    // Expected on-site: 50 watch + 53 gate + 49 p1 + 49 p2 + 141 on-site = 342!
     const beforeSortieHp = actors._getSiegeGarrisonSpec(jieyi).expectedHp;
     assert.equal(beforeSortieHp, 342, `On-site defenders = 342 (got ${beforeSortieHp})`);
 
@@ -385,8 +383,9 @@ try {
     const specBefore = actors2._getSiegeGarrisonSpec(jieyi2).expectedHp;
     assert.equal(actors2._beginVillageSiege(atkLate, jieyi2), true);
     const cbLate = actors2.combats[0];
-    assert.equal(cbLate.enemy.hp, specBefore, 'Late-detected emergency unmustered batches MUST NOT inflate Day-1 opening siege HP');
-    assert.ok(actors2.capitalEmergencies[jieyi2.id] && actors2.capitalEmergencies[jieyi2.id].plannedMusterTotal > 0, 'Late siege triggered emergency mobilization');
+    const emLate = actors2.capitalEmergencies[jieyi2.id];
+    assert.ok(emLate && emLate.plannedMusterTotal > 0, 'Late siege triggered on-site levy & emergency mobilization');
+    assert.equal(cbLate.enemy.hp, specBefore + emLate.onSiteLevyMen, 'Late-detected siege includes settled on-site ordinary levy, while pending emergency batches MUST NOT inflate Day-1 opening siege HP');
 
     // Save/load round-trip preserves exact emergency state without resetting batch progress or refreshing quota
     actors2._stepCapitalEmergencies(); // progress 1/3 under siege

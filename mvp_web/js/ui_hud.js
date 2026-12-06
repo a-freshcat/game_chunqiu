@@ -2168,13 +2168,28 @@ window.HedongHUD = (() => {
         const hostileNames = sim.settlements
           .filter((s) => !s.is_reserved_slot && sim.isSettlementHostile(s))
           .map((s) => s.name);
+        const pendingWarInvites = sim.getPendingPlayerWarInvitations ? sim.getPendingPlayerWarInvitations() : [];
+        const inviteRowHtml = pendingWarInvites.length > 0
+          ? `<div style="display:flex;flex-direction:column;gap:4px;"><span>待决参战邀约（${pendingWarInvites.length}）</span>${pendingWarInvites.map((inv) => {
+            const rem = Math.max(0, (inv.deadlineDay || sim.totalDays) - (sim.totalDays || 1));
+            return `<button class="npc-btn gold" type="button" data-open-war-invite="${inv.id}" style="width:100%;text-align:left;">📜 ${inv.inviterName}：${inv.title}（余 ${rem} 日）</button>`;
+          }).join('')}</div>`
+          : '';
         $('diplomacy-overview').innerHTML = `
+          ${inviteRowHtml}
           <div><span>解邑城（T5 大城 · 蓝）</span><b style="color:${jStance.color}">${jStance.label}</b></div>
           <div><span>曲沃邑（T5 大城 · 青紫）</span><b style="color:${qStance.color}">${qStance.label}</b></div>
           <div><span>河东诸村与敌对名单</span><b style="color:${hostileNames.length > 0 ? '#ff6b57' : '#e6c366'}">${hostileNames.length > 0 ? `敌对(${hostileNames.length})：${hostileNames.slice(0, 4).join('、')}` : '诸村安靖（直辖连坐 · 虚封无波）'}</b></div>
           <div><span>北境戎狄与中条山匪</span><b style="color:#ff5d4a">赤红敌对（散户可互市 / 部落可雇）</b></div>
           <div><span>解邑官道斥候</span><b>${tScout && sim.isVisible(tScout.provId) && tScoutProv ? `${tScoutProv.name} (${tScoutProv.is_official_road ? '官道+50%速' : '巡路'})` : '视野之外巡哨中'}</b></div>
         `;
+        $('diplomacy-overview').querySelectorAll('[data-open-war-invite]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            audio.unlock();
+            eventEngine.openPlayerWarInvitation(btn.dataset.openWarInvite, { replaceCurrent: false });
+            refreshAll();
+          });
+        });
       }
     }
 
@@ -3932,7 +3947,11 @@ window.HedongHUD = (() => {
       if ((sim.resources.grain || 0) < 120) govReason.push('公仓粮紧');
       if (sim.floodPeakActive) govReason.push('夏汛洪峰过境');
 
+      const pendingWarInvites = (!spectator && sim.phase === 'playing' && typeof sim.getPendingPlayerWarInvitations === 'function')
+        ? sim.getPendingPlayerWarInvitations()
+        : [];
       const polReason = [];
+      if (pendingWarInvites.length > 0) polReason.push(`待决参战邀约 ${pendingWarInvites.length} 件`);
       if ((sim.stability || 0) < 42) polReason.push('稳定偏低');
       if (sim.policyCooldowns?.relief <= 0 && (sim.stability || 0) < 55) polReason.push('可开仓赈济');
       if (sim.canFoundState?.().ok && !sim.playerState?.founded) polReason.push('可筑城称国');
@@ -3960,7 +3979,7 @@ window.HedongHUD = (() => {
         }
       };
       setDot('tab-dot-govern', 'tab-btn-govern', govShow, govReason, (sim.resources.salt || 0) < 20 || (sim.resources.grain || 0) < 120 || sim.floodPeakActive);
-      setDot('tab-dot-policy', 'tab-btn-policy', polShow, polReason, (sim.stability || 0) < 42);
+      setDot('tab-dot-policy', 'tab-btn-policy', polShow, polReason, (sim.stability || 0) < 42 || pendingWarInvites.length > 0);
       setDot('tab-dot-tech', 'tab-btn-tech', techReady, techReason, false);
       setDot('tab-dot-inspect', 'tab-btn-inspect', false, [], false);
     }
@@ -4003,11 +4022,12 @@ window.HedongHUD = (() => {
         $('threat-title').textContent = `敌部【${th.enemy.name}】逼近村界！`;
         $('threat-desc').textContent = th.unbribable
           ? `【${th.enemy.name}】（${th.enemy.hp}人）奉北地王庭联合南掠军令压境，绝不接受花钱消灾或纳粮赎买！请宗主即刻决断迎战或固守：`
-          : `村外猎户斥候于【${th.prov?.name || '近郊'}】窥见 ${th.enemy.name}（${th.enemy.hp}人），已飞奔回村告警并赶赴友好城镇【解邑】求援！开局本村并无常备军，请宗主即刻定夺：`;
+          : `村外猎户斥候于【${th.prov?.name || '近郊'}】窥见 ${th.enemy.name}（${th.enemy.hp}人），已飞奔回村告警。请宗主调兵迎敌，或闭栅固守：`;
         const bribeBtn = $('threat-opt-bribe');
         if (bribeBtn) {
-          bribeBtn.hidden = Boolean(th.unbribable);
-          bribeBtn.disabled = Boolean(th.unbribable);
+          const canPay = actorsMgr.canPayNomadVillageProtection(th.settlement, th.enemy);
+          bribeBtn.hidden = !canPay;
+          bribeBtn.disabled = !canPay;
         }
       } else {
         threatModal.hidden = true;
@@ -4079,6 +4099,25 @@ window.HedongHUD = (() => {
         }
       }
 
+      const warInvDock = $('war-invite-todo-dock');
+      if (warInvDock) {
+        const pendingInvs = (!spectator && sim.phase === 'playing' && typeof sim.getPendingPlayerWarInvitations === 'function')
+          ? sim.getPendingPlayerWarInvitations()
+          : [];
+        if (pendingInvs.length > 0) {
+          const topInv = pendingInvs[0];
+          const remDays = Math.max(0, (topInv.deadlineDay || sim.totalDays) - (sim.totalDays || 1));
+          warInvDock.hidden = false;
+          if ($('war-invite-todo-badge')) $('war-invite-todo-badge').textContent = `邀约 ${pendingInvs.length}`;
+          if ($('war-invite-todo-headline')) $('war-invite-todo-headline').textContent = `${topInv.inviterName} · ${topInv.title}`;
+          if ($('war-invite-todo-caret')) $('war-invite-todo-caret').textContent = `余 ${remDays} 日 · 打开 ▸`;
+          const btnTodo = $('btn-war-invite-todo');
+          if (btnTodo) btnTodo.dataset.inviteId = topInv.id;
+        } else {
+          warInvDock.hidden = true;
+        }
+      }
+
       const dynModal = $('dynamic-event-modal');
       const dynEv = eventEngine.pendingEvent;
       if (dynEv && mode !== 'test') {
@@ -4086,10 +4125,17 @@ window.HedongHUD = (() => {
         const ev = dynEv.event;
         const tgt = dynEv.targetSettlement;
         const qCount = eventEngine.eventQueue ? eventEngine.eventQueue.length : 0;
-        $('dyn-ev-kicker').textContent = `${eventEngine.getCategoryLabel(ev.category)}${tgt ? ` · 涉【${tgt.name}】` : ''}${qCount > 0 ? ` · 后有 ${qCount} 件待决` : ''} · 时间已暂停`;
+        const extraPendingInv = Math.max(0, (sim.getPendingPlayerWarInvitations?.().length || 0) - (dynEv.isWarInvitation ? 1 : 0));
+        $('dyn-ev-kicker').textContent = `${eventEngine.getCategoryLabel(ev.category)}${tgt ? ` · 涉【${tgt.name}】` : ''}${(qCount + extraPendingInv) > 0 ? ` · 另有 ${qCount + extraPendingInv} 件待决` : ''} · 时间已暂停`;
         $('dyn-ev-title').textContent = ev.title;
         $('dyn-ev-id').textContent = ev.id;
-        $('dyn-ev-desc').textContent = ev.desc;
+        const descEl = $('dyn-ev-desc');
+        if (descEl) {
+          descEl.style.whiteSpace = dynEv.isWarInvitation ? 'pre-line' : '';
+          descEl.textContent = ev.desc;
+        }
+        const deferBtn = $('dyn-ev-defer-btn');
+        if (deferBtn) deferBtn.hidden = !dynEv.isWarInvitation;
         const choicesEl = $('dyn-ev-choices');
         const hasValid = eventEngine.hasAnyValidChoice(ev);
         let html = (ev.choices || []).map((ch, idx) => {
@@ -4252,6 +4298,8 @@ window.HedongHUD = (() => {
         ${c.surpriseTriggered ? '<span class="c-badge">近距奇袭：首日攻+35% 敌士气-20</span>' : ''}
         ${c.assaultState?.player?.queued ? '<span class="c-badge formation-exposed">我军全军突击（本回合：攻+20% 前排承伤+25%）</span>' : ''}
         ${c.assaultState?.enemy?.queued ? '<span class="c-badge formation-exposed">敌军全军突击（本回合：攻+20% 前排承伤+25%）</span>' : ''}
+        ${actorsMgr.getSiegeMoraleResilience?.(c, 'enemy')?.active ? '<span class="c-badge">守城抗溃（守方）：城防与前排完好，战损士气-20%</span>' : ''}
+        ${actorsMgr.getSiegeMoraleResilience?.(c, 'player')?.active ? '<span class="c-badge">守城抗溃（我方）：城防与前排完好，战损士气-20%</span>' : ''}
         ${sim.fortifySeasonsLeft > 0 ? '<span class="c-badge">闭栅减伤：伤亡-28%</span>' : ''}
       `;
       const widthLineEl = $('combat-width-line');
@@ -4282,11 +4330,36 @@ window.HedongHUD = (() => {
       }
 
       const autonomous = spectator || Boolean(c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
-      const activeStance = c.stance === 'hold' ? 'hold' : 'steady';
+      const holdElig = typeof actorsMgr.getHoldPassEligibility === 'function'
+        ? actorsMgr.getHoldPassEligibility(c, 'player')
+        : { ok: false, reasonCode: 'no_combat', kind: null, label: '', msg: '不可用' };
+      const activeStance = (c.stance === 'hold' && holdElig.ok) ? 'hold' : 'steady';
       document.querySelectorAll('.cmd-btn[data-stance]').forEach((btn) => {
+        const isHoldBtn = btn.dataset.stance === 'hold';
         btn.classList.toggle('active', activeStance === btn.dataset.stance);
-        btn.disabled = autonomous;
+        btn.disabled = autonomous || (isHoldBtn && !holdElig.ok);
+        if (isHoldBtn) {
+          btn.title = autonomous
+            ? (c.historicalWarId ? '交战诸侯自主指挥' : '发兵属邑自行指挥')
+            : holdElig.msg;
+        }
       });
+      const holdHint = $('combat-hold-hint');
+      if (holdHint) {
+        if (autonomous) {
+          holdHint.textContent = c.historicalWarId ? '诸侯自主指挥' : '属邑自行指挥';
+        } else if (holdElig.ok) {
+          holdHint.textContent = `${holdElig.label} · 攻-20% 伤-40%`;
+        } else if (holdElig.reasonCode === 'siege_attacker') {
+          holdHint.textContent = '不可用：主动攻城方';
+        } else if (holdElig.reasonCode === 'attacker_forbidden') {
+          holdHint.textContent = '不可用：仅防守方可用';
+        } else if (holdElig.reasonCode === 'not_bridge_attack') {
+          holdHint.textContent = '不可用：非隔桥来攻';
+        } else {
+          holdHint.textContent = '不可用：须守深林/山地/桥';
+        }
+      }
       const assaultBtn = $('btn-combat-assault');
       const assaultHint = $('combat-assault-hint');
       if (assaultBtn) {
@@ -7923,6 +7996,9 @@ window.HedongHUD = (() => {
       eventEngine.stepDay();
       if (spectator) ledger?.updateJinStrifeObservations();
       eventEngine.popNextQueuedEvent();
+      if (!spectator && !eventEngine.pendingEvent) {
+        eventEngine.presentNextPlayerWarInvitation?.();
+      }
       if (needAutoSave) {
         saveSlot('auto', true);
       }
@@ -8059,7 +8135,8 @@ window.HedongHUD = (() => {
         if (spectator) return;
         audio.unlock();
         if (btn.dataset.stance) {
-          actorsMgr.setCombatStance(btn.dataset.stance);
+          const r = actorsMgr.setCombatStance(btn.dataset.stance);
+          if (r && !r.ok && r.msg) sim.pushEvent(r.msg);
         } else if (btn.dataset.cmd === 'cmd_disengage') {
           const r = actorsMgr.retreatFromCombat(actorsMgr.focusedCombatId);
           if (!r.ok && r.msg) sim.pushEvent(r.msg);
@@ -8070,6 +8147,22 @@ window.HedongHUD = (() => {
         _checkCombatInjuryEventHook();
         refreshAll();
       });
+    });
+
+    $('btn-war-invite-todo')?.addEventListener('click', () => {
+      audio.unlock();
+      const targetId = $('btn-war-invite-todo')?.dataset?.inviteId || sim.getPendingPlayerWarInvitations?.()?.[0]?.id;
+      if (targetId) {
+        eventEngine.openPlayerWarInvitation(targetId, { replaceCurrent: false });
+        refreshAll();
+      }
+    });
+    $('dyn-ev-defer-btn')?.addEventListener('click', () => {
+      audio.unlock();
+      if (eventEngine.pendingEvent?.isWarInvitation) {
+        eventEngine.resolveChoice('defer');
+        refreshAll();
+      }
     });
 
     const FULLSCREEN_BTN_IDS = new Set(['btn-fullscreen', 'set-fullscreen-btn']);
@@ -8100,6 +8193,12 @@ window.HedongHUD = (() => {
         return;
       }
       if (e.key === 'Escape') {
+        if (eventEngine.pendingEvent?.isWarInvitation && $('dynamic-event-modal') && !$('dynamic-event-modal').hidden) {
+          eventEngine.resolveChoice('defer');
+          refreshAll();
+          e.preventDefault();
+          return;
+        }
         if ($('vassal-action-confirm-modal') && !$('vassal-action-confirm-modal').hidden) { $('vassal-action-confirm-modal').hidden = true; return; }
         if ($('batch-transfer-modal') && !$('batch-transfer-modal').hidden) { $('batch-transfer-modal').hidden = true; return; }
         if ($('help-modal') && !$('help-modal').hidden) { openHelpModal(false); return; }

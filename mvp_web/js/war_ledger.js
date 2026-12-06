@@ -136,8 +136,10 @@ window.HedongWar = (() => {
       const id = 'war_' + ++this.sequence;
       const defender = target.site?.owner || target.unit?.faction || 'neutral';
       const title = `${expedition.courtCall ? '王庭联军' : camp.name}攻${expedition.goal.name}`;
+      const tribeUid = this.sim.getNomadTribeIdentity?.(camp)?.tribeUid || camp?.id || null;
       const war = { id, campaignKey: expedition.id, warKind: 'nomad_expedition', title,
         attacker: 'di_tribes', modeTag: '部落远征', status: 'active', phase: 'march', started: this.sim.totalDays,
+        tribeUid, campId: camp?.id || null, allianceInvites: [],
         participants: { di_tribes: amounts(), [defender]: amounts() },
         targets: [{ id: expedition.goal.id, name: expedition.goal.name, defender, state: 'pending' }], battles: [], talks: [] };
       this.wars.unshift(war);
@@ -154,6 +156,144 @@ window.HedongWar = (() => {
       war.targets[0].state = victory ? 'settled' : 'repelled';
       war.targets[0].heldAtPeace = false;
       war.talks.push({ day: war.ended, reason });
+      this.sim.settlePlayerWarInvitationOutcome?.({ warId: war.id, expeditionId: war.campaignKey, victory: !victory });
+      this.recordMilestone('conclude', war);
+    }
+
+    openNomadPunitiveCoalition(coalition) {
+      if (!coalition) return null;
+      const existing = this.wars.find((w) => w.coalitionId === coalition.id);
+      if (existing) return existing;
+      const id = 'war_' + ++this.sequence;
+      const isFeudal = coalition.scope === 'feudal';
+      const title = isFeudal
+        ? `${coalition.convenerName}会诸侯讨伐${coalition.tribeName}`
+        : `${coalition.convenerName}联军讨伐${coalition.tribeName}`;
+      const war = {
+        id,
+        campaignKey: coalition.id,
+        coalitionId: coalition.id,
+        coalitionScope: coalition.scope,
+        warKind: 'nomad_punitive',
+        title,
+        attacker: coalition.convenerPolity,
+        modeTag: isFeudal ? '诸侯级联合讨伐' : '局部联合讨伐',
+        status: 'active',
+        phase: coalition.phase || 'scouting',
+        started: this.sim.totalDays,
+        tribeUid: coalition.tribeUid || null,
+        targetCampId: coalition.targetCampId || null,
+        rally: {
+          provId: coalition.rallyProvId ?? null,
+          name: coalition.rallyName || coalition.convenerName || '',
+          deadlineDay: coalition.assemblyDeadlineDay ?? null,
+        },
+        allianceInvites: [],
+        participants: { [coalition.convenerPolity]: amounts(), di_tribes: amounts() },
+        targets: [{
+          id: coalition.targetCampId || coalition.tribeUid || 'nomad_camp',
+          name: coalition.tribeName || '蛮族主帐',
+          defender: 'di_tribes',
+          state: 'pending',
+          isNomadCamp: true,
+        }],
+        battles: [],
+        talks: [{
+          day: this.sim.totalDays,
+          reason: isFeudal
+            ? `因【${coalition.victimTownName}】倾覆，【${coalition.convenerName}】牵头传檄诸侯，合兵讨伐【${coalition.tribeName}】。`
+            : `因【${coalition.tribeName}】连番实掠【${coalition.victimTownName}】防区，【${coalition.convenerName}】邀约盟友/邻镇联合讨伐主帐。`,
+        }],
+        coalitionSummary: {
+          scope: coalition.scope,
+          phase: coalition.phase || 'scouting',
+          convener: coalition.convenerPolity,
+          convenerName: coalition.convenerName,
+          victimTownName: coalition.victimTownName || '',
+          tribeUid: coalition.tribeUid || null,
+          tribeName: coalition.tribeName || '',
+          rallyName: coalition.rallyName || '',
+          outcome: null,
+          outcomeReason: '',
+        },
+      };
+      this.wars.unshift(war);
+      this.recordMilestone('declare', war);
+      return war;
+    }
+
+    upgradeNomadPunitiveCoalition(warId, coalition, reason = '') {
+      const war = this.find(warId);
+      if (!war || !coalition) return null;
+      war.coalitionScope = 'feudal';
+      war.modeTag = '诸侯级联合讨伐';
+      war.title = `${coalition.convenerName}会诸侯讨伐${coalition.tribeName}`;
+      if (war.coalitionSummary) {
+        war.coalitionSummary.scope = 'feudal';
+        war.coalitionSummary.upgradedFromLocal = true;
+        war.coalitionSummary.victimTownName = coalition.victimTownName || war.coalitionSummary.victimTownName;
+      }
+      war.talks ||= [];
+      war.talks.push({
+        day: this.sim.totalDays,
+        reason: reason || `因【${coalition.victimTownName}】倾覆，原局部讨伐联军就地升格为诸侯级联合讨伐，复用既有战役与集结进度。`,
+      });
+      return war;
+    }
+
+    recordWarAllianceInvite(warId, entry) {
+      const war = this.find(warId);
+      if (!war || !entry) return null;
+      war.allianceInvites ||= [];
+      const existing = war.allianceInvites.find((e) => (
+        (entry.playerInviteId && e.playerInviteId === entry.playerInviteId)
+        || (e.ally === entry.ally && (e.targetId || null) === (entry.targetId || null) && (e.missionRole || null) === (entry.missionRole || null))
+      ));
+      if (existing) {
+        Object.assign(existing, entry);
+        return existing;
+      }
+      war.allianceInvites.push({ ...entry });
+      if (entry.status === 'accepted' && entry.ally) {
+        war.participants ||= {};
+        war.participants[entry.ally] ||= amounts();
+      }
+      return war.allianceInvites[war.allianceInvites.length - 1];
+    }
+
+    updateWarAllianceInvite(warId, allyPolity, patch = {}, matchFn = null) {
+      const war = this.find(warId);
+      if (!war || !Array.isArray(war.allianceInvites)) return null;
+      const entry = war.allianceInvites.find((e) => (
+        matchFn ? matchFn(e) : (e && e.ally === allyPolity)
+      ));
+      if (!entry) return null;
+      Object.assign(entry, patch);
+      return entry;
+    }
+
+    closeNomadPunitiveCoalition(warId, outcome, reason, summaryPatch = {}) {
+      const war = this.find(warId);
+      if (!war || (war.status !== 'active')) return;
+      const cancelledOutcomes = new Set(['cancelled', 'insufficient_muster', 'camp_vanished', 'route_blocked', 'grain_shortage', 'capital_emergency']);
+      const won = outcome === 'breached' || outcome === 'suppressed';
+      war.status = cancelledOutcomes.has(outcome) ? 'cancelled' : 'closed';
+      war.phase = 'settled';
+      war.ended = this.sim.totalDays;
+      if (war.targets?.[0]) {
+        war.targets[0].state = won ? 'settled' : (war.status === 'cancelled' ? 'unsettled' : 'repelled');
+        war.targets[0].heldAtPeace = won;
+      }
+      war.coalitionSummary = {
+        ...(war.coalitionSummary || {}),
+        ...summaryPatch,
+        phase: 'settled',
+        outcome,
+        outcomeReason: reason || '',
+      };
+      war.talks ||= [];
+      war.talks.push({ day: war.ended, reason: reason || '联合讨伐告结。' });
+      this.sim.settlePlayerWarInvitationOutcome?.({ warId: war.id, coalitionId: war.coalitionId, victory: won });
       this.recordMilestone('conclude', war);
     }
 
@@ -354,6 +494,53 @@ window.HedongWar = (() => {
         war.allianceInvites.push(invite);
         results.push(invite);
       }
+
+      // 若受害守方与玩家已结正式同盟，向玩家发出可接受/拒绝/暂存待办的事件邀约（绝不代玩家派兵或扣粮）
+      const primaryEntry = defenderSeats[0];
+      const primaryDef = primaryEntry?.target?.defender;
+      const primarySeat = primaryEntry?.seat;
+      const playerSeat = this.sim.getPolityCapital?.('player');
+      const playerIsFormalAlly = Boolean(
+        !this.sim.spectatorMode
+        && playerSeat && !playerSeat.is_reserved_slot
+        && war.attacker !== 'player'
+        && primaryDef && primaryDef !== 'player'
+        && (this.sim.arePolitiesAllied?.('player', primaryDef)
+          || defenderSeats.some((x) => this.sim.getNpcAlliance?.(x.seat.id)))
+      );
+      if (playerIsFormalAlly && !war.allianceInvites.some((e) => e.ally === 'player')) {
+        const pinv = this.sim.queuePlayerWarInvitation?.({
+          kind: 'ally_war',
+          dedupKey: `ally_war::${war.id}::player`,
+          warId: war.id,
+          inviterPolity: primaryDef,
+          inviterSeatId: primarySeat.id,
+          inviterName: primarySeat.name,
+          title: `盟邦【${primarySeat.name}】遭【${this.name(war.attacker)}】进犯求援`,
+          reason: `与我方结盟的【${primarySeat.name}】正遭【${this.name(war.attacker)}】发兵攻伐（${war.title}），特遣使依约请援。`,
+          targetName: primarySeat.name,
+          targetProvId: primarySeat.anchor_id,
+          replyDays: 18,
+        });
+        if (pinv) {
+          const pEntry = {
+            day: this.sim.totalDays,
+            requester: primaryDef,
+            requesterName: primarySeat.name,
+            ally: 'player',
+            allySettlementId: playerSeat.id,
+            allyName: this.name('player'),
+            targetId: primarySeat.id,
+            status: 'pending',
+            basis: '履约援盟 · 玩家抉择',
+            reason: '已发参战邀约，待玩家裁决（接受后由玩家自主调兵）。',
+            dispatchedHp: 0,
+            playerInviteId: pinv.id,
+          };
+          war.allianceInvites.push(pEntry);
+          results.push(pEntry);
+        }
+      }
       return results;
     }
 
@@ -365,8 +552,10 @@ window.HedongWar = (() => {
     }
 
     knownHistoricalWars() {
-      return this.wars.filter((war) => (war.campaignKey || (this.sim.spectatorMode && war.observationOnly)) && (war.participants.player || war.targets.some((target) =>
-        this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id)) || (war.warKind === 'nomad_expedition' && this.sim.spectatorMode)));
+      return this.wars.filter((war) => (war.campaignKey || (this.sim.spectatorMode && war.observationOnly)) && (war.participants.player
+        || (war.allianceInvites || []).some((inv) => inv.ally === 'player')
+        || war.targets.some((target) => this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id))
+        || ((war.warKind === 'nomad_expedition' || war.warKind === 'nomad_punitive') && (this.sim.spectatorMode || this.sim.isExplored(war.rally?.provId)))));
     }
 
     isVanguardDetachment(army, war = null) {
@@ -384,7 +573,7 @@ window.HedongWar = (() => {
 
     stepHistorical() {
       for (const war of this.wars.slice()) {
-        if (!war.campaignKey || war.status !== 'active' || war.warKind === 'nomad_expedition') continue;
+        if (!war.campaignKey || war.status !== 'active' || war.warKind === 'nomad_expedition' || war.warKind === 'nomad_punitive') continue;
         if (war.marchAfterDay > this.sim.totalDays) continue;
         const origin = this.sim.settlementById.get(war.originId);
         const armyIds = Array.isArray(war.armyIds) && war.armyIds.length > 0 ? war.armyIds : [war.armyId];
@@ -685,6 +874,10 @@ window.HedongWar = (() => {
       for (const allyArmy of this.actors.actors.filter((a) => a.role === 'historical_ally' && a.historicalWarId === war.id)) {
         this.actors.finishHistoricalArmy(allyArmy, allyArmy.sourceSettlementId);
       }
+      this.sim.settlePlayerWarInvitationOutcome?.({
+        warId: war.id,
+        victory: !war.targets.some((t) => t.heldAtPeace),
+      });
 
       // 历史战役正式结算后，检验在位霸主是否正式战败
       if (typeof this.sim.resolveHegemonWarOutcome === 'function') {
@@ -1035,15 +1228,23 @@ window.HedongWar = (() => {
       }
       return this.wars.flatMap((war) => {
         if (war.observationOnly && !this.sim.spectatorMode) return [];
-        const show = (target) => !war.campaignKey || war.participants.player
-          || this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id);
+        const isNomadCoalitionWar = war.warKind === 'nomad_punitive' || war.warKind === 'nomad_expedition';
+        const playerInvolved = Boolean(war.participants?.player || (war.allianceInvites || []).some((inv) => inv.ally === 'player'));
+        const show = (target) => !war.campaignKey || playerInvolved || this.sim.spectatorMode
+          || this.sim.isExplored(this.sim.settlementById.get(target.id)?.anchor_id)
+          || (isNomadCoalitionWar && (this.sim.isExplored(war.rally?.provId)
+            || this.sim.isExplored(this.sim.nomadCamps?.find((c) => c.id === target.id)?.anchor_id)));
         const targets = war.targets.filter(show);
         if (war.campaignKey && !targets.length) return [];
-        const fullReport = !war.campaignKey || targets.length === war.targets.length;
+        const fullReport = !war.campaignKey || isNomadCoalitionWar || targets.length === war.targets.length;
         return [{ ...clone(war), participants: fullReport ? Object.entries(war.participants).map(([id, value]) =>
           ({ id, name: id === 'coalition' ? '联军共同战果' : this.name(id), ...value })) : [],
-        allianceInvites: (war.allianceInvites || []).filter((invite) => targets.some((target) => target.targetId === invite.targetId || target.id === invite.targetId)),
-        battles: war.battles.filter((battle) => !war.campaignKey || targets.some((target) => target.id === battle.target)),
+        allianceInvites: isNomadCoalitionWar
+          ? clone(war.allianceInvites || [])
+          : (war.allianceInvites || []).filter((invite) => targets.some((target) => target.targetId === invite.targetId || target.id === invite.targetId)),
+        battles: isNomadCoalitionWar
+          ? clone(war.battles || [])
+          : war.battles.filter((battle) => !war.campaignKey || targets.some((target) => target.id === battle.target)),
         targets: targets.map((target) => {
           const cur = this.sim.settlementById.get(target.id);
           const razed = !war.campaignKey && (target.state === 'razed' || Boolean(cur?.is_reserved_slot));

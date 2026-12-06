@@ -163,7 +163,7 @@ function makeWorld() {
   assert.equal(bribeBlocked.blocked, true, 'Court coalition must reject bribe');
   assert.equal(sim.resources.grain, 300, 'Rejected bribe must not consume player grain');
 
-  const normalRaider = { id: 'norm_r', name: '普通狄骑', role: 'nomad_raider', sourceCampId: leader.id, provId: ps.anchor_id, hp: 20 };
+  const normalRaider = { id: 'norm_r', name: '普通狄骑', role: 'nomad_raider', faction: 'di_tribes', nomadState: 'raiding', targetSettlementId: ps.id, sourceCampId: leader.id, provId: ps.anchor_id, hp: 20 };
   actors.pendingThreat = { settlement: ps, enemy: normalRaider, dist: 2, unbribable: false };
   actors.resolveThreat('bribe');
   assert.equal(sim.resources.grain, 260, 'Ordinary small raid must remain bribable');

@@ -35,10 +35,10 @@ function createWorld(seedVal = 145065) {
   return { sim, actors, ledger, ps };
 }
 
-function makeFieldBattle(seedVal = 145065, { pHp = 100, pArchers = 20, pMorale = 75, eHp = 100, eArchers = 20, eMorale = 75 } = {}) {
+function makeFieldBattle(seedVal = 145065, { pHp = 100, pArchers = 20, pMorale = 75, eHp = 100, eArchers = 20, eMorale = 75, provId: customProvId = null, attackerSide = null } = {}) {
   const ctx = createWorld(seedVal);
   const { sim, actors, ps } = ctx;
-  const provId = ps.anchor_id;
+  const provId = customProvId ?? ps.anchor_id;
   const pUnit = {
     id: 'test_p_main',
     name: '我军步弓',
@@ -77,7 +77,9 @@ function makeFieldBattle(seedVal = 145065, { pHp = 100, pArchers = 20, pMorale =
     stepProgress: 0,
   };
   actors.actors.push(pUnit, eUnit);
-  assert.equal(actors._startCombat(pUnit, eUnit, { isVillageAttack: false }), true);
+  const startOpts = { isVillageAttack: false };
+  if (attackerSide) startOpts.attackerSide = attackerSide;
+  assert.equal(actors._startCombat(pUnit, eUnit, startOpts), true);
   const cb = actors.combats[0];
   return { ...ctx, cb, pUnit, eUnit };
 }
@@ -167,7 +169,9 @@ try {
   // 1. Conditions (morale >= 60, front >= 50%), permanent stance removal & no-refresh
   // =========================================================================
   {
-    const { sim, actors, cb, pUnit } = makeFieldBattle(145065, { pHp: 100, pArchers: 20, pMorale: 59, eHp: 100, eArchers: 20, eMorale: 75 });
+    const probeCtx = createWorld(145065);
+    const forestProv = [...probeCtx.sim.provById.values()].find((p) => p && p.passable && p.terrain_id === 3);
+    const { sim, actors, cb, pUnit } = makeFieldBattle(145065, { pHp: 100, pArchers: 20, pMorale: 59, eHp: 100, eArchers: 20, eMorale: 75, provId: forestProv?.id, attackerSide: 'enemy' });
     // setCombatStance('assault') must be rejected
     const badStance = actors.setCombatStance('assault', cb.id);
     assert.equal(badStance.ok, false, 'Permanent assault stance must be removed');
@@ -375,6 +379,156 @@ try {
     assert.ok(!(day1.outcome === 'win' && day1.playerKIA < steady.playerKIA * 0.5),
       `Day-1 assault must NOT be vastly safer than steady (day1 KIA=${day1.playerKIA}, steady KIA=${steady.playerKIA})`);
     console.log('[PASS] 6. Quwo 580-man benchmark confirms Day-1 assault no longer cheeses the city safer than steady');
+  }
+
+  // =========================================================================
+  // 7. Siege Morale Resilience (-20% Casualty Morale Loss on Intact Fort + >=50% Front)
+  //    Unit Rules + 90 vs 152 A/B Benchmark + Jieyi vs Quwo A/B Benchmark
+  // =========================================================================
+  {
+    // 7a. Exact unit rule checks: intact fort & >=50% front -> -20%; <50% front -> lost; debuffed fort -> lost; open field -> inactive; no morale floor
+    const { sim, actors } = createWorld(145065);
+    const jieyi = sim.settlementById.get('cap_jieyi');
+    const atk = {
+      id: 'resil_atk_unit', name: '攻城测试军', faction: 'player', role: 'player_army',
+      sourceSettlementId: 'player_main', unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+      provId: jieyi.anchor_id, hp: 180, maxHp: 180, archerCount: 0, morale: 95, maxMorale: 95, facing: 1, path: [], stepProgress: 0,
+    };
+    actors.actors.push(atk);
+    actors._beginVillageSiege(atk, jieyi);
+    const cb = actors.combats[0];
+    actors._ensureCombatAssaultState(cb, { lockInitial: true });
+    const rIntact = actors.getSiegeMoraleResilience(cb, 'enemy');
+    assert.equal(rIntact.active, true, 'Intact city wall + full front must activate siege morale resilience');
+    assert.equal(rIntact.mult, 0.8, 'Default trial reduction must be 20% (mult=0.80)');
+
+    // Tick 1 round with 20% reduction vs 0% reduction check via exact math on actualELoss
+    actors._tickSingleCombatDay(cb);
+    assert.equal(cb.lastRoundSummary.enemySiegeResilience, true);
+    assert.equal(cb.lastRoundSummary.enemyCasMorLoss, Math.round(cb.lastRoundSummary.eLoss * 1.4 * 0.8), 'Casualty morale loss must equal round(eLoss * 1.4 * 0.80)');
+
+    // Drop enemy front below 50% of opening front -> protection immediately lost!
+    const initFront = cb.assaultState.enemy.initialFrontHp;
+    const halfMinusOne = Math.max(1, Math.ceil(initFront * 0.5) - 1);
+    const curForm = actors._formationStats(cb, 'enemy');
+    const backHp = curForm.back.hp;
+    const targetTotal = halfMinusOne + backHp;
+    cb.enemy.hp = targetTotal;
+    // Set liveHp cleanly across enemyUnits so front = halfMinusOne
+    for (let i = 0; i < cb.enemyUnits.length; i++) {
+      cb.enemyUnits[i].liveHp = i === 0 ? targetTotal : 0;
+      cb.enemyUnits[i].liveArchers = i === 0 ? backHp : 0;
+    }
+    const rLowFront = actors.getSiegeMoraleResilience(cb, 'enemy');
+    assert.equal(rLowFront.active, false, 'Front < 50% must immediately lose siege morale resilience');
+    assert.equal(rLowFront.mult, 1.0);
+
+    // Restore full front, apply merc defense debuff -> fortification broken -> protection immediately lost!
+    cb.enemy.hp = initFront + backHp;
+    cb.enemyUnits[0].liveHp = initFront + backHp;
+    sim.applyMercDefenseDebuff(jieyi.id, 0.12);
+    const rDebuffed = actors.getSiegeMoraleResilience(cb, 'enemy');
+    assert.equal(rDebuffed.active, false, 'Broken/debuffed fortification must lose siege morale resilience');
+
+    // Open-field battle -> inactive
+    const fieldCtx = makeFieldBattle(145065);
+    assert.equal(fieldCtx.actors.getSiegeMoraleResilience(fieldCtx.cb, 'enemy').active, false, 'Open-field battle must not activate siege morale resilience');
+
+    // No morale floor: enemy at 2 morale still drops to 0 and routs
+    const { sim: sFloor, actors: aFloor } = createWorld(145065);
+    const jFloor = sFloor.settlementById.get('cap_jieyi');
+    const atkFloor = {
+      id: 'resil_floor_atk', name: '破溃测试军', faction: 'player', role: 'player_army',
+      sourceSettlementId: 'player_main', unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+      provId: jFloor.anchor_id, hp: 200, maxHp: 200, archerCount: 40, morale: 95, maxMorale: 95, facing: 1, path: [], stepProgress: 0,
+    };
+    aFloor.actors.push(atkFloor);
+    aFloor._beginVillageSiege(atkFloor, jFloor);
+    const cbFloor = aFloor.combats[0];
+    cbFloor.enemy.morale = 2;
+    aFloor._tickSingleCombatDay(cbFloor);
+    assert.equal(cbFloor.enemy.morale, 0, 'No morale floor: defender at low morale still routs to 0');
+
+    // 7b. Exact 90 vs 152 siege A/B comparison (0% vs 20% resilience)
+    function run90vs152(reduction) {
+      const { sim: s90, actors: a90 } = createWorld(145065);
+      a90.siegeMoraleResilienceReduction = reduction;
+      const jieyi90 = s90.settlementById.get('cap_jieyi');
+      // Place 1 patrol in city (50 watch + 53 gate + 49 patrol = 152 exact defenders!)
+      const p1 = a90.actors.find((a) => a.id === 'ai_jieyi_patrol');
+      const p2 = a90.actors.find((a) => a.id === 'ai_jieyi_patrol_s2');
+      p1.provId = jieyi90.anchor_id; p1.path = [];
+      a90._removeActor(p2.id);
+      const atk90 = {
+        id: 'atk_90_elite', name: '90人精锐攻城军', faction: 'player', role: 'player_army',
+        sourceSettlementId: 'player_main', unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+        provId: jieyi90.anchor_id, hp: 90, maxHp: 90, archerCount: 22, morale: 105, maxMorale: 105, facing: 1, path: [], stepProgress: 0,
+      };
+      a90.actors.push(atk90);
+      a90._beginVillageSiege(atk90, jieyi90);
+      const cb90 = a90.combats[0];
+      const defStart = cb90.enemy.hp;
+      let days = 0;
+      let usedAssault = false;
+      for (let d = 1; d <= 40; d++) {
+        if (!a90.combats.includes(cb90)) break;
+        if (!usedAssault && d === 2 && a90.getAllOutAssaultStatus(cb90, 'player').ok) {
+          a90.issueCombatCommand('cmd_all_out', cb90.id);
+          usedAssault = true;
+        }
+        a90._tickSingleCombatDay(cb90);
+        days = d;
+      }
+      const outcome = cb90.enemy.hp <= 0 || cb90.enemy.morale <= 0 ? (cb90.player.hp <= 0 || cb90.player.morale <= 0 ? 'mutual_wipe' : 'attacker_win') : 'defender_held';
+      return {
+        reduction, defStart, days, outcome,
+        defRemainHp: cb90.enemy.hp, defRemainMor: Math.round(cb90.enemy.morale),
+        atkRemainHp: cb90.player.hp, atkKIA: cb90.totalPlayerKIA, defKIA: cb90.totalEnemyKIA,
+      };
+    }
+
+    // 7c. Jieyi vs Quwo A/B comparison (580-man siege, 0% vs 20%)
+    function runQuwoAB(reduction) {
+      const { sim: sq, actors: aq } = createWorld(145065);
+      aq.siegeMoraleResilienceReduction = reduction;
+      const quwoQ = sq.settlementById.get('town_quwo');
+      for (const a of aq.actors) {
+        if (a.sourceSettlementId === 'town_quwo' && a.role === 'patrol') { a.provId = quwoQ.anchor_id; a.path = []; }
+      }
+      const atkQ = {
+        id: 'jieyi_580_ab', name: '解邑580主力', faction: 'player', role: 'player_army',
+        sourceSettlementId: 'player_main', unitKey: 'unit_inf_bronze', spriteType: 'unit_inf_bronze',
+        provId: quwoQ.anchor_id, hp: 580, maxHp: 580, archerCount: 110, morale: 95, maxMorale: 95, facing: 1, path: [], stepProgress: 0,
+      };
+      aq.actors.push(atkQ);
+      aq._beginVillageSiege(atkQ, quwoQ);
+      const cbQ = aq.combats[0];
+      let days = 0;
+      for (let d = 1; d <= 40; d++) {
+        if (!aq.combats.includes(cbQ)) break;
+        aq._tickSingleCombatDay(cbQ);
+        days = d;
+      }
+      const outcome = cbQ.enemy.hp <= 0 || cbQ.enemy.morale <= 0 ? 'attacker_win' : 'defender_held';
+      return {
+        reduction, days, outcome,
+        defRemainHp: cbQ.enemy.hp, defRemainMor: Math.round(cbQ.enemy.morale),
+        atkKIA: cbQ.totalPlayerKIA, defKIA: cbQ.totalEnemyKIA,
+      };
+    }
+
+    const ab90_0 = run90vs152(0);
+    const ab90_20 = run90vs152(0.20);
+    const abQ_0 = runQuwoAB(0);
+    const abQ_20 = runQuwoAB(0.20);
+    console.log('[BENCHMARK] 守城抗溃 A/B 对照（0% vs 20% 战损士气减免）：');
+    console.log(`  • 90 vs ${ab90_0.defStart} (0%):  结局=${ab90_0.outcome} | ${ab90_0.days}日 | 守余=${ab90_0.defRemainHp}人(士气${ab90_0.defRemainMor}) | 攻损=${ab90_0.atkKIA}/守损=${ab90_0.defKIA}`);
+    console.log(`  • 90 vs ${ab90_20.defStart} (20%): 结局=${ab90_20.outcome} | ${ab90_20.days}日 | 守余=${ab90_20.defRemainHp}人(士气${ab90_20.defRemainMor}) | 攻损=${ab90_20.atkKIA}/守损=${ab90_20.defKIA}`);
+    console.log(`  • 580 攻曲沃 (0%):  结局=${abQ_0.outcome} | ${abQ_0.days}日 | 守余=${abQ_0.defRemainHp}人(士气${abQ_0.defRemainMor}) | 攻损=${abQ_0.atkKIA}/守损=${abQ_0.defKIA}`);
+    console.log(`  • 580 攻曲沃 (20%): 结局=${abQ_20.outcome} | ${abQ_20.days}日 | 守余=${abQ_20.defRemainHp}人(士气${abQ_20.defRemainMor}) | 攻损=${abQ_20.atkKIA}/守损=${abQ_20.defKIA}`);
+    assert.ok(ab90_20.defRemainMor >= ab90_0.defRemainMor, '20% siege resilience must retain >= morale on intact 152 defender');
+    assert.ok(abQ_20.defRemainMor >= abQ_0.defRemainMor, '20% siege resilience must retain >= morale on intact Quwo defender');
+    console.log('[PASS] 7. Siege morale resilience (-20% casualty morale loss) rules, 90 vs 152 & Quwo A/B benchmarks verified');
   }
 
   console.log('\nALL ALL-OUT ASSAULT REWORK VERIFICATION CHECKS PASSED!');

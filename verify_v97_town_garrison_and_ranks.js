@@ -146,8 +146,9 @@ function createWorld() {
   huoPat.provId = farHuo;
   assert.equal(actors._getSiegeGarrisonSpec(huo).expectedHp, 50, 'NPC town drops to 50 when patrol > 3 tiles out');
 
-  // 归防后发起围攻：城卒(50) + 在防巡防实兵一起进 cb.enemyUnits，破城后巡防进入45日重建冷却
+  // 归防后发起围攻（普通征召处于冷却，单独校验城卒50+巡卫入阵及破城45日重建冷却）
   huoPat.provId = huo.anchor_id;
+  sim.recordSettlementDraftSuccess(huo.id);
   sim.resources.grain = 5000;
   sim.households.core = 300;
   sim.reconcileHouseholdsAndLabor();

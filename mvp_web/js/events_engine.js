@@ -513,15 +513,108 @@ window.HedongEvents = (() => {
       return this.pendingEvent;
     }
 
+    buildWarInvitationEvent(inv) {
+      if (!inv) return null;
+      const nowDay = this.sim?.totalDays || 1;
+      const remDays = Math.max(0, (inv.deadlineDay || nowDay) - nowDay);
+      const kindLabel = {
+        ally_war: '盟邦参战邀约',
+        nomad_relief: '蛮族战时求援',
+        nomad_punitive_local: '局部联合讨伐邀约',
+        nomad_punitive_feudal: '诸侯级联合讨伐檄文',
+      }[inv.kind] || '参战邀约';
+      const placeLines = [];
+      if (inv.rallyName) placeLines.push(`约定会师地：【${inv.rallyName}】`);
+      if (inv.targetName) placeLines.push(`作战目标：【${inv.targetName}】`);
+      const desc = [
+        `【邀请方】${inv.inviterName}（${kindLabel}）`,
+        `【战因】${inv.reason}`,
+        placeLines.length ? `【地点】${placeLines.join(' · ')}` : '',
+        `【回复期限】第 ${inv.deadlineDay} 日前（剩余 ${remDays} 日；逾期未复视作放弃，绝不默认接受）`,
+        `【接受后果】${inv.acceptConsequenceText}`,
+      ].filter(Boolean).join('\n');
+      return {
+        id: `WAR_INV_${inv.id}`,
+        category: 'diplomacy',
+        title: inv.title,
+        desc,
+        isWarInvitation: true,
+        inviteId: inv.id,
+        choices: [
+          {
+            label: '接受邀约（自主调兵参战）',
+            desc: '登记加入本次战役与限时联防、共享目标与会师情报；绝不自动征兵、派兵或扣粮。实际参战记功，全程未出兵仅轻扣邀请方关系。',
+            effects: {},
+            warInviteAction: 'accept',
+          },
+          {
+            label: '婉言拒绝',
+            desc: '谢绝本次参战邀约，不加入该场战事（若是正式同盟仅轻扣关系），NPC 联军按其余成员实力照常推进。',
+            effects: {},
+            warInviteAction: 'refuse',
+          },
+          {
+            label: '稍后处理（暂存待办）',
+            desc: '暂不表态、不视为拒绝；在回复期限前可随时从左上待办栏或「礼政 · 外交总览」重新打开决断。',
+            effects: {},
+            warInviteAction: 'defer',
+          },
+        ],
+      };
+    }
+
+    presentNextPlayerWarInvitation() {
+      if (this.sim?.spectatorMode) return null;
+      if (
+        this.pendingEvent
+        || this.sim?.pendingFloodWarning
+        || this.actorsMgr?.pendingThreat
+        || this.actorsMgr?.pendingProtectorEvent
+        || this.actorsMgr?.pendingConquest
+        || this.actorsMgr?.pendingMajorVictory
+        || this.actorsMgr?.combatDrawerOpen
+      ) {
+        return null;
+      }
+      const inv = this.sim?.getNextAutoPopupPlayerWarInvitation?.();
+      if (!inv) return null;
+      return this.openPlayerWarInvitation(inv.id, { fromAutoPopup: true });
+    }
+
+    openPlayerWarInvitation(inviteId, opts = {}) {
+      if (!inviteId || this.sim?.spectatorMode) return null;
+      const inv = (this.sim?.playerWarInvitations || []).find((x) => x && x.id === inviteId);
+      const nowDay = this.sim?.totalDays || 1;
+      if (!inv || inv.status !== 'pending' || nowDay > (inv.deadlineDay || 0)) return null;
+      if (this.pendingEvent && !opts.replaceCurrent) return null;
+      inv.popupShown = true;
+      inv.deferred = false;
+      const ev = this.buildWarInvitationEvent(inv);
+      const targetS = inv.inviterSeatId ? (this.sim.settlementById.get(inv.inviterSeatId) || null) : null;
+      this.pendingEvent = {
+        event: ev,
+        targetSettlement: targetS,
+        targetId: targetS?.id || inv.inviterSeatId || null,
+        isWarInvitation: true,
+        inviteId: inv.id,
+      };
+      this.sim.speed = 0;
+      this.audio?.play('alarm');
+      return this.pendingEvent;
+    }
+
     popNextQueuedEvent() {
       if (
         this.pendingEvent
         || this.actorsMgr.pendingThreat
         || this.actorsMgr.pendingProtectorEvent
         || this.actorsMgr.pendingConquest
-        || this.actorsMgr.combat
-        || this.eventQueue.length === 0
       ) {
+        return null;
+      }
+      const warInv = this.presentNextPlayerWarInvitation();
+      if (warInv) return warInv;
+      if (this.actorsMgr.combat || this.eventQueue.length === 0) {
         return null;
       }
       while (this.eventQueue.length > 0) {
@@ -1339,8 +1432,12 @@ window.HedongEvents = (() => {
       if (relief?.status === 'marching' && this.sim.totalDays > relief.deadline) this._finishZhouRelief(relief.actorId, false);
       this.stepChronologicalEvents();
       if (this.sim.spectatorMode) return null;
-      if (this.pendingEvent || this.actorsMgr.pendingThreat || this.actorsMgr.pendingProtectorEvent || this.actorsMgr.pendingConquest
-        || (this.actorsMgr.combats || []).some((combat) => !combat.historicalWarId)) {
+      if (this.pendingEvent || this.actorsMgr.pendingThreat || this.actorsMgr.pendingProtectorEvent || this.actorsMgr.pendingConquest) {
+        return null;
+      }
+      const warInv = this.presentNextPlayerWarInvitation();
+      if (warInv) return warInv;
+      if ((this.actorsMgr.combats || []).some((combat) => !combat.historicalWarId)) {
         return null;
       }
       if (this.eventQueue.length > 0) {
@@ -1526,6 +1623,26 @@ window.HedongEvents = (() => {
       if (!pEv) return { ok: false };
       const ev = pEv.event;
       const targetS = pEv.targetSettlement || (pEv.targetId ? this.sim.settlementById.get(pEv.targetId) : null);
+
+      if (pEv.isWarInvitation || ev?.isWarInvitation) {
+        const inviteId = pEv.inviteId || ev.inviteId;
+        const choice = typeof idx === 'number' ? ev.choices?.[idx] : null;
+        const action = idx === 'defer' ? 'defer' : (choice?.warInviteAction || (idx === 0 ? 'accept' : idx === 1 ? 'refuse' : 'defer'));
+        let res = { ok: true };
+        if (action === 'accept') {
+          res = this.sim.respondPlayerWarInvitation?.(inviteId, true) || { ok: false };
+          this.audio?.play('policy');
+        } else if (action === 'refuse') {
+          res = this.sim.respondPlayerWarInvitation?.(inviteId, false) || { ok: false };
+          this.audio?.play('click');
+        } else {
+          res = this.sim.deferPlayerWarInvitation?.(inviteId) || { ok: true };
+          this.audio?.play('click');
+        }
+        this.pendingEvent = null;
+        this.popNextQueuedEvent();
+        return res;
+      }
 
       if (idx === -1 || idx === 'fallback') {
         if (this.hasAnyValidChoice(ev)) {
@@ -1865,6 +1982,8 @@ window.HedongEvents = (() => {
           ? {
               eventId: this.pendingEvent.event?.id || null,
               targetId: this.pendingEvent.targetId || this.pendingEvent.targetSettlement?.id || null,
+              isWarInvitation: Boolean(this.pendingEvent.isWarInvitation),
+              inviteId: this.pendingEvent.inviteId || null,
             }
           : null,
         eventQueue: this.eventQueue.map((q) => ({
@@ -1919,7 +2038,23 @@ window.HedongEvents = (() => {
       this.historyLog = [...(saved.historyLog || [])];
       this.pendingEvent = null;
       this.eventQueue = [];
-      if (saved.pendingEvent && saved.pendingEvent.eventId) {
+      if (saved.pendingEvent && saved.pendingEvent.isWarInvitation && saved.pendingEvent.inviteId) {
+        const inv = (this.sim?.playerWarInvitations || []).find((x) => x && x.id === saved.pendingEvent.inviteId);
+        const nowDay = this.sim?.totalDays || 1;
+        if (inv && inv.status === 'pending' && !inv.deferred && nowDay <= (inv.deadlineDay || 0)) {
+          const ev = this.buildWarInvitationEvent(inv);
+          const tid = saved.pendingEvent.targetId || inv.inviterSeatId || null;
+          const target = tid ? (this.sim.settlementById.get(tid) || null) : null;
+          this.pendingEvent = {
+            event: ev,
+            targetSettlement: target,
+            targetId: target ? target.id : tid,
+            isWarInvitation: true,
+            inviteId: inv.id,
+          };
+          this.sim.speed = 0;
+        }
+      } else if (saved.pendingEvent && saved.pendingEvent.eventId) {
         const ev = this._findEventById(saved.pendingEvent.eventId);
         if (ev) {
           const tid = saved.pendingEvent.targetId || null;

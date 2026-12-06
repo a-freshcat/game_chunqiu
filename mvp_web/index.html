@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.5.2 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.5.4 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -34,7 +34,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.5.2 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.5.4 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -68,6 +68,7 @@
         <button class="title-quick-btn" id="skip-to-sandbox" type="button">直入沙盘</button>
         <button class="title-quick-btn" id="enter-sandbox-companion" type="button">AI 陪玩</button>
         <button class="title-quick-btn" id="enter-spectator" type="button">AI 观战 · 全图推演</button>
+        <a class="title-quick-btn" href="spectator-worker.html">后台观战 · 实验</a>
         <button class="title-quick-btn" id="enter-companion" type="button">临晋之盟 · 固定剧本</button>
         <button class="title-quick-btn" id="enter-ai-test" type="button">AI 测试 · 固定剧本</button>
       </div>
@@ -436,6 +437,14 @@
               <button class="banner-compact-btn" id="btn-banner-compact" type="button" aria-expanded="true" title="缩略/展开聚落横幅">▾</button>
             </div>
             <span id="banner-desc">左键拖拽，或将鼠标移至地图边缘滚屏 · WASD/方向键平移 · 滚轮缩放 · [F1] 快捷键</span>
+          </div>
+
+          <div class="forecast-dock" id="war-invite-todo-dock" hidden>
+            <button class="forecast-toggle warn" id="btn-war-invite-todo" type="button" aria-expanded="false">
+              <span class="fc-badge" id="war-invite-todo-badge">待决</span>
+              <span class="fc-headline" id="war-invite-todo-headline">友邦参战邀约</span>
+              <span class="fc-caret" id="war-invite-todo-caret">打开决断 ▸</span>
+            </button>
           </div>
 
           <div class="forecast-dock" id="forecast-dock">
@@ -1695,7 +1704,7 @@
         </div>
       </div>
       <div class="combat-cmds" id="combat-command-controls">
-        <button class="cmd-btn" data-stance="hold" type="button"><b>扼守险隘</b><small>伤亡-40% 消耗拖延</small></button>
+        <button class="cmd-btn" id="btn-combat-hold" data-stance="hold" type="button"><b>扼守险隘</b><small id="combat-hold-hint">攻-20% 伤-40% · 深林/山地/守桥</small></button>
         <button class="cmd-btn active" data-stance="steady" type="button"><b>稳阵交锋</b><small>攻守均衡 待援添油</small></button>
         <button class="cmd-btn" id="btn-combat-assault" data-cmd="cmd_all_out" type="button"><b>全军突击</b><small id="combat-assault-hint">单场1次 · 1回合短令</small></button>
         <button class="cmd-btn retreat" id="btn-combat-retreat" data-cmd="cmd_disengage" type="button"><b>断尾撤退</b><small id="combat-retreat-hint">前3日锁死</small></button>
@@ -1741,7 +1750,10 @@
           <p class="kicker" id="dyn-ev-kicker">春秋纪事 · 动态抉择 · 时间已暂停</p>
           <h3 id="dyn-ev-title">事件标题</h3>
         </div>
-        <span class="pause-pill" id="dyn-ev-id">EVT_01</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="pause-pill" id="dyn-ev-id">EVT_01</span>
+          <button class="tool-pill" id="dyn-ev-defer-btn" type="button" hidden title="稍后处理（暂存待办，不视为拒绝）">稍后处理 ✕</button>
+        </div>
       </div>
       <p class="event-body" id="dyn-ev-desc"></p>
       <div class="event-choices" id="dyn-ev-choices"></div>

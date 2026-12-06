@@ -592,7 +592,14 @@ window.HedongSim = (() => {
       this.npcAlliances = {};
       this.polityRelations = {};
       this.polityAlliances = {};
+      this.tempNomadPacts = {};
       this.polityTruces = {};
+      this.nomadRaidIncidentLog = {};
+      this.nomadCoalitions = [];
+      this.nomadCoalitionSeq = 0;
+      this.nomadCoalitionCollapseKeys = {};
+      this.playerWarInvitations = [];
+      this.playerWarInviteSeq = 0;
       this.aiExpansionConfig = { postWarCooldownSeasons: 4, repelledTargetExtraSeasons: 6 };
       this.aiExpansionState = this._createDefaultAiExpansionState();
       this.companionSeat = null;
@@ -4049,7 +4056,14 @@ window.HedongSim = (() => {
       this._initNpcTechsAndRelations();
       this._initDefaultPolityRelations();
       this.polityAlliances = {};
+      this.tempNomadPacts = {};
       this.polityTruces = {};
+      this.nomadRaidIncidentLog = {};
+      this.nomadCoalitions = [];
+      this.nomadCoalitionSeq = 0;
+      this.nomadCoalitionCollapseKeys = {};
+      this.playerWarInvitations = [];
+      this.playerWarInviteSeq = 0;
       this.playerHorseStock = 0;
       this.playerGrainBatches = [{ amount: Math.max(0, Number(this.resources?.grain) || 0), ageSeasons: 0 }];
       this.grainShipments = [];
@@ -4529,6 +4543,7 @@ window.HedongSim = (() => {
     }
 
     _rebuildWaterDistanceAndFreshLakes() {
+      this._localStaticRings?.clear();
       // 1. 识别解池盐湖及盐碱地（绝不作为淡水灌溉源）
       const saltTiles = new Set();
       for (const p of this.provById.values()) {
@@ -5857,6 +5872,62 @@ window.HedongSim = (() => {
       return { dissolved: true, sourceId: s.id, sourceName: oldName, anchorId, households: remHh };
     }
 
+    // 原始历史名邑/主城（如解邑、曲沃）与玩家主邑在重掠瓦解时不得悄悄删史实地点：改用政权停摆/失陷废墟结算并释放附庸庇护，完全兼容存读档
+    triggerMajorCityPolityCollapse(settlementId, reason = 'nomad_raid') {
+      const s = this.settlementById.get(settlementId);
+      if (!s || s.is_reserved_slot) return { collapsed: false };
+      const isMain = s.id === this.playerSettlementId;
+      const isOrigMajor = this.isOriginalMajorCapital(s) || this.isOriginalMajorTown(s);
+      if (!isMain && !isOrigMajor) return { collapsed: false };
+
+      this._releaseIndirectVassals(s);
+      for (const other of this.settlements || []) {
+        if (!other || other.is_reserved_slot || other.id === s.id) continue;
+        if (other.protectorId === s.id) {
+          other.protectorId = null;
+          if (other.subType === 'nominal') other.subType = 'neutral';
+        }
+        if (other.suzerainSettlementId === s.id) {
+          other.suzerainSettlementId = null;
+          other.suzerainEntityUid = null;
+        }
+      }
+
+      if (isMain) {
+        this.stability = 0;
+        s.crisisState = 'famine';
+        s.polityCollapsed = true;
+        s.polityCollapsedDay = this.totalDays || 1;
+        this.pushEvent(`【主邑倾颓·政序崩坏！】${s.name}经连番破城重掠，粮尽稳溃、附庸散离，宗社濒临倾覆！`);
+        return { collapsed: true, mode: 'player_main_crisis', sourceId: s.id, households: this.totalHouseholds(), dispersed: 0 };
+      }
+
+      const curHh = Math.max(0, Math.round(Number(s.households) || 0));
+      const ruinStub = Math.min(curHh, 5);
+      const dispersed = Math.max(0, curHh - ruinStub);
+      if (dispersed > 0) {
+        this._deductBranchPopHh(s, dispersed);
+        this.pendingNpcRefugeeSpawns = this.pendingNpcRefugeeSpawns || [];
+        this.pendingNpcRefugeeSpawns.push({
+          sourceId: s.id,
+          sourceName: s.name,
+          anchorId: s.anchor_id,
+          households: dispersed,
+          reason: reason || 'polity_collapsed',
+          collapsed: true,
+        });
+      }
+      s.polityCollapsed = true;
+      s.polityCollapsedDay = this.totalDays || 1;
+      s.crisisState = 'polity_collapsed';
+      s.stability = Math.min(this.getNpcStability(s), 10);
+      s.tier = Math.max(1, Math.min(s.tier || 5, 2));
+      s.gateGarrisonHp = 0;
+      this.dirtyTerritory = true;
+      this.pushEvent(`【名邑倾覆·政权停摆！】${s.name}经连番重掠、粮尽稳溃，属邑与庇护尽散、政序停摆（保留史实故址），仅余 ${s.households} 户守墟，${dispersed} 户化为流民！`);
+      return { collapsed: true, mode: 'major_polity_collapsed', sourceId: s.id, households: s.households, dispersed };
+    }
+
     rawSerfGuardNeed() {
       const ratio = Number(this.keyIndex.serf_guard_ratio_home['基准数值']) || 5;
       return Math.ceil((this.households?.serf || 0) / ratio);
@@ -6965,6 +7036,23 @@ window.HedongSim = (() => {
       return dist;
     }
 
+    // Read-only rings for local scoring. Unlike routefinding, bfsGraphDist
+    // depends only on static passability/edge type, not floods or built bridges.
+    _getLocalStaticRing(tileId, allowRiver, depth) {
+      const cache = (this._localStaticRings ||= new Map());
+      const key = `${tileId}:${allowRiver ? 1 : 0}:${depth}`;
+      if (cache.has(key)) {
+        const hit = cache.get(key);
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
+      const ring = this.bfsGraphDist([tileId], allowRiver, depth);
+      if (cache.size >= 3072) cache.delete(cache.keys().next().value);
+      cache.set(key, ring);
+      return ring;
+    }
+
     validateFoundingTile(tileId, requireWater = true) {
       return this.previewSettlementFounding(tileId, requireWater);
     }
@@ -6988,7 +7076,7 @@ window.HedongSim = (() => {
       if (occSettle && !occSettle.is_reserved_slot) return { ok: false, gap: 0, waterTier: 3, reason: '此地已有聚落归属，不可重占。' };
 
       const actual = (index || this._getTerritoryIndex()).actual;
-      const dMap = this.bfsGraphDist([tileId], true, 4);
+      const dMap = this._getLocalStaticRing(tileId, true, 4);
       let minEdgeDist = 99;
       for (const [id, distance] of dMap) {
         if (actual.has(id) && actual.get(id) !== reservationId) minEdgeDist = Math.min(minEdgeDist, distance);
@@ -14666,6 +14754,359 @@ window.HedongSim = (() => {
       return true;
     }
 
+    hasTempNomadPact(a, b, tribeUid = null) {
+      const k = this._polityPairKey(a, b);
+      if (!k) return false;
+      const pact = this.tempNomadPacts?.[k];
+      if (!pact || (pact.untilDay || 0) <= (this.totalDays || 0)) return false;
+      if (tribeUid && pact.tribeUid && pact.tribeUid !== tribeUid) return false;
+      return true;
+    }
+
+    formTempNomadPact(a, b, opts = {}) {
+      const k = this._polityPairKey(a, b);
+      if (!k || a === 'neutral' || b === 'neutral' || a === 'bandits' || b === 'bandits') return false;
+      this.tempNomadPacts ||= {};
+      const nowDay = this.totalDays || 1;
+      const duration = Math.max(60, Number(opts.durationDays) || 180);
+      const existing = this.tempNomadPacts[k];
+      const alreadyActive = Boolean(existing && (existing.untilDay || 0) > nowDay && (!opts.tribeUid || !existing.tribeUid || existing.tribeUid === opts.tribeUid));
+      this.tempNomadPacts[k] = {
+        members: a < b ? [a, b] : [b, a],
+        kind: opts.kind || 'nomad_defense',
+        tribeUid: opts.tribeUid || existing?.tribeUid || null,
+        campId: opts.campId || existing?.campId || null,
+        coalitionId: opts.coalitionId || existing?.coalitionId || null,
+        purpose: opts.purpose || '共御蛮患',
+        formedDay: alreadyActive ? (existing.formedDay || nowDay) : nowDay,
+        untilDay: Math.max(existing?.untilDay || 0, nowDay + duration),
+        temporary: true,
+      };
+      if (!alreadyActive) {
+        this.adjustPolityRelation(a, b, opts.relationBonus ?? 8);
+        const aName = this.warLedger?.name(a) || a;
+        const bName = this.warLedger?.name(b) || b;
+        const tag = opts.kind === 'nomad_punitive' ? '限时讨伐盟约' : '限时联防';
+        if (!opts.silent) {
+          this.pushEvent(`【${tag}】${aName}与${bName}因同受蛮患，订立 ${duration} 日${tag}（${opts.purpose || '共御蛮患'}）。`);
+        }
+      }
+      return true;
+    }
+
+    pruneTempNomadPacts() {
+      if (!this.tempNomadPacts || typeof this.tempNomadPacts !== 'object') return;
+      const nowDay = this.totalDays || 1;
+      for (const [k, pact] of Object.entries(this.tempNomadPacts)) {
+        if (!pact || (pact.untilDay || 0) <= nowDay) delete this.tempNomadPacts[k];
+      }
+    }
+
+    resolveNomadDefenseZone(site) {
+      if (!site || site.is_reserved_slot) return null;
+      const suz = this.getSubjectSuzerain?.(site) || this.getSuzerainSettlement?.(site) || null;
+      let town = null;
+      if (suz && !suz.is_reserved_slot) {
+        town = suz;
+      } else if (site.protectorId) {
+        const prot = this.settlementById.get(site.protectorId);
+        if (prot && !prot.is_reserved_slot) town = prot;
+      } else if (this.isDirectPlayerSubject?.(site) || this.isPlayerNominal?.(site)) {
+        town = this.getPolityCapital?.('player') || null;
+      }
+      if (!town) {
+        const pk = this.getPolityKeyForSettlement(site);
+        if ((site.tier || 1) >= 3) town = site;
+        else if (pk) town = this.getPolityCapital?.(pk) || site;
+        else town = site;
+      }
+      const polity = this.getPolityKeyForSettlement(town) || this.getPolityKeyForSettlement(site) || null;
+      const zoneKey = town?.id || polity || site.id;
+      return {
+        zoneKey,
+        townId: town?.id || site.id,
+        town,
+        polity,
+        isSubordinate: Boolean(town && town.id !== site.id),
+      };
+    }
+
+    recordNomadActualRaid({ zoneKey, townId, polity, tribeUid, campId, eventId, targetId, targetName, isBreachSack = false, windowDays = 270 } = {}) {
+      if (!zoneKey || !tribeUid || !eventId) return { count: 0, incidents: [], triggeredSecondRaid: false, duplicate: false };
+      const nowDay = this.totalDays || 1;
+      this.nomadRaidIncidentLog ||= {};
+      const byZone = this.nomadRaidIncidentLog[zoneKey] ||= {};
+      const prev = Array.isArray(byZone[tribeUid]) ? byZone[tribeUid] : [];
+      const fresh = prev.filter((item) => item && (nowDay - (item.day || 0)) <= windowDays);
+      if (fresh.some((item) => item.eventId === eventId)) {
+        byZone[tribeUid] = fresh;
+        return { count: fresh.length, incidents: fresh, triggeredSecondRaid: false, duplicate: true };
+      }
+      const prevCount = fresh.length;
+      fresh.push({
+        eventId,
+        day: nowDay,
+        townId: townId || zoneKey,
+        polity: polity || null,
+        tribeUid,
+        campId: campId || null,
+        targetId: targetId || null,
+        targetName: targetName || '',
+        isBreachSack: Boolean(isBreachSack),
+      });
+      byZone[tribeUid] = fresh.slice(-12);
+      return {
+        count: byZone[tribeUid].length,
+        incidents: byZone[tribeUid],
+        triggeredSecondRaid: prevCount < 2 && byZone[tribeUid].length >= 2,
+        duplicate: false,
+      };
+    }
+
+    getNomadRecentRaidCount(zoneKey, tribeUid, windowDays = 270) {
+      if (!zoneKey || !tribeUid) return 0;
+      const list = this.nomadRaidIncidentLog?.[zoneKey]?.[tribeUid];
+      if (!Array.isArray(list)) return 0;
+      const nowDay = this.totalDays || 1;
+      return list.filter((item) => item && (nowDay - (item.day || 0)) <= windowDays).length;
+    }
+
+    findLiveCampByTribeUid(tribeUid, fallbackCampId = null) {
+      const camps = this.nomadCamps || [];
+      if (fallbackCampId) {
+        const direct = camps.find((c) => c && c.id === fallbackCampId && !c.cleared);
+        if (direct && (!tribeUid || this.getNomadTribeIdentity(direct).tribeUid === tribeUid)) {
+          return {
+            status: direct.migrating ? 'migrating' : 'active',
+            camp: direct,
+            anchorId: direct.migrating ? (direct.migratingToProvId ?? null) : direct.anchor_id,
+          };
+        }
+      }
+      if (!tribeUid) return { status: 'missing', camp: null, anchorId: null };
+      const matching = camps.filter((c) => c && !c.cleared && this.getNomadTribeIdentity(c).tribeUid === tribeUid);
+      const active = matching.find((c) => !c.migrating && c.anchor_id != null);
+      if (active) return { status: 'active', camp: active, anchorId: active.anchor_id };
+      const migrating = matching.find((c) => c.migrating);
+      if (migrating) return { status: 'migrating', camp: migrating, anchorId: migrating.migratingToProvId ?? null };
+      return { status: 'missing', camp: null, anchorId: null };
+    }
+
+    queuePlayerWarInvitation(spec = {}) {
+      if (!spec || this.spectatorMode) return null;
+      const nowDay = this.totalDays || 1;
+      this.playerWarInvitations ||= [];
+      const dedupKey = spec.dedupKey || `${spec.kind || 'ally_war'}::${spec.warId || spec.coalitionId || spec.expeditionId || 'x'}::${spec.inviterPolity || 'npc'}`;
+      const existing = this.playerWarInvitations.find((inv) => inv && inv.dedupKey === dedupKey);
+      if (existing) return existing;
+      const duration = Math.max(5, Number(spec.replyDays) || 14);
+      const deadlineDay = Number.isFinite(spec.deadlineDay) ? spec.deadlineDay : (nowDay + duration);
+      const invite = {
+        id: `pinv_${++this.playerWarInviteSeq}`,
+        dedupKey,
+        kind: spec.kind || 'ally_war',
+        warId: spec.warId || null,
+        coalitionId: spec.coalitionId || null,
+        expeditionId: spec.expeditionId || null,
+        tribeUid: spec.tribeUid || null,
+        inviterPolity: spec.inviterPolity || null,
+        inviterSeatId: spec.inviterSeatId || null,
+        inviterName: spec.inviterName || this.warLedger?.name(spec.inviterPolity) || '友邦',
+        title: spec.title || '友邦参战邀约',
+        reason: spec.reason || '友邦遇警，遣使邀我方共御强敌。',
+        targetName: spec.targetName || '',
+        targetProvId: spec.targetProvId ?? null,
+        rallyName: spec.rallyName || '',
+        rallyProvId: spec.rallyProvId ?? null,
+        createdDay: nowDay,
+        deadlineDay,
+        status: 'pending',
+        deferred: false,
+        popupShown: false,
+        participated: false,
+        settled: false,
+        acceptConsequenceText: spec.acceptConsequenceText
+          || '接受后仅登记加入本次限时战役与联防盟约、共享目标/会师情报，由您自主决定派哪支军团与何时出兵（绝不自动征兵、调兵或扣粮）；实际参战记功，若至结案全程未派兵仅轻扣邀请方关系。',
+      };
+      this.playerWarInvitations.unshift(invite);
+      if (this.playerWarInvitations.length > 40) this.playerWarInvitations.length = 40;
+      const placeTxt = invite.rallyName ? `（约定会师：${invite.rallyName}）` : (invite.targetName ? `（目标：${invite.targetName}）` : '');
+      this.pushEvent(`【参战邀约】${invite.inviterName}遣使致书：${invite.title}${placeTxt}，请于第 ${invite.deadlineDay} 日前决断（可接受、拒绝或暂存待办）。`);
+      return invite;
+    }
+
+    getPendingPlayerWarInvitations() {
+      const nowDay = this.totalDays || 1;
+      return (this.playerWarInvitations || []).filter((inv) => (
+        inv && inv.status === 'pending' && nowDay <= (inv.deadlineDay || 0)
+      ));
+    }
+
+    getNextAutoPopupPlayerWarInvitation() {
+      const nowDay = this.totalDays || 1;
+      return (this.playerWarInvitations || []).find((inv) => (
+        inv && inv.status === 'pending' && !inv.popupShown && !inv.deferred && nowDay <= (inv.deadlineDay || 0)
+      )) || null;
+    }
+
+    deferPlayerWarInvitation(inviteId) {
+      const inv = (this.playerWarInvitations || []).find((x) => x && x.id === inviteId);
+      if (!inv || inv.status !== 'pending') return { ok: false };
+      inv.deferred = true;
+      inv.popupShown = true;
+      return { ok: true, invite: inv };
+    }
+
+    respondPlayerWarInvitation(inviteId, accept) {
+      const inv = (this.playerWarInvitations || []).find((x) => x && x.id === inviteId);
+      if (!inv) return { ok: false, msg: '未找到该参战邀约。' };
+      const nowDay = this.totalDays || 1;
+      if (inv.status !== 'pending') return { ok: false, msg: '该邀约已处置完毕。', invite: inv };
+      if (nowDay > (inv.deadlineDay || 0)) {
+        inv.status = 'expired';
+        inv.deferred = false;
+        inv.popupShown = true;
+        return { ok: false, msg: '该邀约已过回复期限。', invite: inv };
+      }
+      inv.status = accept ? 'accepted' : 'refused';
+      inv.respondedDay = nowDay;
+      inv.deferred = false;
+      inv.popupShown = true;
+
+      // 绝不代玩家征兵、自动派兵或扣资源！接受仅登记参战身份、限时盟约与战报记名
+      if (accept) {
+        if (inv.inviterPolity && ['nomad_relief', 'nomad_punitive_local', 'nomad_punitive_feudal'].includes(inv.kind)) {
+          this.formTempNomadPact('player', inv.inviterPolity, {
+            kind: inv.kind === 'nomad_relief' ? 'nomad_defense' : 'nomad_punitive',
+            tribeUid: inv.tribeUid || null,
+            coalitionId: inv.coalitionId || null,
+            durationDays: inv.kind === 'nomad_relief' ? 180 : 240,
+            purpose: inv.title,
+            silent: true,
+          });
+        }
+        if (inv.inviterPolity) this.adjustPolityRelation('player', inv.inviterPolity, 6);
+      } else if (inv.inviterPolity && this.arePolitiesAllied('player', inv.inviterPolity)) {
+        this.adjustPolityRelation('player', inv.inviterPolity, -5);
+      }
+
+      if (inv.warId && this.warLedger) {
+        const war = this.warLedger.find(inv.warId);
+        if (war) {
+          war.allianceInvites ||= [];
+          const entry = war.allianceInvites.find((e) => e && (e.playerInviteId === inv.id || e.ally === 'player'));
+          if (entry) {
+            entry.status = accept ? 'accepted' : 'refused';
+            entry.respondedDay = nowDay;
+            entry.reason = accept ? '玩家应约入战（由玩家自主调兵赴约，不代派兵扣粮）。' : '玩家婉拒此次参战邀约。';
+          }
+          if (accept) {
+            war.participants ||= {};
+            war.participants.player ||= { losses: 0, inflicted: 0, grain: 0, wealth: 0, salt: 0, objectives: 0 };
+          }
+          war.talks ||= [];
+          war.talks.push({
+            day: nowDay,
+            reason: accept
+              ? `${this.getPlayerStateName() || '我方宗社'}应【${inv.inviterName}】之邀登记入战，自主择机派兵。`
+              : `${this.getPlayerStateName() || '我方宗社'}婉拒【${inv.inviterName}】参战邀约。`,
+          });
+        }
+      }
+
+      if (inv.coalitionId) {
+        const col = (this.nomadCoalitions || []).find((c) => c && c.id === inv.coalitionId);
+        if (col) {
+          const ci = (col.invites || []).find((e) => e && (e.playerInviteId === inv.id || e.polity === 'player'));
+          if (ci) {
+            ci.status = accept ? 'accepted' : 'refused';
+            ci.respondedDay = nowDay;
+            ci.reason = accept ? '玩家应约加入联军（自主调兵）。' : '玩家婉拒联军邀约。';
+          }
+          if (accept && !col.members.includes('player')) col.members.push('player');
+        }
+      }
+
+      this.pushEvent(
+        accept
+          ? `【应约入战】已接受【${inv.inviterName}】「${inv.title}」邀约（未自动征兵或扣粮），请自行择机调兵驰援/讨伐！`
+          : `【婉拒邀约】已婉拒【${inv.inviterName}】「${inv.title}」参战邀约。`
+      );
+      return { ok: true, accepted: Boolean(accept), invite: inv };
+    }
+
+    markPlayerWarInvitationParticipated({ warId = null, coalitionId = null, expeditionId = null } = {}) {
+      for (const inv of this.playerWarInvitations || []) {
+        if (!inv || inv.status !== 'accepted' || inv.participated) continue;
+        const match = (warId && inv.warId === warId)
+          || (coalitionId && inv.coalitionId === coalitionId)
+          || (expeditionId && inv.expeditionId === expeditionId);
+        if (!match) continue;
+        inv.participated = true;
+        inv.participatedDay = this.totalDays || 1;
+        if (inv.warId && this.warLedger) {
+          const war = this.warLedger.find(inv.warId);
+          const entry = war?.allianceInvites?.find((e) => e && (e.playerInviteId === inv.id || e.ally === 'player'));
+          if (entry) {
+            entry.arrivedDay ??= this.totalDays || 1;
+            entry.engagedDay ??= this.totalDays || 1;
+          }
+        }
+      }
+    }
+
+    settlePlayerWarInvitationOutcome({ warId = null, coalitionId = null, expeditionId = null, victory = false } = {}) {
+      for (const inv of this.playerWarInvitations || []) {
+        if (!inv || inv.settled) continue;
+        const match = (warId && inv.warId === warId)
+          || (coalitionId && inv.coalitionId === coalitionId)
+          || (expeditionId && inv.expeditionId === expeditionId);
+        if (!match) continue;
+        inv.settled = true;
+        if (inv.status === 'pending') {
+          inv.status = 'expired';
+          inv.deferred = false;
+          continue;
+        }
+        if (inv.status !== 'accepted') continue;
+        if (inv.participated) {
+          if (inv.inviterPolity) this.adjustPolityRelation('player', inv.inviterPolity, victory ? 12 : 6);
+          this.prestige = Math.min(999, (this.prestige || 0) + (victory ? 8 : 4));
+          this.pushEvent(`【履约记功】我方实际出兵参与【${inv.inviterName}】「${inv.title}」，获礼敬关系与威望嘉奖！`);
+        } else {
+          if (inv.inviterPolity) this.adjustPolityRelation('player', inv.inviterPolity, -8);
+          this.pushEvent(`【爽约失信】已应【${inv.inviterName}】「${inv.title}」之约却全程未派兵赴阵，与对方关系微降。`);
+        }
+      }
+    }
+
+    expirePlayerWarInvitations() {
+      const nowDay = this.totalDays || 1;
+      for (const inv of this.playerWarInvitations || []) {
+        if (!inv || inv.status !== 'pending') continue;
+        if (nowDay <= (inv.deadlineDay || 0)) continue;
+        inv.status = 'expired';
+        inv.deferred = false;
+        inv.popupShown = true;
+        if (inv.warId && this.warLedger) {
+          const war = this.warLedger.find(inv.warId);
+          const entry = war?.allianceInvites?.find((e) => e && (e.playerInviteId === inv.id || e.ally === 'player'));
+          if (entry && entry.status === 'pending') {
+            entry.status = 'refused';
+            entry.reason = '回复逾期，未及应约。';
+          }
+        }
+        if (inv.coalitionId) {
+          const col = (this.nomadCoalitions || []).find((c) => c && c.id === inv.coalitionId);
+          const ci = col?.invites?.find((e) => e && (e.playerInviteId === inv.id || e.polity === 'player'));
+          if (ci && ci.status === 'pending') {
+            ci.status = 'expired';
+            ci.reason = '回复逾期，未及应约。';
+          }
+        }
+      }
+    }
+
     getPolityTruceDays(a, b) {
       const k = this._polityPairKey(a, b);
       if (!k) return 0;
@@ -15617,6 +16058,8 @@ window.HedongSim = (() => {
 
     stepDailyTimers() {
       this.stepGrainShipmentsDay();
+      this.pruneTempNomadPacts();
+      this.expirePlayerWarInvitations();
       for (const [id, until] of Object.entries(this.marriagePacts)) {
         if (until > this.totalDays) continue;
         delete this.marriagePacts[id];
@@ -16017,7 +16460,10 @@ window.HedongSim = (() => {
       }
       this.pendingNpcRefugeeSpawns.push({
         provisions, nomadRegion: this.getNomadRegion(camp),
-        anchorId: camp.anchor_id, sourceCampId: camp.id, sourceName: camp.name, households, reason,
+        anchorId: camp.anchor_id, sourceCampId: camp.id,
+        tribeUid: camp.tribeUid || camp.id,
+        tribeName: this.getNomadTribeIdentity(camp).tribeName,
+        sourceName: camp.name, households, reason,
       });
       this.pushEvent(`【部落流民】${camp.name}因${reason}有 ${households} 户出走。`);
       return households;
@@ -16045,34 +16491,135 @@ window.HedongSim = (() => {
         && Math.hypot(tile.centroid_200[0] - source.pos_200[0], tile.centroid_200[1] - source.pos_200[1]) <= 14);
     }
 
+    isMigratoryNomadTribe(camp) {
+      if (!camp || typeof camp !== 'object') return false;
+      if (camp.hasFixedFortress || camp.fixedFortress || camp.fixedSeat || camp.branch === 'settled') return false;
+      if (camp.kind === 'settlement' || camp.unitKey === 'unit_inf_bronze') return false;
+      return Boolean(camp.owner === 'di_tribes' || camp.nomadType || this.nomadCamps?.includes(camp));
+    }
+
+    getNomadTribeIdentity(camp) {
+      if (!camp) return { tribeUid: null, tribeName: '' };
+      const tribeUid = camp.tribeUid || camp.id;
+      const tribeName = camp.tribeName || String(camp.name || '').replace(/(余部小帐|小帐|游猎帐|外帐)$/, '') || camp.name || camp.id;
+      return { tribeUid, tribeName };
+    }
+
     canFoundNomadCamp(tile, region = 'north', sourceCampId = null) {
       if (!this.isNomadPasture(tile, region, sourceCampId) || tile.kind === 'tribe' || tile.isFloodedNow) return false;
       const site = this.settlementById.get(tile.settlement_id);
       return (!site || site.is_reserved_slot) && (tile.owner === 'unclaimed' || tile.owner === 'neutral')
-        && !this.nomadCamps.some((camp) => camp.anchor_id === tile.id && !camp.cleared);
+        && !this.nomadCamps.some((camp) => !camp.cleared && !camp.migrating && camp.anchor_id === tile.id);
     }
 
-    foundRefugeeNomadCamp(tile, households, grain, region = 'north', sourceCampId = null) {
+    scoreNomadPastureSite(tile, campOrRegion = 'north', opts = {}) {
+      if (!tile) return null;
+      const isCampObj = Boolean(campOrRegion && typeof campOrRegion === 'object');
+      const region = isCampObj ? this.getNomadRegion(campOrRegion) : (campOrRegion || 'north');
+      const sourceCampId = opts.sourceCampId ?? (isCampObj ? campOrRegion.id : null);
+      if (!opts.skipFoundCheck && !this.canFoundNomadCamp(tile, region, sourceCampId)) return null;
+      const tier = Math.max(1, Math.min(3, Number(opts.tier ?? (isCampObj ? campOrRegion.tier : 1)) || 1));
+      const radius = tier >= 3 ? 4 : (tier === 2 ? 3 : 2);
+      const dMap = this._getLocalStaticRing(tile.id, false, radius);
+      let pastureTiles = 0;
+      for (const tid of dMap.keys()) {
+        const p = this.provById.get(tid);
+        if (!p || !p.passable || p.isFloodedNow || p.kind === 'wasteland' || p.terrain === 'mountain' || p.terrain === 'cliff') continue;
+        const occ = p.settlement_id ? this.settlementById.get(p.settlement_id) : null;
+        if (occ && !occ.is_reserved_slot && occ.owner !== 'di_tribes') continue;
+        pastureTiles += 1;
+      }
+      const blocked = opts.blockedTiles instanceof Set ? opts.blockedTiles : null;
+      let dangerPenalty = 0;
+      if (blocked && blocked.size > 0) {
+        if (blocked.has(tile.id)) return null;
+        for (const tid of (radius === 2 ? dMap : this._getLocalStaticRing(tile.id, false, 2)).keys()) {
+          if (blocked.has(tid)) dangerPenalty += 4;
+        }
+      }
+      const distPenalty = Number.isFinite(opts.distFromOrigin) ? opts.distFromOrigin * 0.35 : 0;
+      const score = pastureTiles * 2.0 - dangerPenalty - distPenalty;
+      return { tile, pastureTiles, score };
+    }
+
+    findBestNomadPastureSite(fromProvId, campOrRegion = 'north', opts = {}) {
+      if (fromProvId == null) return null;
+      const isCampObj = Boolean(campOrRegion && typeof campOrRegion === 'object');
+      const region = isCampObj ? this.getNomadRegion(campOrRegion) : (campOrRegion || 'north');
+      const sourceCampId = opts.sourceCampId ?? (isCampObj ? campOrRegion.id : null);
+      const maxRadius = Math.max(3, Math.min(18, Number(opts.maxRadius) || 12));
+      const minDist = Math.max(0, Number(opts.minDist) || 0);
+      const excludeId = opts.excludeProvId ?? null;
+      const blocked = opts.blockedTiles instanceof Set ? opts.blockedTiles : null;
+      const ring = this.bfsGraphDist([fromProvId], false, maxRadius);
+      let best = null;
+      for (const [tid, dist] of ring.entries()) {
+        if (dist < minDist || tid === excludeId) continue;
+        if (blocked && blocked.has(tid)) continue;
+        const tile = this.provById.get(tid);
+        if (!tile) continue;
+        const scored = this.scoreNomadPastureSite(tile, campOrRegion, {
+          sourceCampId,
+          tier: opts.tier,
+          blockedTiles: blocked,
+          distFromOrigin: dist,
+        });
+        if (!scored) continue;
+        if (!best || scored.score > best.score || (scored.score === best.score && dist < best.dist)) {
+          best = { ...scored, dist };
+        }
+      }
+      return best;
+    }
+
+    foundRefugeeNomadCamp(tile, households, grain, region = 'north', sourceCampId = null, opts = {}) {
       if (households < 5 || !this.canFoundNomadCamp(tile, region, sourceCampId)) return null;
-      const baseId = `camp_refugee_${tile.id}`;
+      const rebuildMeta = opts?.rebuildFromMeta || null;
+      const baseId = rebuildMeta ? `camp_refugee_rebuild_${tile.id}` : `camp_refugee_${tile.id}`;
       let id = baseId;
       for (let serial = 2; this.nomadCamps.some((camp) => camp.id === id); serial++) id = `${baseId}_${serial}`;
+      const campName = rebuildMeta?.tribeName
+        ? `${rebuildMeta.tribeName}余部小帐`
+        : `${tile.name}小帐`;
+      const initialTroops = rebuildMeta ? Math.max(0, Math.round(Number(opts.ridersHp) || 0)) : 0;
       const camp = {
-        id, name: `${tile.name}小帐`, anchor_id: tile.id, pastureName: tile.name, nomadRegion: region,
+        id, name: campName, anchor_id: tile.id, pastureName: tile.name, nomadRegion: region,
         pos_200: [...tile.centroid_200], pos_px: [...tile.centroid_px], orig_pos_200: [...tile.centroid_200],
         tier: 1, nomadType: 'nomad_band', sprite_type: 'nomad_t1_band',
-        households, unsettledHouseholds: households, troops: 0, roam_radius_px: 120,
+        households, unsettledHouseholds: households, troops: initialTroops, roam_radius_px: 120,
         owner: 'di_tribes', initialHostile: true, discoveredByPlayer: this.isExplored(tile.id),
+        ...(rebuildMeta ? {
+          tribeUid: rebuildMeta.tribeUid || sourceCampId || id,
+          tribeName: rebuildMeta.tribeName || campName,
+          rebuiltFromCampId: rebuildMeta.originCampId || sourceCampId || null,
+          branch: rebuildMeta.branch || undefined,
+          suppressedUntilDay: Number(rebuildMeta.suppressedUntilDay) || 0,
+          lastMusterDay: rebuildMeta.lastMusterDay ?? null,
+          nomadPledgeId: rebuildMeta.nomadPledgeId || null,
+          purgeHitCount: Number(rebuildMeta.purgeHitCount) || 0,
+        } : {}),
       };
       const stock = this.ensureNomadStock(camp);
       stock.grain = Math.max(0, Math.round(grain));
-      stock.wealth = 0;
+      stock.wealth = Math.max(0, Math.round(Number(opts?.wealth) || 0));
       this.nomadCamps.push(camp);
       tile.kind = 'tribe';
       tile.owner = 'di_tribes';
       tile.name = camp.name;
       this.dirtyTerritory = true;
-      this.pushEvent(`【流民立帐】${households} 户流民在【${camp.name}】安营。`);
+      // 战败重立小帐继承部落对诸侯的仇恨与关系，但不重置王庭召集、不恢复旧大帐兵额
+      if (rebuildMeta?.originCampId && this.npcNomadThreats) {
+        for (const records of Object.values(this.npcNomadThreats)) {
+          if (records && records[rebuildMeta.originCampId] && !records[camp.id]) {
+            records[camp.id] = { ...records[rebuildMeta.originCampId] };
+          }
+        }
+      }
+      if (!opts?.quietEvent) {
+        this.pushEvent(rebuildMeta
+          ? `【余部重立小帐】【${rebuildMeta.tribeName || camp.name}】${initialTroops} 名散骑护送 ${households} 户余众，于【${tile.name}】重立小帐【${camp.name}】！`
+          : `【流民立帐】${households} 户流民在【${camp.name}】安营。`);
+      }
       return camp;
     }
 
@@ -16134,7 +16681,7 @@ window.HedongSim = (() => {
 
     stepNomadCourt() {
       const court = this.nomadCourt;
-      const holder = this.nomadCamps.find((camp) => camp.id === court.holderId && !camp.cleared && camp.households > 0);
+      const holder = this.nomadCamps.find((camp) => camp.id === court.holderId && !camp.cleared && (camp.households > 0 || camp.migrating));
       if (court.holderId && !holder) {
         court.holderId = null;
         court.challengeUntilDay = 0;
@@ -16200,7 +16747,7 @@ window.HedongSim = (() => {
       for (const nc of this.nomadCamps) {
         busyAnchors.add(nc.anchor_id);
         if ((nc.subjugateCooldownSeasons || 0) > 0) nc.subjugateCooldownSeasons -= 1;
-        if (nc.cleared || (nc.nomadType !== 'nomad_band' && nc.tier !== 1)) continue;
+        if (nc.cleared || nc.migrating || (nc.nomadType !== 'nomad_band' && nc.tier !== 1)) continue;
         nc.migrateCounter = (nc.migrateCounter || 0) + 1;
         if (nc.migrateCounter % 2 !== 0) continue;
 
@@ -17380,7 +17927,14 @@ window.HedongSim = (() => {
         npcAlliances: JSON.parse(JSON.stringify(this.npcAlliances)),
         polityRelations: { ...(this.polityRelations || {}) },
         polityAlliances: JSON.parse(JSON.stringify(this.polityAlliances || {})),
+        tempNomadPacts: JSON.parse(JSON.stringify(this.tempNomadPacts || {})),
         polityTruces: { ...(this.polityTruces || {}) },
+        nomadRaidIncidentLog: JSON.parse(JSON.stringify(this.nomadRaidIncidentLog || {})),
+        nomadCoalitions: JSON.parse(JSON.stringify(this.nomadCoalitions || [])),
+        nomadCoalitionSeq: this.nomadCoalitionSeq || 0,
+        nomadCoalitionCollapseKeys: JSON.parse(JSON.stringify(this.nomadCoalitionCollapseKeys || {})),
+        playerWarInvitations: JSON.parse(JSON.stringify(this.playerWarInvitations || [])),
+        playerWarInviteSeq: this.playerWarInviteSeq || 0,
         aiExpansionState: JSON.parse(JSON.stringify(this.aiExpansionState || this._createDefaultAiExpansionState())),
         playerOffensiveWars: JSON.parse(JSON.stringify(this.playerOffensiveWars)),
         cbFabrications: JSON.parse(JSON.stringify(this.cbFabrications)),
@@ -17453,6 +18007,12 @@ window.HedongSim = (() => {
           moneyRecruitSeason: s.moneyRecruitSeason ?? null,
           lastNpcWarSeason: s.lastNpcWarSeason ?? null,
           nomadRaidCooldownUntilDay: s.nomadRaidCooldownUntilDay || 0,
+          settledBreachCombatIds: Array.isArray(s.settledBreachCombatIds) ? [...s.settledBreachCombatIds.slice(-20)] : undefined,
+          nomadBreachHistory: Array.isArray(s.nomadBreachHistory) ? JSON.parse(JSON.stringify(s.nomadBreachHistory.slice(-20))) : undefined,
+          polityCollapsed: Boolean(s.polityCollapsed),
+          polityCollapsedDay: Number.isFinite(s.polityCollapsedDay) ? s.polityCollapsedDay : null,
+          lastEvacDay: Number.isFinite(s.lastEvacDay) ? s.lastEvacDay : 0,
+          lastEvacInfo: s.lastEvacInfo ? { ...s.lastEvacInfo } : null,
           taxRate: s.taxRate ?? null,
           suzerainEntityUid: s.suzerainEntityUid || null,
           vassalManager: s.vassalManager || 'ext',
@@ -17518,6 +18078,13 @@ window.HedongSim = (() => {
           lastMusterDay: c.lastMusterDay ?? null,
           lastExpeditionTargetId: c.lastExpeditionTargetId || null,
           cleared: Boolean(c.cleared),
+          migrating: Boolean(c.migrating),
+          migratingToProvId: c.migratingToProvId ?? null,
+          lastMigrateDay: c.lastMigrateDay ?? null,
+          purgeHitCount: c.purgeHitCount || 0,
+          tribeUid: c.tribeUid || null,
+          tribeName: c.tribeName || null,
+          rebuiltFromCampId: c.rebuiltFromCampId || null,
           initialHostile: c.initialHostile,
           ...(c.branch === 'quanrong' ? {
             branch: c.branch, cultureLabel: c.cultureLabel, cleared: Boolean(c.cleared),
@@ -17949,9 +18516,26 @@ window.HedongSim = (() => {
       this.polityAlliances = saved.polityAlliances && typeof saved.polityAlliances === 'object'
         ? JSON.parse(JSON.stringify(saved.polityAlliances))
         : {};
+      this.tempNomadPacts = saved.tempNomadPacts && typeof saved.tempNomadPacts === 'object'
+        ? JSON.parse(JSON.stringify(saved.tempNomadPacts))
+        : {};
       this.polityTruces = saved.polityTruces && typeof saved.polityTruces === 'object'
         ? { ...saved.polityTruces }
         : {};
+      this.nomadRaidIncidentLog = saved.nomadRaidIncidentLog && typeof saved.nomadRaidIncidentLog === 'object'
+        ? JSON.parse(JSON.stringify(saved.nomadRaidIncidentLog))
+        : {};
+      this.nomadCoalitions = Array.isArray(saved.nomadCoalitions)
+        ? JSON.parse(JSON.stringify(saved.nomadCoalitions))
+        : [];
+      this.nomadCoalitionSeq = Number(saved.nomadCoalitionSeq) || 0;
+      this.nomadCoalitionCollapseKeys = saved.nomadCoalitionCollapseKeys && typeof saved.nomadCoalitionCollapseKeys === 'object'
+        ? JSON.parse(JSON.stringify(saved.nomadCoalitionCollapseKeys))
+        : {};
+      this.playerWarInvitations = Array.isArray(saved.playerWarInvitations)
+        ? JSON.parse(JSON.stringify(saved.playerWarInvitations))
+        : [];
+      this.playerWarInviteSeq = Number(saved.playerWarInviteSeq) || 0;
       this.aiExpansionState = saved.aiExpansionState && typeof saved.aiExpansionState === 'object'
         ? { ...this._createDefaultAiExpansionState(), ...JSON.parse(JSON.stringify(saved.aiExpansionState)) }
         : this._createDefaultAiExpansionState();
@@ -18149,6 +18733,12 @@ window.HedongSim = (() => {
           moneyRecruitSeason: Number.isInteger(st.moneyRecruitSeason) ? st.moneyRecruitSeason : null,
           lastNpcWarSeason: Number.isInteger(st.lastNpcWarSeason) ? st.lastNpcWarSeason : null,
           nomadRaidCooldownUntilDay: Number(st.nomadRaidCooldownUntilDay) || 0,
+          ...(Array.isArray(st.settledBreachCombatIds) ? { settledBreachCombatIds: [...st.settledBreachCombatIds] } : {}),
+          ...(Array.isArray(st.nomadBreachHistory) ? { nomadBreachHistory: JSON.parse(JSON.stringify(st.nomadBreachHistory)) } : {}),
+          polityCollapsed: Boolean(st.polityCollapsed),
+          polityCollapsedDay: Number.isFinite(st.polityCollapsedDay) ? st.polityCollapsedDay : null,
+          lastEvacDay: Number.isFinite(st.lastEvacDay) ? st.lastEvacDay : 0,
+          lastEvacInfo: st.lastEvacInfo ? { ...st.lastEvacInfo } : null,
           taxRate: Number.isFinite(st.taxRate) ? st.taxRate : null,
           suzerainEntityUid: st.suzerainEntityUid || null,
           formerSuzerainId: st.formerSuzerainId || null,
@@ -18184,11 +18774,13 @@ window.HedongSim = (() => {
             rebuilt.hierarchy = 'capital';
             rebuilt.households = this.rollTierHouseholds(6, { floorMin: 8000, ceilMax: 18500 });
           }
-        } else if (rebuilt.id === 'cap_jieyi' && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && this.isOriginalMajorCapital(rebuilt)) {
+        } else if (rebuilt.id === 'cap_jieyi' && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && this.isOriginalMajorCapital(rebuilt)
+            && !rebuilt.polityCollapsed && !(Array.isArray(rebuilt.nomadBreachHistory) && rebuilt.nomadBreachHistory.length > 0)) {
           if ((rebuilt.households || 0) < 1000) {
             rebuilt.households = this.rollTierHouseholds(5, { floorMin: 1400, ceilMax: 8500 });
           }
-        } else if (rebuilt.id === 'town_quwo' && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && this.isOriginalMajorTown(rebuilt)) {
+        } else if (rebuilt.id === 'town_quwo' && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && this.isOriginalMajorTown(rebuilt)
+            && !rebuilt.polityCollapsed && !(Array.isArray(rebuilt.nomadBreachHistory) && rebuilt.nomadBreachHistory.length > 0)) {
           if (rebuilt.name === '曲沃镇') rebuilt.name = '曲沃邑';
           if (rebuilt.orig_name === '曲沃镇') rebuilt.orig_name = '曲沃邑';
           if ((rebuilt.tier || 1) < 5 || (rebuilt.households || 0) < 1000) {
@@ -18196,7 +18788,8 @@ window.HedongSim = (() => {
             rebuilt.hierarchy = 'city';
             rebuilt.households = this.rollTierHouseholds(5, { floorMin: 1200, ceilMax: 3600 });
           }
-        } else if (['town_geng', 'town_wei', 'town_qin_border'].includes(rebuilt.id) && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && (rebuilt.hierarchy === 'town' || rebuilt.orig_hierarchy === 'town')) {
+        } else if (['town_geng', 'town_wei', 'town_qin_border'].includes(rebuilt.id) && !rebuilt.is_reserved_slot && rebuilt.owner !== 'player' && (rebuilt.hierarchy === 'town' || rebuilt.orig_hierarchy === 'town')
+            && !rebuilt.polityCollapsed && !(Array.isArray(rebuilt.nomadBreachHistory) && rebuilt.nomadBreachHistory.length > 0)) {
           if ((rebuilt.tier || 1) < 4 || (rebuilt.households || 0) < 200) {
             rebuilt.tier = 4;
             rebuilt.hierarchy = 'town';
@@ -18340,7 +18933,7 @@ window.HedongSim = (() => {
           nc.pos_px = [...np.centroid_px];
           nc.orig_pos_200 = [...np.centroid_200];
           nc.orig_pos_px = [...np.centroid_px];
-          if (!nc.cleared) {
+          if (!nc.cleared && !nc.migrating) {
             np.kind = 'tribe';
             np.owner = 'di_tribes';
             np.name = nc.name;
