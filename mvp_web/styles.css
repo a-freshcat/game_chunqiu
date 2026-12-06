@@ -2413,7 +2413,7 @@ dialog.hedong-dialog h3 {
 .spectator-controls[hidden], #btn-spectator-jump[hidden] {
   display: none !important;
 }
-.spectator-controls {
+.spectator-controls { position:relative;
   display: grid;
   gap: 4px;
   margin: 8px 4px;
@@ -2425,6 +2425,8 @@ dialog.hedong-dialog h3 {
   font-size: 12px;
   line-height: 1.35;
 }
+#spectator-siege-approach-panel { position:absolute; left:0; top:100%; min-width:205px; z-index:15; }
+#spectator-siege-approach-panel[hidden] { display:none; }
 .spectator-controls strong {
   color: #f0ca81;
   font-size: 14px;

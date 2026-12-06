@@ -3811,6 +3811,7 @@ window.HedongHUD = (() => {
       const atkChk = s ? actorsMgr.canAttackVillage(s.id) : { targetAllowed: false, canExecute: false };
       const canAttackTarget = Boolean(sim.phase === 'playing' && s && atkChk.targetAllowed);
       wrap.hidden = !canAttackTarget;
+      renderAssaultApproaches(s,canAttackTarget,atkChk.playerArmy||null,atkChk.attackUnits?.length||0);
       if (!canAttackTarget && s && sim.getRoyalCapitalAttackBlock(s) && sim.phase === 'playing') {
         const info = $('cb-war-warning');
         wrap.hidden = false;
@@ -3907,6 +3908,64 @@ window.HedongHUD = (() => {
               : `远方中立鄙村 / 垒壁大鄙${gSpec ? `（守军 ${gSpec.expectedHp} 人 · ${gSpec.fortLabel}）` : ''}：无大城直辖连坐，克城破寨后可择「纳为外姓附庸 / 破村掳口实主邑」（不可直接空降宗亲）。`;
         }
       }
+    }
+
+    let assaultChoice = { siteId:null, ids:[], hover:null, path:[] };
+
+    function renderAssaultApproaches(site, show, army = null, unitCount = 0) {
+      const panel=$(sim.spectatorMode?'spectator-siege-approach-panel':'siege-approach-panel');
+      if(!panel)return;
+      const known=Boolean(show && site && !site.is_reserved_slot && site.kind!=='bandit' &&
+        (sim.spectatorMode || sim.isExplored(site.anchor_id)));
+      if(!known){
+        panel.hidden=true;
+        renderer.siegeApproachOverlay=null;
+        if(!site || site.id!==assaultChoice.siteId) assaultChoice={siteId:null,ids:[],hover:null,path:[]};
+        return;
+      }
+      if(assaultChoice.siteId!==site.id)assaultChoice={siteId:site.id,ids:[],hover:null,path:[]};
+      const fronts=actorsMgr.getSettlementAssaultFronts(site);
+      const legal=fronts.filter(f=>f.pass);
+      const maxChoice= Math.min(2,unitCount);
+      assaultChoice.ids=assaultChoice.ids.filter(id=>legal.some(f=>f.id===id)).slice(0,maxChoice);
+      panel.hidden=false;
+      const ex=actorsMgr.combats.find(c=>c.isVillageAttack&&c.targetSettlement?.id===site.id);
+      const busy=new Map(actorsMgr._getSiegeLaneSummary(ex||{}).map(f=>[f.id,f]));
+      panel.innerHTML='<header><span>攻城方向</span><span>'+legal.length+' 面可攻 · 同时最多 '+Math.min(2,legal.length)+' 面</span></header>'+
+        '<div class="siege-approach-list">'+fronts.map(f=>{
+          const lane=busy.get(f.id);
+          const marching=army&&actorsMgr.actors.some(u=>u.faction==='player'&&u.targetAttackSettlementId===site.id
+            && f.entryTiles.includes((u.path?.length===1 ? u.provId : u.path?.at(-2))));
+          const status=lane ? '交战中' : marching ? '赶赴中' : f.pass ? '可进攻' : '仅可封锁';
+          const selected=assaultChoice.ids.includes(f.id);
+          const title=selected?(assaultChoice.ids[0]===f.id?'主攻 · ':'侧攻 · '):'';
+          return '<button type="button" class="siege-approach-btn '+(f.pass?'':'siege-closed')+'" data-siege-front="'+f.id+
+            '" aria-pressed="'+selected+'">'+title+f.label+' ｜ '+status+
+            (f.pass?' ｜ 正面 '+f.width:' ｜ '+f.reason)+'</button>';
+        }).join('')+'</div><small>'+(maxChoice>0?
+        '点进路标到地图，可选主攻和侧攻；两面需要两支部队。未选则按原路线进军。':
+        (sim.spectatorMode?'点击方向，在地图上查看入口。':'点击方向，在地图上查看入口；选中部队后可指定进攻方向。'))+'</small>';
+      renderer.siegeApproachOverlay={siteId:site.id,anchorId:site.anchor_id,fronts,chosen:[...assaultChoice.ids],
+        hover:assaultChoice.hover,path:assaultChoice.path};
+      for(const button of panel.querySelectorAll('[data-siege-front]'))button.onclick=()=>{
+        const front=fronts.find(f=>f.id===Number(button.dataset.siegeFront));
+        if(!front)return;
+        assaultChoice.hover=front.id;
+        assaultChoice.path=[];
+        if(front.pass && army){
+          const path=army.provId===front.tileId?[]:actorsMgr.findPathAStar(army.provId,front.tileId,Boolean(army.chariot),{
+            avoidTiles:new Set([site.anchor_id]),strictAvoid:true,avoidGoalToo:true
+          });
+          if(path?.length||army.provId===front.tileId)assaultChoice.path=[army.provId,...path,site.anchor_id];
+        }
+        if(front.pass&&maxChoice>0){
+          if(assaultChoice.ids.includes(front.id))assaultChoice.ids=assaultChoice.ids.filter(id=>id!==front.id);
+          else if(assaultChoice.ids.length<maxChoice)assaultChoice.ids.push(front.id);
+          else assaultChoice.ids.splice(maxChoice-1,1,front.id);
+        }
+        renderAssaultApproaches(site,show,army,unitCount);
+        renderer.render(performance.now()/1000,0);
+      };
     }
 
     function categorizeChronicleLine(line) {
@@ -4256,7 +4315,16 @@ window.HedongHUD = (() => {
       const resE = Math.max(0, (c.enemy?.hp || 0) - width);
       $('combat-loc').textContent = `${c.prov.name}（${c.tRow['地形区块']}） · 大地图实时交锋`;
       $('combat-title').textContent = `${c.player.name} VS ${c.enemy.name}`;
-      $('combat-day').textContent = `第 ${c.day} 日`;
+      $('combat-day').textContent = c.day <= 1 ? '开战 · 未交锋' : '已交锋 '+(c.day-1)+' 轮';
+      const laneUI=$('combat-siege-approaches');
+      if(laneUI){
+        const fronts=actorsMgr._getSiegeLaneSummary(c);
+        const opening=c.openingBattleStats;
+        laneUI.hidden=!fronts.length&&!opening;
+        laneUI.textContent=[opening?'开战时：攻 '+opening.player[0]+' 人／士气 '+opening.player[1]+' · 守 '+opening.enemy[0]+' 人／士气 '+opening.enemy[1]:'',
+          ...fronts.map(l=>l.label+'（宽 '+l.width+'）攻方 '+l.player+' 人／士气 '+(l.playerMorale??'—')+' '+l.playerState+
+            ' ｜ 守方 '+l.enemy+' 人／士气 '+(l.enemyMorale??'—')+' '+l.enemyState)].filter(Boolean).join('　•　');
+      }
       const cBanner = $('combat-crossing-banner');
       if (cBanner) {
         if ((c.crossingMod ?? 1.0) < 0.99 && c.crossingNote) {
@@ -4304,7 +4372,13 @@ window.HedongHUD = (() => {
       `;
       const widthLineEl = $('combat-width-line');
       if (widthLineEl) {
-        widthLineEl.textContent = `正面交战宽度：${width} 人 ｜ 我军前线 ${Math.min(c.player.hp, width)} / 后备 ${resP} · 敌军前线 ${Math.min(c.enemy.hp, width)} / 后备 ${resE}`;
+        const faces=actorsMgr._getSiegeLaneSummary(c);
+        const engagedP=faces.reduce((n,f)=>n+f.player,0),engagedE=faces.reduce((n,f)=>n+f.enemy,0);
+        widthLineEl.textContent = faces.length
+          ? '攻面 '+faces.length+' / 2 ｜ 攻方阵中 '+engagedP+' / 未在阵 '+Math.max(0,c.player.hp-engagedP)+
+            ' · 守方阵中 '+engagedE+' / 未在阵 '+Math.max(0,c.enemy.hp-engagedE)
+          : '正面交战宽度：'+width+' 人 ｜ 我军前线 '+Math.min(c.player.hp,width)+' / 后备 '+resP+
+            ' · 敌军前线 '+Math.min(c.enemy.hp,width)+' / 后备 '+resE;
       }
 
       $('c-p-name').textContent = `我军 · ${c.player.name}`;
@@ -5560,6 +5634,7 @@ window.HedongHUD = (() => {
       const place = settlement ? `${settlement.name} · T${settlement.tier || 1} · ${settlement.households ?? 0} 户${owner ? ' · ' + ledger?.name(owner) : ''}` : tile?.name || '';
       const force = actor ? `${actor.name} · ${actor.hp} 人` : '';
       label.textContent = [force, place].filter(Boolean).join(' ｜ ') || '点击城邑或军队查看';
+      renderAssaultApproaches(settlement, Boolean(settlement && !actor));
     }
 
     function refreshSpectator() {
@@ -7719,7 +7794,7 @@ window.HedongHUD = (() => {
       audio.unlock();
       const sid = e.currentTarget.dataset.targetSid;
       const mode = e.currentTarget.dataset.mode || 'formal';
-      const r = actorsMgr.attackVillage(sid, { mode });
+      const r = actorsMgr.attackVillage(sid, { mode, frontIds: assaultChoice.siteId===sid ? assaultChoice.ids : [] });
       if (!r.ok) {
         sim.pushEvent(`无法攻村：${r.msg}`);
         audio.play('click');
@@ -7731,7 +7806,7 @@ window.HedongHUD = (() => {
     $('btn-surprise-village')?.addEventListener('click', (e) => {
       audio.unlock();
       const sid = e.currentTarget.dataset.targetSid;
-      const r = actorsMgr.attackVillage(sid, { mode: 'surprise' });
+      const r = actorsMgr.attackVillage(sid, { mode: 'surprise', frontIds: assaultChoice.siteId===sid ? assaultChoice.ids : [] });
       if (!r.ok) {
         sim.pushEvent(`无法奇袭：${r.msg}`);
         audio.play('click');

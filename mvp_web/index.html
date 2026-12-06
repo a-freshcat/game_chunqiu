@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.5.5 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.6 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -24,6 +24,17 @@
   <script src="js/companion_panel.js" defer></script>
   <script src="js/ui_hud.js" defer></script>
   <script src="js/prologue.js" defer></script>
+<style>
+.siege-approach-panel[hidden],.combat-siege-approaches[hidden]{display:none}
+.siege-approach-panel,.combat-siege-approaches{padding:8px 10px;margin:6px 0;border:1px solid #735839;background:#1c1913;color:#f8e5b8}
+.siege-approach-panel header{display:flex;justify-content:space-between;gap:8px;font-weight:700;margin-bottom:5px}
+.siege-approach-panel small{display:block;color:#c5b38c;margin-top:5px;font-size:11px}
+.siege-approach-list{display:grid;gap:4px}
+.siege-approach-btn{font:inherit;font-size:12px;text-align:left;color:#f9e7be;background:#332d20;border:1px solid #685235;padding:4px 7px;cursor:pointer}
+.siege-approach-btn[aria-pressed=true]{color:#fff3c3;border-color:#e8ab55;background:#533b23}
+.siege-approach-btn.siege-closed{color:#b4ad9f;border-style:dashed}
+.combat-siege-approaches{font-size:11px;line-height:1.55}
+</style>
 </head>
 <body>
   <!-- ======================== 阶段 -1：独立初始主界面 ======================== -->
@@ -34,7 +45,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.5.5 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.6 立体山河 · 桌面与网页双端同版</p>
         </div>
       </div>
 
@@ -271,6 +282,7 @@
       <div class="spectator-controls" id="spectator-controls" hidden>
         <strong>河东全图 · AI 观战</strong>
         <span id="spectator-selection">点击城邑或军队查看</span>
+        <section id="spectator-siege-approach-panel" class="siege-approach-panel" hidden></section>
         <span id="spectator-jump-status" role="status"></span>
       </div>
       <div class="hud-resources" id="hud-resources" aria-label="公仓国用">
@@ -1478,6 +1490,7 @@
                 </details>
                 <div class="sub-block" id="village-action-wrap" hidden>
                   <div class="cb-badge invalid" id="cb-war-warning">⚠ 师出无名：无故宣战将扣威望与稳定</div>
+                  <section id="siege-approach-panel" class="siege-approach-panel" aria-label="攻城方向" hidden></section>
                   <button class="danger-btn" id="btn-attack-village" type="button">⚔️ 遣我军进攻此村（触发城邑响应）</button>
                   <div class="cb-badge invalid" id="surprise-war-warning" role="note" hidden></div>
                   <button class="danger-btn surprise-btn" id="btn-surprise-village" type="button" hidden>⚡ 近距奇袭此村</button>
@@ -1683,6 +1696,7 @@
       </div>
       <div class="combat-badges" id="combat-modifiers"></div>
       <div class="crossing-debuff-banner" id="combat-crossing-banner" hidden></div>
+      <div id="combat-siege-approaches" class="combat-siege-approaches" hidden></div>
       <div class="combat-width-line" id="combat-width-line">正面宽度：50 人 · 双方均已全数展开</div>
       <div class="combat-sides">
         <div class="side player-side">

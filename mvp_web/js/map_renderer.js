@@ -2469,6 +2469,32 @@ window.HedongRenderer = (() => {
         this._drawMacroPolities();
       }
 
+      const siege=this.siegeApproachOverlay;
+      const siegeSeat=siege && this.sim.provById.get(siege.anchorId);
+      if(!isFounding&&siegeSeat?.centroid_px&&this.sim.isExplored(siegeSeat.id)){
+        const [sx,sy]=siegeSeat.centroid_px;
+        if(siege.path?.length){
+          ctx.save();
+          ctx.strokeStyle='#ffd174';ctx.lineWidth=3;ctx.setLineDash([7,5]);ctx.beginPath();
+          let first=true;
+          for(const id of siege.path){
+            const p=this.sim.provById.get(id);
+            if(!p?.centroid_px || !this.sim.isExplored(id)){first=true;continue;}
+            if(first){ctx.moveTo(...p.centroid_px);first=false;}else ctx.lineTo(...p.centroid_px);
+          }
+          ctx.stroke();ctx.restore();
+        }
+        for(const f of siege.fronts){
+          const p=this.sim.provById.get(f.tileId);
+          if(!p?.centroid_px || !this.sim.isExplored(p.id))continue;
+          const [x,y]=p.centroid_px;
+          const chosen=siege.chosen.indexOf(f.id), focus=chosen>=0||siege.hover===f.id;
+          const tint=f.pass?(focus?'#ffd174':'#b0d790'):'#b6a997';
+          ctx.save();ctx.strokeStyle=tint;ctx.lineWidth=focus?3:1.5;
+          ctx.setLineDash(f.pass?[]:[4,4]);ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(sx+(x-sx)*.35,sy+(y-sy)*.35);ctx.stroke();ctx.restore();
+          this._drawLabel(x,y-8,(chosen===0?'主攻 ':chosen===1?'侧攻 ':'')+(f.pass?'攻 '+f.width:'封锁'), '#ffedc7','#292216',tint);
+        }
+      }
       const hiId = this.hoveredProvId || this.selectedProvId || this.foundPreviewProvId;
       if (hiId) {
         const hp = this.sim.provById.get(hiId);
