@@ -177,6 +177,174 @@ window.HedongRenderer = (() => {
     return { ...ORDER_PATH_STYLES.march, meta };
   }
 
+  // Single pixel implementation for both synchronous rendering and the spectator worker.
+  function rasterTerritory(job, grid, edges, data, mf, distBuf) {
+    const { gridW, gridH, miniW, miniH, filterMode, fillR, fillG, fillB, fillA,
+      borderR, borderG, borderB, visFlag, regionGroup, isWaste } = job;
+    const total = gridW * gridH;
+    const isPolitical = filterMode === 'political';
+    if (isPolitical) distBuf.fill(255);
+    let frontier = [];
+
+    for (let i = 0; i < total; i++) {
+      const pid = grid[i];
+      const o = i * 4;
+      const vf = visFlag[pid];
+
+      if (vf === 0) {
+        // 未探迷雾：仅在极微弱地貌边缘略透轮廓，全面隐藏势力/建筑/政区色
+        if (edges[i] && !isWaste[pid] && pid !== 2) {
+          data[o] = 24;
+          data[o + 1] = 22;
+          data[o + 2] = 19;
+          data[o + 3] = 216;
+        } else {
+          data[o] = 14;
+          data[o + 1] = 13;
+          data[o + 2] = 11;
+          data[o + 3] = 210;
+        }
+        continue;
+      }
+
+      let r = fillR[pid];
+      let g = fillG[pid];
+      let b = fillB[pid];
+      let a = fillA[pid];
+
+      if (isPolitical) {
+        const grp = regionGroup[pid];
+        if (grp > 0 && pid !== 2) {
+          const x = i % gridW;
+          const y = (i / gridW) | 0;
+          const lGrp = x > 0 ? regionGroup[grid[i - 1]] : 0;
+          const rGrp = x + 1 < gridW ? regionGroup[grid[i + 1]] : 0;
+          const uGrp = y > 0 ? regionGroup[grid[i - gridW]] : 0;
+          const dGrp = y + 1 < gridH ? regionGroup[grid[i + gridW]] : 0;
+          if (lGrp !== grp || rGrp !== grp || uGrp !== grp || dGrp !== grp) {
+            distBuf[i] = 0;
+            frontier.push(i);
+          }
+        }
+      }
+
+      if (vf === 1) {
+        // 已探暗影：保留地形/领地记忆，略覆暮色薄雾
+        r = Math.round(r * 0.60 + 14 * 0.40);
+        g = Math.round(g * 0.60 + 13 * 0.40);
+        b = Math.round(b * 0.60 + 11 * 0.40);
+        a = Math.max(a, 108);
+      }
+
+      data[o] = r;
+      data[o + 1] = g;
+      data[o + 2] = b;
+      data[o + 3] = a;
+    }
+
+    // P 社式外浓内透 5 层疆界光带扩散（基于 gridW x gridH，耗时极低）
+    if (isPolitical && frontier.length > 0) {
+      const ringAlphas = [238, 192, 138, 94, 64];
+      for (let step = 0; step < ringAlphas.length; step++) {
+        const next = [];
+        const ra = ringAlphas[step];
+        for (let fIdx = 0; fIdx < frontier.length; fIdx++) {
+          const i = frontier[fIdx];
+          const pid = grid[i];
+          const vf = visFlag[pid];
+          if (vf === 0) continue;
+          const grp = regionGroup[pid];
+          const br0 = borderR[pid];
+          const bg0 = borderG[pid];
+          const bb0 = borderB[pid];
+          let r = step === 0 ? Math.round(br0 * 0.42 + 24 * 0.58) : br0;
+          let g = step === 0 ? Math.round(bg0 * 0.42 + 18 * 0.58) : bg0;
+          let b = step === 0 ? Math.round(bb0 * 0.42 + 14 * 0.58) : bb0;
+          let a = Math.max(fillA[pid], ra);
+          if (vf === 1) {
+            r = Math.round(r * 0.60 + 14 * 0.40);
+            g = Math.round(g * 0.60 + 13 * 0.40);
+            b = Math.round(b * 0.60 + 11 * 0.40);
+            a = Math.max(114, Math.round(a * 0.82));
+          }
+          const o = i * 4;
+          data[o] = r;
+          data[o + 1] = g;
+          data[o + 2] = b;
+          data[o + 3] = a;
+
+          if (step + 1 < ringAlphas.length) {
+            const x = i % gridW;
+            const y = (i / gridW) | 0;
+            if (x > 0) {
+              const ni = i - 1;
+              if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
+                distBuf[ni] = step + 1;
+                next.push(ni);
+              }
+            }
+            if (x + 1 < gridW) {
+              const ni = i + 1;
+              if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
+                distBuf[ni] = step + 1;
+                next.push(ni);
+              }
+            }
+            if (y > 0) {
+              const ni = i - gridW;
+              if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
+                distBuf[ni] = step + 1;
+                next.push(ni);
+              }
+            }
+            if (y + 1 < gridH) {
+              const ni = i + gridW;
+              if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
+                distBuf[ni] = step + 1;
+                next.push(ni);
+              }
+            }
+          }
+        }
+        frontier = next;
+        if (frontier.length === 0) break;
+      }
+    }
+
+
+    // 同步小地图战争迷雾遮罩
+    const sxStep = gridW / miniW;
+    const syStep = gridH / miniH;
+    for (let my = 0; my < miniH; my++) {
+      const wy = Math.min(gridH - 1, Math.floor(my * syStep));
+      const wRow = wy * gridW;
+      for (let mx = 0; mx < miniW; mx++) {
+        const wx = Math.min(gridW - 1, Math.floor(mx * sxStep));
+        const pid = grid[wRow + wx];
+        const mo = (my * miniW + mx) * 4;
+        const vf = visFlag[pid];
+        mf[mo] = 14;
+        mf[mo + 1] = 13;
+        mf[mo + 2] = 11;
+        mf[mo + 3] = vf === 0 ? 210 : (vf === 1 ? 82 : 0);
+      }
+    }
+  }
+
+  function territoryRasterWorkerMain() {
+    let grid, edges, distBuf;
+    self.onmessage = ({ data: msg }) => {
+      if (msg.init) { grid = msg.grid; edges = msg.edges; return; }
+      const { job, recycled } = msg;
+      const start = performance.now();
+      const n = job.gridW * job.gridH, miniSize = job.miniW * job.miniH * 4;
+      if (!distBuf || distBuf.length !== n) distBuf = new Uint8Array(n);
+      const overlay = recycled?.overlay?.byteLength === n * 4 ? new Uint8ClampedArray(recycled.overlay) : new Uint8ClampedArray(n * 4);
+      const mini = recycled?.mini?.byteLength === miniSize ? new Uint8ClampedArray(recycled.mini) : new Uint8ClampedArray(miniSize);
+      rasterTerritory(job, grid, edges, overlay, mini, distBuf);
+      self.postMessage({ token: job.token, overlay, mini, elapsed: performance.now() - start }, [overlay.buffer, mini.buffer]);
+    };
+  }
   class MapRenderer {
     static polityNames = { jieyi: '解邑', quwo: '晋 · 曲沃', jin_yi: '晋 · 翼', state_yu: '虞', state_guo: '虢',
       state_zhou: '东周', state_qin: '秦', state_liang: '梁', state_rui: '芮',
@@ -604,6 +772,87 @@ window.HedongRenderer = (() => {
       return this.pickProvinceAtWorld(w.x, w.y);
     }
 
+    _territorySurface() {
+      return [this.filterMode, this.filterMode === 'political' && this.cam.zoom < 0.58,
+        this.gridW, this.gridH, this.miniW, this.miniH, this.sim.phase].join('|');
+    }
+
+    disposeTerritoryWorker() {
+      const state = this._territoryRasterState;
+      this._territoryRasterState = null;
+      this._territoryDrawnSurface = null;
+      if (!state) return;
+      clearTimeout(state.timer);
+      state.worker.terminate();
+    }
+
+    _disableTerritoryWorker(state) {
+      if (this._territoryRasterState !== state) return;
+      this.disposeTerritoryWorker();
+      this._territoryWorkerFailed = true;
+      this.sim.dirtyTerritory = true;
+    }
+
+    _startTerritoryRasterJob(state, entry) {
+      state.active = entry;
+      const recycled = state.recycled;
+      state.recycled = null;
+      const transfer = recycled ? [recycled.overlay, recycled.mini] : [];
+      state.worker.postMessage({ job: entry.job, recycled }, transfer);
+      state.timer = setTimeout(() => this._disableTerritoryWorker(state), 2500);
+    }
+
+    _queueTerritoryRaster(job, surface) {
+      if (!this.sim.spectatorMode || this._territoryWorkerFailed || typeof Worker !== 'function' ||
+          typeof ImageData !== 'function' || this._disableTerritoryRasterForTest) return false;
+      try {
+        let state = this._territoryRasterState;
+        if (state && (state.grid !== this.provIdGrid || state.edges !== this.provEdgeMask)) {
+          this.disposeTerritoryWorker();
+          return false;
+        }
+        if (!state) {
+          const source = rasterTerritory.toString() + '\n(' + territoryRasterWorkerMain.toString() + ')();';
+          const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+          let worker;
+          try { worker = new Worker(url); } finally { URL.revokeObjectURL(url); }
+          state = { worker, grid: this.provIdGrid, edges: this.provEdgeMask, active: null, next: null, recycled: null, timer: null };
+          this._territoryRasterState = state;
+          worker.onerror = (event) => { event.preventDefault?.(); this._disableTerritoryWorker(state); };
+          worker.onmessage = ({ data: result }) => {
+            if (this._territoryRasterState !== state) return;
+            const entry = state.active;
+            if (!entry || entry.job.token !== result?.token) return;
+            clearTimeout(state.timer);
+            state.active = null;
+            try {
+              if (this.sim.spectatorMode && this._territorySurface() === entry.surface && this.provIdGrid === state.grid) {
+                const oldOverlay = this.overlayImgData.data.buffer, oldMini = this.miniFogImgData.data.buffer;
+                this.overlayImgData = new ImageData(result.overlay, entry.job.gridW, entry.job.gridH);
+                this.miniFogImgData = new ImageData(result.mini, entry.job.miniW, entry.job.miniH);
+                this.overlayCtx.putImageData(this.overlayImgData, 0, 0);
+                this.miniFogCtx.putImageData(this.miniFogImgData, 0, 0);
+                state.recycled = { overlay: oldOverlay, mini: oldMini };
+                this._territoryRasterCompleted = (this._territoryRasterCompleted || 0) + 1;
+              } else state.recycled = { overlay: result.overlay.buffer, mini: result.mini.buffer };
+              const next = state.next; state.next = null;
+              if (next && this.sim.spectatorMode && next.surface === this._territorySurface()) this._startTerritoryRasterJob(state, next);
+            } catch { this._disableTerritoryWorker(state); }
+          };
+          worker.postMessage({ init: true, grid: state.grid, edges: state.edges });
+        }
+        this._territoryRasterToken = (this._territoryRasterToken || 0) + 1;
+        const entry = { surface, job: { ...job, token: this._territoryRasterToken } };
+        if (state.active) state.next = entry; // One active job and only the latest pending board.
+        else this._startTerritoryRasterJob(state, entry);
+        return true;
+      } catch {
+        this.disposeTerritoryWorker();
+        this._territoryWorkerFailed = true;
+        return false;
+      }
+    }
+
     rebuildTerritoryCache() {
       if (!this.assetsReady) return;
       const gridW = this.gridW;
@@ -708,164 +957,23 @@ window.HedongRenderer = (() => {
         }
       }
 
-      const data = this.overlayImgData.data;
-      const grid = this.provIdGrid;
-      const edges = this.provEdgeMask;
-      const total = gridW * gridH;
-      const isPolitical = this.filterMode === 'political';
-      if (!this.territoryDistBuf || this.territoryDistBuf.length !== total) {
-        this.territoryDistBuf = new Uint8Array(total);
+      const job = { gridW, gridH, miniW, miniH, filterMode: this.filterMode, fillR, fillG, fillB, fillA,
+        borderR, borderG, borderB, visFlag, regionGroup, isWaste };
+      const surface = this._territorySurface();
+      // First draw, filter/zoom-band change, load, and non-spectator mode retain the immediate path.
+      if (this._territoryDrawnSurface === surface && this._queueTerritoryRaster(job, surface)) {
+        this.sim.dirtyTerritory = false;
+        this.sim.dirtyFog = false;
+        return;
       }
-      const distBuf = this.territoryDistBuf;
-      if (isPolitical) distBuf.fill(255);
-      let frontier = [];
-
-      for (let i = 0; i < total; i++) {
-        const pid = grid[i];
-        const o = i * 4;
-        const vf = visFlag[pid];
-
-        if (vf === 0) {
-          // 未探迷雾：仅在极微弱地貌边缘略透轮廓，全面隐藏势力/建筑/政区色
-          if (edges[i] && !isWaste[pid] && pid !== 2) {
-            data[o] = 24;
-            data[o + 1] = 22;
-            data[o + 2] = 19;
-            data[o + 3] = 216;
-          } else {
-            data[o] = 14;
-            data[o + 1] = 13;
-            data[o + 2] = 11;
-            data[o + 3] = 210;
-          }
-          continue;
-        }
-
-        let r = fillR[pid];
-        let g = fillG[pid];
-        let b = fillB[pid];
-        let a = fillA[pid];
-
-        if (isPolitical) {
-          const grp = regionGroup[pid];
-          if (grp > 0 && pid !== 2) {
-            const x = i % gridW;
-            const y = (i / gridW) | 0;
-            const lGrp = x > 0 ? regionGroup[grid[i - 1]] : 0;
-            const rGrp = x + 1 < gridW ? regionGroup[grid[i + 1]] : 0;
-            const uGrp = y > 0 ? regionGroup[grid[i - gridW]] : 0;
-            const dGrp = y + 1 < gridH ? regionGroup[grid[i + gridW]] : 0;
-            if (lGrp !== grp || rGrp !== grp || uGrp !== grp || dGrp !== grp) {
-              distBuf[i] = 0;
-              frontier.push(i);
-            }
-          }
-        }
-
-        if (vf === 1) {
-          // 已探暗影：保留地形/领地记忆，略覆暮色薄雾
-          r = Math.round(r * 0.60 + 14 * 0.40);
-          g = Math.round(g * 0.60 + 13 * 0.40);
-          b = Math.round(b * 0.60 + 11 * 0.40);
-          a = Math.max(a, 108);
-        }
-
-        data[o] = r;
-        data[o + 1] = g;
-        data[o + 2] = b;
-        data[o + 3] = a;
+      if (this._territoryRasterState) this.disposeTerritoryWorker();
+      if (!this.territoryDistBuf || this.territoryDistBuf.length !== gridW * gridH) {
+        this.territoryDistBuf = new Uint8Array(gridW * gridH);
       }
-
-      // P 社式外浓内透 5 层疆界光带扩散（基于 gridW x gridH，耗时极低）
-      if (isPolitical && frontier.length > 0) {
-        const ringAlphas = [238, 192, 138, 94, 64];
-        for (let step = 0; step < ringAlphas.length; step++) {
-          const next = [];
-          const ra = ringAlphas[step];
-          for (let fIdx = 0; fIdx < frontier.length; fIdx++) {
-            const i = frontier[fIdx];
-            const pid = grid[i];
-            const vf = visFlag[pid];
-            if (vf === 0) continue;
-            const grp = regionGroup[pid];
-            const br0 = borderR[pid];
-            const bg0 = borderG[pid];
-            const bb0 = borderB[pid];
-            let r = step === 0 ? Math.round(br0 * 0.42 + 24 * 0.58) : br0;
-            let g = step === 0 ? Math.round(bg0 * 0.42 + 18 * 0.58) : bg0;
-            let b = step === 0 ? Math.round(bb0 * 0.42 + 14 * 0.58) : bb0;
-            let a = Math.max(fillA[pid], ra);
-            if (vf === 1) {
-              r = Math.round(r * 0.60 + 14 * 0.40);
-              g = Math.round(g * 0.60 + 13 * 0.40);
-              b = Math.round(b * 0.60 + 11 * 0.40);
-              a = Math.max(114, Math.round(a * 0.82));
-            }
-            const o = i * 4;
-            data[o] = r;
-            data[o + 1] = g;
-            data[o + 2] = b;
-            data[o + 3] = a;
-
-            if (step + 1 < ringAlphas.length) {
-              const x = i % gridW;
-              const y = (i / gridW) | 0;
-              if (x > 0) {
-                const ni = i - 1;
-                if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
-                  distBuf[ni] = step + 1;
-                  next.push(ni);
-                }
-              }
-              if (x + 1 < gridW) {
-                const ni = i + 1;
-                if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
-                  distBuf[ni] = step + 1;
-                  next.push(ni);
-                }
-              }
-              if (y > 0) {
-                const ni = i - gridW;
-                if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
-                  distBuf[ni] = step + 1;
-                  next.push(ni);
-                }
-              }
-              if (y + 1 < gridH) {
-                const ni = i + gridW;
-                if (distBuf[ni] === 255 && regionGroup[grid[ni]] === grp && visFlag[grid[ni]] > 0) {
-                  distBuf[ni] = step + 1;
-                  next.push(ni);
-                }
-              }
-            }
-          }
-          frontier = next;
-          if (frontier.length === 0) break;
-        }
-      }
-
+      rasterTerritory(job, this.provIdGrid, this.provEdgeMask, this.overlayImgData.data, this.miniFogImgData.data, this.territoryDistBuf);
       this.overlayCtx.putImageData(this.overlayImgData, 0, 0);
-
-      // 同步小地图战争迷雾遮罩
-      const mf = this.miniFogImgData.data;
-      const sxStep = gridW / miniW;
-      const syStep = gridH / miniH;
-      for (let my = 0; my < miniH; my++) {
-        const wy = Math.min(gridH - 1, Math.floor(my * syStep));
-        const wRow = wy * gridW;
-        for (let mx = 0; mx < miniW; mx++) {
-          const wx = Math.min(gridW - 1, Math.floor(mx * sxStep));
-          const pid = grid[wRow + wx];
-          const mo = (my * miniW + mx) * 4;
-          const vf = visFlag[pid];
-          mf[mo] = 14;
-          mf[mo + 1] = 13;
-          mf[mo + 2] = 11;
-          mf[mo + 3] = vf === 0 ? 210 : (vf === 1 ? 82 : 0);
-        }
-      }
       this.miniFogCtx.putImageData(this.miniFogImgData, 0, 0);
+      this._territoryDrawnSurface = surface;
 
       this.sim.dirtyTerritory = false;
       this.sim.dirtyFog = false;
@@ -1651,7 +1759,7 @@ window.HedongRenderer = (() => {
         const prov = this.sim.provById.get(a.provId);
         if (!prov) continue;
         const next = this.sim.provById.get(a.path?.[0]);
-        const progress = next ? (a.stepProgress || 0) : 0;
+        const progress = next ? Math.min(1, Math.max(0, Number(a.stepProgress) || 0)) : 0;
         const [cx, cy] = prov.centroid_px;
         const x = next ? cx + (next.centroid_px[0] - cx) * progress : cx;
         const y = next ? cy + (next.centroid_px[1] - cy) * progress : cy;
@@ -2908,7 +3016,7 @@ window.HedongRenderer = (() => {
           if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
             const w = this.screenToWorld(sx, sy);
             const hitCombat = (this.actorsMgr.combats || []).find((cb) => {
-              if (!cb?.prov) return false;
+              if (!cb?.prov || (cb.isNpcNomadField && !this.sim.isVisible(cb.prov.id))) return false;
               const [cx, cy] = cb.prov.centroid_px;
               return Math.hypot(cx - w.x, (cy - 20) - w.y) < 36;
             });

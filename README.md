@@ -1,11 +1,18 @@
-# 河东残鼎 · v0.1.5.4
+# 河东残鼎 · v0.1.5.5
 
 以春秋时期河东与晋地为背景的单人大战略游戏。开局踏勘立社，经营聚落、拓展道路与水利，参与诸侯外交、战争和历史战役。
 
 ## 下载正式版
 
-- [GitHub Release v0.1.5.4](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.4) · [双端游玩包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.4/hedong-v0.1.5.4-play.zip) · [工程与验收包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.4/hedong-v0.1.5.4-engineering.zip)
+- [GitHub Release v0.1.5.5](https://github.com/a-freshcat/game_chunqiu/releases/tag/v0.1.5.5) · [双端游玩包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.5/hedong-v0.1.5.5-play.zip) · [工程与验收包](https://github.com/a-freshcat/game_chunqiu/releases/download/v0.1.5.5/hedong-v0.1.5.5-engineering.zip)
 - 工程与验收包用于开发和测试；游玩请下载双端游玩包。
+
+## v0.1.5.5 更新
+
+- 蛮族远征重损改攻可达 T4；不绕主城抢背侧附庸、不在强城防区分兵、同波撤退骑队可驰援。
+- 真正攻破村寨才结算掠夺，城镇按实际路程和粮草会师讨伐。
+- 观战、前哨、巡军、流民与旧档修复；移除固定巡游队。
+- [完整更新说明](./《河东残鼎》v0.1.5.5-更新说明.md)
 
 ## v0.1.5.4 更新（含 v0.1.5.3 全部内容）
 

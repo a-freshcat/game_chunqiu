@@ -956,6 +956,7 @@ window.HedongWar = (() => {
     }
 
     warForCombat(combat) {
+      if (combat.isNpcNomadField) return combat.npcFieldWarId ? this.find(combat.npcFieldWarId) : null;
       if (combat.historicalWarId) return this.find(combat.historicalWarId);
       return this.wars.find((war) => war.status === 'active' &&
         !war.campaignKey && !war.observationOnly &&
