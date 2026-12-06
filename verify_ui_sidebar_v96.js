@@ -434,7 +434,7 @@ Math.random = () => {
   assert.deepEqual(keysRendered, ['govern:labor'], 'Only active subpanel govern:labor was flushed');
   assert.ok(ctrl.perf.ui.sideSkippedThrottle >= 2, '120ms throttle skipped intermediate 4x frames');
   assert.notEqual(dom.els.get('res-grain').textContent, startGrain, 'Top grain plaque updated immediately on auto-tick');
-  assert.ok(dom.els.get('event-ticker').textContent.includes('测试事件'), 'Event ticker updated immediately on auto-tick');
+  assert.equal(dom.els.get('event-ticker').textContent, sim.events[0], 'Event ticker immediately shows the latest event, including new events during simulation');
   // Hidden policy/tech panels were untouched during auto-advance
   sim.stability = 33;
   fakeNow = 2300;

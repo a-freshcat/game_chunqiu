@@ -7267,6 +7267,83 @@ window.HedongSim = (() => {
       return { ok: true, anchorId, survivors, truces, cooldowns, lootWealth, campName: camp.name };
     }
 
+    _makeRegionalVillageName(prov, { kind = 'village', occupied = null } = {}) {
+      const palettes = {
+        qin: '泾 渭 岐 雍 汧 陇 杜 芷 槐 镐 杞 檀 棠 蒹 芦 苇 榆 蒿',
+        hedong: '汾 涑 解 绛 陶 池 桑 稷 柳 榆 槐 栗 蒲 芦 蓼 芝 石 麦',
+        hexi: '洛 渭 梁 芮 槐 棠 汀 芦 菱 柏 葭 竹 榆 梓 柘 杜 椿 松',
+        henan: '伊 洛 涧 瀍 虢 桃 棠 竹 杏 榆 芷 樊 榛 栗 陶 蒿 泉 葛',
+        henei: '沁 济 温 水 栗 桑 苇 棠 枣 榆 菱 白 皂 葛 蓟 桃 杜 莲',
+        north: '霍 谷 涧 松 柏 盘 栗 槐 石 榆 芦 蒿 葛 井 朔 栎 岩 白',
+        common: '石 青 白 桑 柏 槐 栗 柳 荻 芦 菖 葛 蒿 桃 李 杏 麦 粟 云 清',
+      };
+      const configured = [prov.naming_region, prov.geographic_region, prov.region]
+        .map((v) => String(v || '').toLowerCase())
+        .find((v) => !['', 'jin_all', 'wild', 'unclaimed'].includes(v)) || '';
+      let region = Object.hasOwn(palettes, configured) ? configured
+        : /(^|[_-])qin([_-]|$)|关中|秦地|关西/.test(configured) ? 'qin' : null;
+      const pos = prov.centroid_200 || prov.pos_200;
+      if (!region && !configured && pos) {
+        const anchors = [
+          ['town_qin_border', 'qin'], ['town_yi_quanrong', 'qin'], ['town_rui', 'hexi'], ['town_liang', 'hexi'],
+          ['cap_jieyi', 'hedong'], ['town_quwo', 'hedong'], ['cap_yi', 'hedong'], ['town_huo', 'north'],
+          ['town_yu', 'henan'], ['town_guo', 'henan'], ['cap_luoyi', 'henan'], ['town_henei', 'henei'],
+        ];
+        let best = Infinity;
+        for (const [id, key] of anchors) {
+          const s = this._settlementTemplates?.get(id);
+          const p = s && this.provById.get(s.anchor_id);
+          const xy = p?.centroid_200 || s?.pos_200;
+          if (!xy) continue;
+          const d = (xy[0] - pos[0]) ** 2 + (xy[1] - pos[1]) ** 2;
+          if (d < best) { best = d; region = key; }
+        }
+      }
+      const stems = (palettes[region] || palettes.common).split(' ');
+      const terrain = String(prov.combat_terrain_key || prov.location_key || '');
+      const suffixes = (kind === 'bandit' ? '山寨 石寨 岭寨 隘寨 谷寨'
+        : /mountain|hill|forest/.test(terrain) ? '岭 坞 谷 岫 洼 山里 石坞 山聚'
+        : /marsh|water|river|lake|flood/.test(terrain) || prov.has_water ? '渡 湾 津 池 滩 渚 溪 泉 泾'
+        : /terrace/.test(terrain) ? '塬 台 原 坪 阡 野 里 聚'
+        : '里 聚 坪 甸 陌 原 阡 原里').split(' ');
+      const prefix = kind === 'kin' ? '宗·' : '';
+      const used = occupied || new Set(this.settlements.filter((s) => !s.is_reserved_slot).map((s) => s.name));
+      let hash = 2166136261;
+      for (const ch of String(prov.id) + ':' + kind) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
+      const width = stems.length * suffixes.length;
+      const details = ['', '东', '西', '南', '北', '上', '下', '前', '后', '近', '远', '中'];
+      for (const detail of details) {
+        for (let i = 0; i < width; i++) {
+          const n = (hash + i) % width;
+          const stem = stems[n % stems.length];
+          const suffix = suffixes[Math.floor(n / stems.length)];
+          const name = prefix + detail + stem + suffix;
+          if (!used.has(name) && name !== prefix + stem + stem) return name;
+        }
+      }
+      for (const a of stems) for (const b of stems) for (const suffix of suffixes) {
+        if (a !== b && !used.has(prefix + a + b + suffix)) return prefix + a + b + suffix;
+      }
+      return prefix + stems[hash % stems.length] + suffixes[hash % suffixes.length];
+    }
+
+    _refreshOldAutoVillageNames() {
+      const live = this.settlements.filter((s) => !s.is_reserved_slot);
+      const occupied = new Set(live.map((s) => s.name));
+      for (const s of live) {
+        const name = s.name || '';
+        const prov = this.provById.get(s.anchor_id);
+        if (!prov || this._settlementTemplates.get(s.id)?.name === name) continue;
+        const tile = (prov.orig_name || prov._metaOrigName || '').replace(/空地|空位/g, '');
+        const oldKinName = '宗·' + tile.replace(/野地_\d+|_\d+|匪谷/g, '').trim();
+        const auto = /(?:_\d+|晋原|河东原)新聚$/.test(name) && name === tile + '新聚';
+        const kin = s.isKinBranch && /^宗·(?:晋原|河东原|野地)$/.test(name) && name === oldKinName;
+        if (!auto && !kin) continue;
+        s.name = this._makeRegionalVillageName(prov, { kind: kin ? 'kin' : 'village', occupied });
+        occupied.add(s.name);
+      }
+    }
+
     foundSettlement(tileId, owner = 'player', name = null, _targetTiles = 6, opts = {}) {
       const main = owner === 'player' && !opts.isKinBranch && !opts.keepMain;
       const isPlayerBanditMain = Boolean((main && this.route === 'bandit') || (opts.isCompanionMain && opts.banditStronghold));
@@ -7292,11 +7369,10 @@ window.HedongSim = (() => {
         if (this.tradeConfig?.priorityTargetId === sid) this.tradeConfig.priorityTargetId = null;
       }
       const isKinBranch = Boolean(opts.isKinBranch);
-      const cleanProvName = (anchorProv.orig_name || anchorProv.name || '').replace(/空地|空位|野地_\d+|_\d+|匪谷/g, '').trim();
       const sName = name || (
         isPlayerBanditMain
-          ? (sid === 'v_zhongzuo' ? '中左匪谷' : `${cleanProvName || '山险'}山寨`)
-          : (isKinBranch ? `宗·${cleanProvName || '新邑'}` : (owner === 'player' ? '新邑·宗社' : `${anchorProv.name.replace(/空地|空位/g, '')}新聚`))
+          ? (sid === 'v_zhongzuo' ? '中左匪谷' : this._makeRegionalVillageName(anchorProv, { kind: 'bandit' }))
+          : (main ? '新邑·宗社' : this._makeRegionalVillageName(anchorProv, { kind: isKinBranch ? 'kin' : 'village' }))
       );
       const freshUid = `${sid}_${Date.now().toString(36)}_${Math.floor(this.random() * 1e4)}`;
       const newObj = existingSlot || {
@@ -16484,6 +16560,8 @@ window.HedongSim = (() => {
     }
 
     isNomadPasture(tile, region, sourceCampId) {
+      if (region === 'forward') return Boolean(tile?.passable && tile.kind !== 'wasteland'
+        && /plain|terrace|hill|steppe|grass/.test(tile.combat_terrain_key || '') && !tile.flood_prone);
       if (region === 'north') return this.isNorthernPasture(tile);
       const source = this.nomadCamps.find((camp) => camp.id === sourceCampId);
       return Boolean(source && tile?.passable && tile.kind !== 'wasteland'
@@ -16581,7 +16659,8 @@ window.HedongSim = (() => {
       const campName = rebuildMeta?.tribeName
         ? `${rebuildMeta.tribeName}余部小帐`
         : `${tile.name}小帐`;
-      const initialTroops = rebuildMeta ? Math.max(0, Math.round(Number(opts.ridersHp) || 0)) : 0;
+      const forward = Boolean(opts.forwardBranch && sourceCampId);
+      const initialTroops = rebuildMeta || forward ? Math.max(0, Math.round(Number(opts.ridersHp) || 0)) : 0;
       const camp = {
         id, name: campName, anchor_id: tile.id, pastureName: tile.name, nomadRegion: region,
         pos_200: [...tile.centroid_200], pos_px: [...tile.centroid_px], orig_pos_200: [...tile.centroid_200],
@@ -16599,6 +16678,11 @@ window.HedongSim = (() => {
           purgeHitCount: Number(rebuildMeta.purgeHitCount) || 0,
         } : {}),
       };
+      if (forward) {
+        const place = this._makeRegionalVillageName(tile);
+        Object.assign(camp, { name: place + '分帐', pastureName: place, tier: 2, nomadType: 'nomad_tribe',
+          sprite_type: 'nomad_t2_tribe', forwardParentCampId: sourceCampId, nomadPledgeId: sourceCampId });
+      }
       const stock = this.ensureNomadStock(camp);
       stock.grain = Math.max(0, Math.round(grain));
       stock.wealth = Math.max(0, Math.round(Number(opts?.wealth) || 0));
@@ -16631,6 +16715,8 @@ window.HedongSim = (() => {
       const active = this.nomadCamps.filter((camp) => !camp.cleared && camp.households > 0);
       const large = active.filter((camp) => camp.tier >= 3);
       for (const camp of active) {
+        const parent = camp.forwardParentCampId && active.find((c) => c.id === camp.forwardParentCampId);
+        if (parent) { camp.nomadPledgeId = parent.id; continue; }
         const north = this.getNomadRegion(camp) === 'north';
         const options = large.filter((leader) => leader !== camp && this.getNomadRegion(leader) === this.getNomadRegion(camp)
           && this.getNomadInfluence(leader) >= this.getNomadInfluence(camp) * (camp.tier >= 3 ? 1.55 : 1.2)
@@ -18067,6 +18153,10 @@ window.HedongSim = (() => {
           migrateCounter: c.migrateCounter || 0,
           discoveredByPlayer: Boolean(c.discoveredByPlayer),
           raidCooldownUntilDay: c.raidCooldownUntilDay || 0,
+          localSweepReadyDay: c.localSweepReadyDay || 0,
+          frontierExpansionReadyDay: c.frontierExpansionReadyDay || 0,
+          forwardParentCampId: c.forwardParentCampId || null,
+          forwardOpening: c.forwardOpening ? { ...c.forwardOpening } : null,
           suppressedUntilDay: c.suppressedUntilDay || 0,
           raidCount: c.raidCount || 0,
           households: c.households,
@@ -18842,6 +18932,7 @@ window.HedongSim = (() => {
       }
       this.settlements = rebuiltSettlements;
       this.settlementById = new Map(this.settlements.map((s) => [s.id, s]));
+      this._refreshOldAutoVillageNames();
       if (!saved.cbFabricateCooldowns && saved.cbFabricateCooldownDay > this.totalDays) {
         // A completed project expires 30 + 360 days after it starts, while cooldown lasts 120 days.
         const legacyTargetIds = [

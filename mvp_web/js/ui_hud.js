@@ -665,7 +665,7 @@ window.HedongHUD = (() => {
             ? `${settle.name} · ${settle.isKinBranch ? '宗亲分封' : (settle.isVassal ? '外姓附庸' : stance.label)}`
             : (nt ? `${nt.label} (${nt.troops}骑)` : stance.label);
           tooltip.innerHTML = `
-            <div class="tt-title">${prov.name}${prov.has_spring ? ` · 🏔 ${prov.spring_name || '山麓古泉'}` : ''}</div>
+            <div class="tt-title">${/^(?:晋原|河东原|野地)_\d+$/.test(prov.name || "") ? sim._makeRegionalVillageName(prov, { occupied: new Set() }) : prov.name}${prov.has_spring ? ` · 🏔 ${prov.spring_name || '山麓古泉'}` : ''}</div>
             <div class="tt-sub">${terrainName} · ${['内圈', '中圈', '外圈', '解池红线'][prov.zone] || '边陲'}</div>
             <div class="tt-row"><span>道路等级</span><b>${prov.is_official_road ? '官道干线 (+35%速)' : '非官道荒径'}</b></div>
             <div class="tt-row"><span>水网 / 汛患</span><b>${wInfo.tag}${prov.has_spring ? ' · 山麓古泉' : ''} · ${sim.getTileFloodRiskLabel ? sim.getTileFloodRiskLabel(prov) : (prov.flood_prone ? '低洼易涝' : '高爽避涝')}</b></div>
@@ -2823,7 +2823,7 @@ window.HedongHUD = (() => {
         wildActorWrap.hidden = !(sim.phase === 'playing' && wildEnemy);
         if (wildEnemy && sim.phase === 'playing') {
           $('wild-actor-title').textContent = `敌部：${wildEnemy.name}`;
-          $('wild-actor-stats').textContent = `${wildEnemy.hp}人 · 士气${wildEnemy.morale}`;
+          $('wild-actor-stats').textContent = `${wildEnemy.hp}人 · 士气${wildEnemy.morale}/${wildEnemy.maxMorale ?? wildEnemy.morale}`;
           $('btn-attack-wild-actor').dataset.actorId = wildEnemy.id;
         }
       }
@@ -4212,7 +4212,7 @@ window.HedongHUD = (() => {
 
       const modal = $('combat-modal');
       const pill = $('combat-minimized-pill');
-      const combats = (actorsMgr.combats || []).filter((combat) => !combat.historicalWarId || sim.isVisible(combat.prov?.id));
+      const combats = (actorsMgr.combats || []).filter((combat) => (!combat.historicalWarId && !combat.isNpcNomadField) || sim.isVisible(combat.prov?.id));
       const c = combats.find((combat) => combat.id === actorsMgr.focusedCombatId) || combats[0];
       if (!c || combats.length === 0) {
         if (modal) modal.hidden = true;
@@ -4329,7 +4329,7 @@ window.HedongHUD = (() => {
         eUnitsEl.innerHTML = eu.map((u) => `• ${u.name}(原${u.contributeHp}人)`).join('<br>');
       }
 
-      const autonomous = spectator || Boolean(c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
+      const autonomous = spectator || Boolean(c.isNpcNomadField || c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
       const holdElig = typeof actorsMgr.getHoldPassEligibility === 'function'
         ? actorsMgr.getHoldPassEligibility(c, 'player')
         : { ok: false, reasonCode: 'no_combat', kind: null, label: '', msg: '不可用' };
@@ -4927,6 +4927,7 @@ window.HedongHUD = (() => {
           companion: campaign?.export() || null,
         };
 
+        renderer.disposeTerritoryWorker?.();
         const okSim = sim.importState(payload.sim);
         if (!okSim) throw new Error('sim.importState returned false');
         const okAct = actorsMgr.importActorsState(payload.actors);
@@ -6036,8 +6037,9 @@ window.HedongHUD = (() => {
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      renderer.disposeTerritoryWorker?.();
       if ($('founding-map-card')) $('founding-map-card').hidden = true;
-      document.removeEventListener?.('visibilitychange', resetActorMotionOnVisibilityChange);
+      document.removeEventListener?.('visibilitychange', resetFrameClockOnVisibilityChange);
       if (warJump) warJump.cancelled = true;
       sim.speed = 0;
       if (forecastAutoTimer) {
@@ -8289,11 +8291,10 @@ window.HedongHUD = (() => {
 
     let lastNow = performance.now();
 
-    function resetActorMotionOnVisibilityChange() {
-      renderer.resetActorMotion();
+    function resetFrameClockOnVisibilityChange() {
       lastNow = performance.now();
     }
-    document.addEventListener('visibilitychange', resetActorMotionOnVisibilityChange);
+    document.addEventListener('visibilitychange', resetFrameClockOnVisibilityChange);
 
     function tick(now) {
       if (destroyed) return;
@@ -8301,7 +8302,7 @@ window.HedongHUD = (() => {
       const dtMs = Math.min(80, elapsedMs);
       lastNow = now;
       try {
-        if (elapsedMs > 250) renderer.resetActorMotion();
+        // Keep the in-flight interpolated pose across dropped frames and backgrounding.
 
         if (!warJump && sim.speed > 0 && sim.phase === 'playing' && !sim.pendingFloodWarning && !actorsMgr.pendingThreat && !actorsMgr.pendingProtectorEvent && !actorsMgr.getProtectedAttackNotice() && !actorsMgr.getBanditExtortionNotice() && $('state-founding-modal').hidden && $('money-recruit-modal').hidden && ($('batch-transfer-modal')?.hidden !== false) && ($('vassal-action-confirm-modal')?.hidden !== false) && !actorsMgr.pendingConquest && !actorsMgr.pendingMajorVictory && !eventEngine.pendingEvent) {
           const msPerDay = getMsPerDay(sim.speed);
