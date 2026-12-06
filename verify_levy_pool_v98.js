@@ -53,7 +53,7 @@ const yi = sim.settlementById.get('cap_yi');
 const luoyiCap = sim.getSettlementMaxArmyCap(luoyi);
 const quwoCap = sim.getSettlementMaxArmyCap(quwo);
 const yiCap = sim.getSettlementMaxArmyCap(yi);
-assert.ok(luoyiCap > 1500 && luoyiCap < 3200, `洛邑应受礼尊兵微(0.38)限制，当前=${luoyiCap}`);
+assert.ok(luoyiCap > 1500 && luoyiCap < 3600, `洛邑应受王室东迁困顿(开局0.50)限制，当前=${luoyiCap}`);
 assert.ok(quwoCap > yiCap * 1.8, `曲沃(${quwoCap})应明显强于动荡期翼城(${yiCap})`);
 
 // 4. 起兵耗粮按人数缩放 + 现役季耗军粮 + 超20%动员农耕折减加重

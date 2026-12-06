@@ -2885,7 +2885,7 @@ window.HedongHUD = (() => {
         ? (sim.settlementById.get(s.protectorId)?.name || (s.protectorId === 'town_quwo' ? '曲沃邑' : '解邑城'))
         : '解邑城';
       const isHegemonCap = s && sim.isHegemonCapital ? sim.isHegemonCapital(s) : false;
-      const gInspInfo = (s && !s.is_reserved_slot && (s.tier || 1) >= 4 && typeof actorsMgr.getSettlementGarrisonDisplayInfo === 'function')
+      const gInspInfo = (s && !s.is_reserved_slot && ((s.tier || 1) >= 4 || actorsMgr.isPolityCurrentCapital?.(s)) && typeof actorsMgr.getSettlementGarrisonDisplayInfo === 'function')
         ? actorsMgr.getSettlementGarrisonDisplayInfo(s)
         : null;
       const inspDefTag = gInspInfo
@@ -2902,9 +2902,9 @@ window.HedongHUD = (() => {
                     : s.isVassal
                       ? `外姓附庸（忠诚 ${s.vassalLoyalty ?? 72}）`
                     : (s.id === 'cap_luoyi' || s.subType === 'royal_capital')
-                      ? 'T7 王畿·周王城（东周王畿 · 紫金宫阙 · 禁卫严防）'
+                      ? `T7 王畿·周王城（东周王畿 · 紫金宫阙 · 禁卫严防${inspDefTag}）`
                       : isHegemonCap
-                        ? '🏆 T7 春秋霸主盟都（T6 诸侯国都基底 · 军政财用冠绝诸侯）'
+                        ? `🏆 T7 春秋霸主盟都（T6 诸侯国都基底 · 军政财用冠绝诸侯${inspDefTag}）`
                         : ((Number(s.tier) || 1) >= 6 || s.hierarchy === 'capital')
                           ? `T6 诸侯国都（朱金 · 重城外廓${inspDefTag}）`
                           : (sim.isOriginalMajorCapital(s) || sim.isOriginalMajorTown(s) || s.hierarchy === 'city' || (Number(s.tier) || 1) === 5)
@@ -2912,7 +2912,7 @@ window.HedongHUD = (() => {
                             : (s.hierarchy === 'town' || (Number(s.tier) || 1) === 4)
                               ? `T4 邑（夯土城垣${inspDefTag}）`
                               : ((Number(s.tier) || 1) === 3 && String(s.id || '').startsWith('town_'))
-                                ? 'T3 边鄙要塞（雄关甲士守御）'
+                                ? `T3 边鄙要塞（雄关甲士守御${inspDefTag}）`
                                 : (s.subType === 'stronghold' || s.owner === 'haochi_npc')
                                   ? 'T3 垒壁大鄙（孤立重防）'
                                   : s.subType === 'direct'
@@ -4250,6 +4250,8 @@ window.HedongHUD = (() => {
         <span class="c-badge">我军士气「${pMorSpec.label}」攻×${pMorSpec.atkMult.toFixed(2)} 损×${pMorSpec.defTakenMult.toFixed(2)}</span>
         ${c.ambushTriggered ? '<span class="c-badge">伏击先手：首日攻+35%</span>' : ''}
         ${c.surpriseTriggered ? '<span class="c-badge">近距奇袭：首日攻+35% 敌士气-20</span>' : ''}
+        ${c.assaultState?.player?.queued ? '<span class="c-badge formation-exposed">我军全军突击（本回合：攻+20% 前排承伤+25%）</span>' : ''}
+        ${c.assaultState?.enemy?.queued ? '<span class="c-badge formation-exposed">敌军全军突击（本回合：攻+20% 前排承伤+25%）</span>' : ''}
         ${sim.fortifySeasonsLeft > 0 ? '<span class="c-badge">闭栅减伤：伤亡-28%</span>' : ''}
       `;
       const widthLineEl = $('combat-width-line');
@@ -4280,10 +4282,40 @@ window.HedongHUD = (() => {
       }
 
       const autonomous = spectator || Boolean(c.historicalWarId || actorsMgr._campaignFor(c.campaignId)?.sponsorId);
+      const activeStance = c.stance === 'hold' ? 'hold' : 'steady';
       document.querySelectorAll('.cmd-btn[data-stance]').forEach((btn) => {
-        btn.classList.toggle('active', (c.stance || 'steady') === btn.dataset.stance);
+        btn.classList.toggle('active', activeStance === btn.dataset.stance);
         btn.disabled = autonomous;
       });
+      const assaultBtn = $('btn-combat-assault');
+      const assaultHint = $('combat-assault-hint');
+      if (assaultBtn) {
+        const aStatus = typeof actorsMgr.getAllOutAssaultStatus === 'function'
+          ? actorsMgr.getAllOutAssaultStatus(c, 'player')
+          : { ok: false, reasonCode: 'no_combat', msg: '不可用', used: false, queued: false, extraMoraleCap: 8 };
+        assaultBtn.classList.toggle('active', Boolean(aStatus.queued));
+        assaultBtn.classList.toggle('assault-armed', Boolean(aStatus.queued));
+        assaultBtn.classList.toggle('assault-used', Boolean(aStatus.used && !aStatus.queued));
+        assaultBtn.disabled = autonomous || !aStatus.ok;
+        assaultBtn.title = autonomous
+          ? (c.historicalWarId ? '交战诸侯自主指挥' : '发兵属邑自行指挥')
+          : aStatus.msg;
+        if (assaultHint) {
+          if (autonomous) {
+            assaultHint.textContent = c.historicalWarId ? '诸侯自主指挥' : '属邑自行指挥';
+          } else if (aStatus.queued) {
+            assaultHint.textContent = '本回合生效(攻+20%/前排伤+25%)';
+          } else if (aStatus.used) {
+            assaultHint.textContent = '本场已用(不可刷新)';
+          } else if (aStatus.reasonCode === 'low_morale') {
+            assaultHint.textContent = `士气须≥60(现${aStatus.morale})`;
+          } else if (aStatus.reasonCode === 'front_depleted') {
+            assaultHint.textContent = `前排须≥${aStatus.minFrontHp}(现${aStatus.frontHp})`;
+          } else {
+            assaultHint.textContent = `-8士气 攻+20% 前排伤+25% 压≤${aStatus.extraMoraleCap}`;
+          }
+        }
+      }
       const retBtn = $('btn-combat-retreat');
       const retHint = $('combat-retreat-hint');
       if (retBtn) {
@@ -8032,7 +8064,8 @@ window.HedongHUD = (() => {
           const r = actorsMgr.retreatFromCombat(actorsMgr.focusedCombatId);
           if (!r.ok && r.msg) sim.pushEvent(r.msg);
         } else if (btn.dataset.cmd) {
-          actorsMgr.issueCombatCommand(btn.dataset.cmd);
+          const r = actorsMgr.issueCombatCommand(btn.dataset.cmd);
+          if (r && !r.ok && r.msg) sim.pushEvent(r.msg);
         }
         _checkCombatInjuryEventHook();
         refreshAll();
