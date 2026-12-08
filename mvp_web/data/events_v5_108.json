@@ -4322,19 +4322,19 @@
       "preferredSeason": 0,
       "triggerDay": 18,
       "targetId": "cap_yi",
-      "badge": "庄伯伐翼",
+      "badge": "孝侯之变",
       "urgency": "warn",
-      "forecastTitle": "【前 724 年】曲沃庄伯伐翼 · 弑晋孝侯",
-      "forecastTiming": "第 7 年 · 公元前 724 年（庄伯首次大举攻翼）",
+      "forecastTitle": "【前 724 年】晋孝侯遇弑 · 晋人立鄂侯",
+      "forecastTiming": "第 7 年 · 公元前 724 年（晋室继位之变）",
       "historySummary": "《史记·晋世家》：晋孝侯十五年（前724年），曲沃庄伯弑其君晋孝侯于翼；晋人攻庄伯，庄伯复入曲沃，晋人复立孝侯子郄为君，是为鄂侯。",
-      "title": "【纪年 · 前 724 年】曲沃庄伯伐翼 · 弑晋孝侯",
-      "desc": "公元前 724 年，曲沃庄伯趁翼城宗室虚弱挥师北上，大破翼城近郊！翼城旧贵誓死不服、急遣使者求援河东，曲沃亦暗派行人试探我宗意向。",
-      "altPlayerInvolvedTitle": "【纪年 · 前 724 年】曲沃再起兵锋 · 翼城余震",
-      "altPlayerInvolvedDesc": "公元前 724 年，曲沃庄伯欲效先父旧谋北图晋宗，然河东局势已因我宗崛起而生变。翼曲使者并至，皆望我宗表明立场。",
+      "title": "【纪年 · 前 724 年】晋孝侯遇弑 · 晋人立鄂侯",
+      "desc": "公元前 724 年，晋孝侯遇弑。晋人拥立鄂侯，翼城与曲沃的宗争仍未平息。",
+      "altPlayerInvolvedTitle": "【纪年 · 前 724 年】晋室继位之变 · 翼城余震",
+      "altPlayerInvolvedDesc": "公元前 724 年，晋室继位之争波及河东。翼曲使者并至，皆望我宗表明立场。",
       "choices": [
         {
-          "label": "输粮助翼、声援晋室大宗，遏止庄伯擅兵",
-          "desc": "翼城免于本轮失血、好感 +25、威望 +16（曲沃好感 -20）",
+          "label": "输粮助翼、声援晋室大宗",
+          "desc": "翼城好感 +25、威望 +16（曲沃好感 -20）",
           "effects": {
             "grain": -80,
             "prestige": 16,
@@ -4342,8 +4342,8 @@
           }
         },
         {
-          "label": "暗通曲沃庄伯、供其军资，坐视翼城失血",
-          "desc": "获军需酬金 +70 财，曲沃好感 +25（翼城好感 -20 且动荡加剧）",
+          "label": "暗通曲沃庄伯、输送物资",
+          "desc": "获酬金 +70 财，曲沃好感 +25（翼城好感 -20）",
           "effects": {
             "grain": -45,
             "wealth": 70,
@@ -4352,11 +4352,10 @@
           }
         },
         {
-          "label": "严守疆界中立观变，广纳翼城避乱流民",
-          "desc": "翼曲按史实拉锯、晋人复立鄂侯；我宗收容流民 +3 外姓户、稳定 +3",
+          "label": "严守疆界，中立观变",
+          "desc": "晋人拥立鄂侯；我宗稳定 +3",
           "effects": {
             "stability": 3,
-            "ext_households": 3,
             "chronicleAction": "y724_neutral"
           }
         }
@@ -4376,9 +4375,9 @@
       "urgency": "warn",
       "forecastTitle": "【前 718 年】曲沃伐翼与周室介入",
       "forecastTiming": "第 13 年 · 公元前 718 年（曲沃庄伯伐翼 · 周室干预）",
-      "historySummary": "《左传·隐公五年》：曲沃庄伯以郑、邢伐翼，周桓王使尹氏、武氏助翼侯，翼侯奔随；后虢公伐曲沃而立哀侯于翼。",
+      "historySummary": "《左传·隐公五年》：春，曲沃庄伯以郑、邢伐翼，翼侯奔随；秋，周王命虢公伐曲沃，立哀侯于翼。",
       "title": "【纪年 · 前 718 年】曲沃伐翼与周室介入",
-      "desc": "公元前 718 年，曲沃大举兵围翼城，周桓王命尹氏、武氏并合随邑、虢公之力东来介入！翼曲双宗激战震动晋南官道，我宗须定应付之策。",
+      "desc": "公元前 718 年，曲沃大举兵围翼城。若翼城失守，晋侯将出奔告急；王命最早待秋季才会下达。我宗须定应对之策。",
       "altPlayerInvolvedTitle": "【纪年 · 前 718 年】周使东临 · 晋室双宗余波",
       "altPlayerInvolvedDesc": "公元前 718 年，本该曲沃伐翼，然我宗已早一步经营翼曲重地！周室使者东来审度河东名分，四方邑镇皆观我方表态。",
       "choices": [
@@ -4422,16 +4421,16 @@
       "yearBce": 705,
       "minYear": 26,
       "maxYear": 28,
-      "preferredSeason": 1,
+      "preferredSeason": 3,
       "triggerDay": 15,
       "targetId": "cap_yi",
       "badge": "武公崛起",
       "urgency": "warn",
       "forecastTitle": "【前 705 年】曲沃武公诱杀小子侯 · 周室渐衰",
       "forecastTiming": "第 26 年 · 公元前 705 年（中兴翼城最后窗口）",
-      "historySummary": "《左传·桓公七年》：曲沃武公诱晋小子侯杀之，周桓王虽再命虢仲立晋侯缗于翼，然王室威权日衰，晋大宗元气已难复振。",
+      "historySummary": "《左传·桓公七年》：冬，曲沃武公诱杀晋小子侯；次年冬，周王命虢仲复立晋侯缗。",
       "title": "【纪年 · 前 705 年】曲沃武公诱杀小子侯 · 周室渐衰",
-      "desc": "公元前 705 年，曲沃武公称雄晋南，诱杀翼城小子侯！周室虽再遣虢仲复立晋侯缗，然天子威权已大不如前。若欲保翼城大宗中兴，此乃最后良机；若欲顺势结交新主，亦在今朝。",
+      "desc": "公元前 705 年，曲沃武公称雄晋南，诱杀翼城小子侯！周室此时尚未发出复立晋侯缗的王命。若欲保翼城大宗中兴，此乃最后良机；若欲顺势结交新主，亦在今朝。",
       "altPlayerInvolvedTitle": "【纪年 · 前 705 年】曲沃武公遣使议盟",
       "altPlayerInvolvedDesc": "公元前 705 年，曲沃武公威震汾涑，然见我宗雄踞河东，特遣重使前来商议翼曲未来归属。",
       "choices": [
@@ -4455,8 +4454,8 @@
           }
         },
         {
-          "label": "按兵不动、静观晋侯缗勉力支撑",
-          "desc": "翼城再历失血与动荡升级，我宗稳步蓄力（+55 科研、+4 稳定）",
+          "label": "按兵不动、静观晋室继位",
+          "desc": "晋室再遇继位之变，我宗稳步蓄力（+55 科研、+4 稳定）",
           "effects": {
             "stability": 4,
             "tech_pts": 55,
@@ -4520,16 +4519,16 @@
       "targetId": "cap_yi",
       "badge": "晋鼎重定",
       "urgency": "warn",
-      "forecastTitle": "【前 679 年】曲沃代翼 · 武公受命为晋侯",
+      "forecastTitle": "【前 679 年】曲沃再举 · 并晋与册命",
       "forecastTiming": "第 52 年 · 公元前 679 年（曲沃并翼）",
       "historySummary": "前 679—前 678 年曲沃武公克翼并献宝器于周釐王，获命一军为晋侯，历时六十余年之曲沃代翼至此成局。",
-      "title": "【纪年 · 前 679 年】曲沃代翼 · 武公受命为晋侯",
-      "desc": "晋室内争终见分晓！曲沃军势北上收束翼城与故绛残部，周釐王亦遣使东来赐命。晋国正朔新定，河东商路与邻邦格局随之一变。",
-      "altPlayerInvolvedTitle": "【纪年 · 前 679 年】周釐王遣使东巡 · 晋南名分重议",
-      "altPlayerInvolvedDesc": "时至公元前 679 年，河东雄强已非昔比！周天子使者渡河东来查验晋南诸城邑版籍，我宗正当趁势确立宗主威仪。",
+      "title": "【纪年 · 前 679 年】曲沃再举 · 并晋与册命",
+      "desc": "曲沃武公准备再出兵争晋。翼城及晋廷的归属由实战决定，不能因纪事选择易主；只有曲沃取胜，才可等待周釐王册命。",
+      "altPlayerInvolvedTitle": "【纪年 · 前 679 年】晋南局势 · 翼曲名分重议",
+      "altPlayerInvolvedDesc": "时至公元前 679 年，河东格局已变。我宗可自定外交立场，翼曲归属以当前领地与实战为准。",
       "choices": [
         {
-          "label": "奉璧贺礼通好新晋侯，换取绛曲商道畅行",
+          "label": "遣使通好，维护晋南商道",
           "desc": "破财修好，稳固北方商渡往来",
           "effects": {
             "wealth": -80,
@@ -4555,7 +4554,7 @@
       "yearBce": 661,
       "minYear": 70,
       "maxYear": 71,
-      "preferredSeason": 0,
+      "preferredSeason": 3,
       "triggerDay": 15,
       "targetId": "town_huo",
       "badge": "拓疆战端",
@@ -4651,7 +4650,7 @@
       "yearBce": 658,
       "minYear": 73,
       "maxYear": 75,
-      "preferredSeason": 0,
+      "preferredSeason": 1,
       "triggerDay": 15,
       "targetId": "v_maojin",
       "badge": "假途前哨",
@@ -4801,7 +4800,7 @@
       "yearBce": 649,
       "minYear": 82,
       "maxYear": 84,
-      "preferredSeason": 0,
+      "preferredSeason": 1,
       "triggerDay": 12,
       "targetId": "cap_luoyi",
       "badge": "勤王诏",
@@ -4896,7 +4895,7 @@
       "yearBce": 641,
       "minYear": 90,
       "maxYear": 92,
-      "preferredSeason": 0,
+      "preferredSeason": 3,
       "triggerDay": 12,
       "targetId": "town_liang",
       "badge": "河西纪年",

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111416">
-  <title>河东残鼎 v0.1.6 · 春秋河东大战略</title>
+  <title>河东残鼎 v0.1.6.4 · 春秋河东大战略</title>
   <link rel="icon" type="image/png" href="assets/ui/hedong_crest.png">
   <link rel="stylesheet" href="styles.css">
   <script src="data/balance_config_v5.js" defer></script>
@@ -45,7 +45,7 @@
         <div>
           <p class="cover-kicker">春秋 · 公元前 730—前 640 年</p>
           <h1>河东残鼎</h1>
-          <p class="title-version">v0.1.6 立体山河 · 桌面与网页双端同版</p>
+          <p class="title-version">v0.1.6.4 · 河东诸国与村落攻防</p>
         </div>
       </div>
 
@@ -829,10 +829,22 @@
                 <div class="sub-tabpanel" id="subpanel-govern-build" role="tabpanel" aria-labelledby="subtab-govern-build" data-subpanel="govern:build" hidden>
                   <div class="govern-actions-grid">
                     <button class="act-btn primary-cta" id="btn-upgrade-main" type="button">
-                      <span class="act-head"><b>营建升阶主邑</b><span class="badge-tag" id="upgrade-main-badge">T1→T2</span></span>
+                      <span class="act-head"><b id="upgrade-main-title">营建升阶主邑</b><span class="badge-tag" id="upgrade-main-badge">T1→T2</span></span>
                       <small id="upgrade-main-desc">需达人口与资财条件</small>
                     </button>
                   </div>
+                  <section class="npc-card" id="govern-infrastructure" aria-label="城防与防汛工程" hidden>
+                    <div class="act-head"><b>城墙营造</b><span class="badge-tag" id="govern-wall-level">Lv.0</span></div>
+                    <p class="hint-text" id="govern-wall-info"></p>
+                    <p class="hint-text" id="govern-wall-next" aria-live="polite" hidden></p>
+                    <button class="npc-btn gold" id="govern-wall-upgrade" type="button" aria-describedby="govern-wall-next" hidden>修筑城墙</button>
+                    <div class="sub-block" id="govern-dike-block">
+                      <div class="act-head"><b>城堤防汛</b><span class="badge-tag" id="govern-dike-level">Lv.0</span></div>
+                      <p class="hint-text" id="govern-dike-info"></p>
+                      <p class="hint-text" id="govern-dike-next" aria-live="polite" hidden></p>
+                      <button class="npc-btn" id="govern-dike-upgrade" type="button" aria-describedby="govern-dike-next" hidden>修筑城堤</button>
+                    </div>
+                  </section>
                   <div class="road-project-box" id="road-project-box">
                     <div class="road-project-head">
                       <span id="road-project-title">可修通途：接通官道</span>
@@ -1193,7 +1205,7 @@
                 <div class="tech-tree-grid" id="tech-tree-grid"></div>
                 <div class="tech-detail-bar" id="tech-detail-bar">
                   <b id="tech-detail-title">点选任意可研科技切换主研方向</b>
-                  <small id="tech-detail-desc">共三线十三项工艺（含舟楫渡河术）；亦可在「方舆 · 商学」遣子弟游学或偷师加速研习。</small>
+                  <small id="tech-detail-desc">营造技术可解锁堤防和城墙，施工仍需分别动工；亦可在「方舆 · 商学」游学或偷师。</small>
                 </div>
               </div>
 
@@ -1358,7 +1370,28 @@
                   <p class="hint-text" id="inspect-capital-move-desc"></p>
                   <button type="button" class="npc-btn" id="inspect-capital-make-room">调户腾位</button>
                   <p class="hint-text" id="inspect-capital-make-room-desc"></p>
+                  <h4>本邑征召</h4>
+                  <label>人数 <input type="number" id="direct-draft-men" min="1" value="1" step="1"></label>
+                  <label>其中弓手 <input type="number" id="direct-draft-archers" min="0" value="0" step="1"></label>
+                  <p class="hint-text" id="direct-draft-summary"></p>
+                  <button type="button" class="npc-btn warn" id="direct-draft-submit">本邑集结</button>
+                  <p class="hint-text" id="direct-resource-summary"></p>
+                  <label>调拨物资 <select id="direct-resource-kind"><option value="grain">粮</option><option value="salt">盐</option><option value="wood">木</option><option value="copper">铜</option><option value="wealth">财</option></select></label>
+                  <input id="direct-resource-qty" type="number" min="1" value="100" aria-label="调拨数量">
+                  <button type="button" class="npc-btn" id="direct-resource-send">调运到主邑</button>
                 </div>
+                <section class="npc-card" id="inspect-infrastructure" aria-label="城防与防汛工程" hidden>
+                  <div class="act-head"><b>城墙营造</b><span class="badge-tag" id="inspect-wall-level">Lv.0</span></div>
+                  <p class="hint-text" id="inspect-wall-info"></p>
+                  <p class="hint-text" id="inspect-wall-next" aria-live="polite" hidden></p>
+                  <button class="npc-btn gold" id="inspect-wall-upgrade" type="button" aria-describedby="inspect-wall-next" hidden>修筑城墙</button>
+                  <div class="sub-block" id="inspect-dike-block">
+                    <div class="act-head"><b>城堤防汛</b><span class="badge-tag" id="inspect-dike-level">Lv.0</span></div>
+                    <p class="hint-text" id="inspect-dike-info"></p>
+                    <p class="hint-text" id="inspect-dike-next" aria-live="polite" hidden></p>
+                    <button class="npc-btn" id="inspect-dike-upgrade" type="button" aria-describedby="inspect-dike-next" hidden>修筑城堤</button>
+                  </div>
+                </section>
                 <!-- 附庸 / 宗亲分封治理 -->
                 <div class="sub-block" id="vassal-manage-wrap" style="margin-top:0;padding-top:0;border-top:0" hidden>
                   <div class="sub-title">
@@ -1410,6 +1443,7 @@
                     </div>
                     <button class="npc-btn primary-cta" id="btn-vassal-levy" type="button">⚔ 征召独立属邑协军（本邑出兵 · 每年 1 次）</button>
                     <button class="npc-btn" id="btn-vassal-disband" type="button" hidden>🌾 遣散本邑在外协军</button>
+                    <button class="npc-btn" id="btn-administer-direct" type="button" hidden>改设直属</button>
                     <button class="npc-btn warn" id="btn-vassal-release" type="button" hidden>🕊 解除外姓附庸（释放 1 席）</button>
                     <p class="hint-text" id="vassal-manage-note">外姓附庸计入名额上限；宗亲分封不占附庸名额，且岁贡与协军独立成军。</p>
                   </div>
