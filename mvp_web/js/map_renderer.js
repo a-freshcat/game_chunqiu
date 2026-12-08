@@ -27,6 +27,8 @@ window.HedongRenderer = (() => {
     state_zhou:       [196, 168, 90, 46],
     state_liang:      [201, 155, 91, 46],
     state_rui:        [107, 155, 184, 46],
+    state_xun:        [153, 174, 97, 46],
+    state_jia:        [182, 122, 131, 46],
     stronghold:       [204, 118, 36, 48],
     neutral:          [206, 162, 52, 42],
     hostile:          [214, 48, 40, 50],
@@ -51,6 +53,8 @@ window.HedongRenderer = (() => {
     state_zhou:       [188, 156, 78],
     state_liang:      [201, 155, 91],
     state_rui:        [107, 155, 184],
+    state_xun:        [153, 174, 97],
+    state_jia:        [182, 122, 131],
     stronghold:       [198, 108, 30],
     neutral:          [194, 144, 40],
     hostile:          [216, 44, 36],
@@ -73,6 +77,8 @@ window.HedongRenderer = (() => {
     state_zhou: '#d2b262',
     state_liang: '#c99b5b',
     state_rui:   '#6b9bb8',
+    state_xun:   '#99ae61',
+    state_jia:   '#b67a83',
     stronghold: '#d69852',
     neutral:    '#dfb856',
     hostile:    '#ff4e3e',
@@ -180,11 +186,12 @@ window.HedongRenderer = (() => {
   // Single pixel implementation for both synchronous rendering and the spectator worker.
   function rasterTerritory(job, grid, edges, data, mf, distBuf) {
     const { gridW, gridH, miniW, miniH, filterMode, fillR, fillG, fillB, fillA,
-      borderR, borderG, borderB, visFlag, regionGroup, isWaste } = job;
+      borderR, borderG, borderB, visFlag, regionGroup, isWaste, freshMask } = job;
     const total = gridW * gridH;
     const isPolitical = filterMode === 'political';
-    if (isPolitical) distBuf.fill(255);
+    if (isPolitical || freshMask) distBuf.fill(255);
     let frontier = [];
+    let lakeFront = [];
 
     for (let i = 0; i < total; i++) {
       const pid = grid[i];
@@ -212,7 +219,19 @@ window.HedongRenderer = (() => {
       let b = fillB[pid];
       let a = fillA[pid];
 
-      if (isPolitical) {
+      const lake = freshMask?.[pid];
+      if (lake) {
+        const x = i % gridW, y = (i / gridW) | 0;
+        if (x === 0 || x === gridW - 1 || y === 0 || y === gridH - 1
+          || !freshMask[grid[i - 1]] || !freshMask[grid[i + 1]]
+          || !freshMask[grid[i - gridW]] || !freshMask[grid[i + gridW]]) {
+          distBuf[i] = 0;
+          lakeFront.push(i);
+        }
+        const fine = ((x * 17 + y * 11 + Math.imul(x, y)) & 7) - 3;
+        r = 38 + fine; g = 112 + fine; b = 139 + fine; a = 232;
+      }
+      if (isPolitical && !lake) {
         const grp = regionGroup[pid];
         if (grp > 0 && pid !== 2) {
           const x = i % gridW;
@@ -312,6 +331,32 @@ window.HedongRenderer = (() => {
     }
 
 
+    // Shore depth is computed on the visible lake mask, not inside individual province polygons.
+    // Limit the work to twelve raster pixels of shoreline and reuse the territory worker.
+    if (freshMask) {
+      const shoreSteps = 12;
+      for (let step = 0; step < shoreSteps && lakeFront.length; step++) {
+        const next = [];
+        const t = step / shoreSteps;
+        for (const i of lakeFront) {
+          const x = i % gridW, y = (i / gridW) | 0, o = i * 4;
+          const texture = ((x * 17 + y * 11 + Math.imul(x, y)) & 7) - 3;
+          const fog = visFlag[grid[i]] === 1;
+          const r = 110 - 72*t + texture, g = 168 - 56*t + texture, b = 162 - 23*t + texture;
+          data[o] = fog ? r*0.6 + 5 : r;
+          data[o + 1] = fog ? g*0.6 + 5 : g;
+          data[o + 2] = fog ? b*0.6 + 4 : b;
+          data[o + 3] = fog ? Math.max(108, 108 + 124 * Math.min(1, (step+1)/7)) : 85 + 147 * Math.min(1, (step+1)/7);
+          if (step + 1 >= shoreSteps) continue;
+          if (x > 0 && distBuf[i-1] === 255 && freshMask[grid[i-1]]) { distBuf[i-1] = step+1; next.push(i-1); }
+          if (x+1 < gridW && distBuf[i+1] === 255 && freshMask[grid[i+1]]) { distBuf[i+1] = step+1; next.push(i+1); }
+          if (y > 0 && distBuf[i-gridW] === 255 && freshMask[grid[i-gridW]]) { distBuf[i-gridW] = step+1; next.push(i-gridW); }
+          if (y+1 < gridH && distBuf[i+gridW] === 255 && freshMask[grid[i+gridW]]) { distBuf[i+gridW] = step+1; next.push(i+gridW); }
+        }
+        lakeFront = next;
+      }
+    }
+
     // 同步小地图战争迷雾遮罩
     const sxStep = gridW / miniW;
     const syStep = gridH / miniH;
@@ -346,8 +391,8 @@ window.HedongRenderer = (() => {
     };
   }
   class MapRenderer {
-    static polityNames = { jieyi: '解邑', quwo: '晋 · 曲沃', jin_yi: '晋 · 翼', state_yu: '虞', state_guo: '虢',
-      state_zhou: '东周', state_qin: '秦', state_liang: '梁', state_rui: '芮',
+    static polityNames = { jieyi: '解邑', quwo: '曲沃', jin_yi: '晋 · 翼', state_yu: '虞', state_guo: '虢',
+      state_zhou: '东周', state_qin: '秦', state_liang: '梁', state_rui: '芮', state_xun: '荀', state_jia: '贾',
       state_geng: '耿', state_wei: '魏', state_huo: '霍' };
 
     constructor(canvas, minimapCanvas, sim, actorsMgr, atlas, callbacks) {
@@ -477,7 +522,7 @@ window.HedongRenderer = (() => {
       });
 
       const [relief, flood, settleAtlas, settleAtlasV62, capitalAtlasV9, unitAtlas, provImg] = await Promise.all([
-        loadImg('assets/hedong_v5_base_relief.png'),
+        loadImg('assets/hedong_v5_base_relief.webp'),
         loadImg('assets/hedong_v5_flood_overlay.png'),
         loadImg('assets/atlas_settlements_v5.png'),
         loadImg('assets/atlas_settlements_v6_2.png'),
@@ -831,6 +876,7 @@ window.HedongRenderer = (() => {
                 this.overlayImgData = new ImageData(result.overlay, entry.job.gridW, entry.job.gridH);
                 this.miniFogImgData = new ImageData(result.mini, entry.job.miniW, entry.job.miniH);
                 this.overlayCtx.putImageData(this.overlayImgData, 0, 0);
+                this._baseOverlayEpoch = (this._baseOverlayEpoch || 0) + 1;
                 this.miniFogCtx.putImageData(this.miniFogImgData, 0, 0);
                 state.recycled = { overlay: oldOverlay, mini: oldMini };
                 this._territoryRasterCompleted = (this._territoryRasterCompleted || 0) + 1;
@@ -870,6 +916,7 @@ window.HedongRenderer = (() => {
       const visFlag = new Uint8Array(maxId); // 0=未探迷雾 1=已探暗影 2=视野明朗
       const regionGroup = new Uint16Array(maxId);
       const isWaste = new Uint8Array(maxId);
+      const freshMask = new Uint8Array(maxId);
 
       const isFounding = this.sim.phase === 'founding';
       const sIdMap = new Map();
@@ -897,6 +944,7 @@ window.HedongRenderer = (() => {
         visFlag[p.id] = visible ? 2 : (explored ? 1 : 0);
 
         if (!explored) continue;
+        if (p.kind === 'fresh_lake' || p.is_fresh_lake) freshMask[p.id] = 1;
 
         let col = null;
         let bCol = null;
@@ -922,7 +970,6 @@ window.HedongRenderer = (() => {
             col = [188, 52, 42, 42];
             bCol = RELATION_BORDER_RGB.tribe;
           } else if (p.kind === 'fresh_lake' || p.is_fresh_lake) {
-            regionGroup[p.id] = 8900;
             col = [48, 134, 176, 215];
             bCol = [175, 228, 244];
           } else if (p.kind === 'wasteland') {
@@ -958,7 +1005,7 @@ window.HedongRenderer = (() => {
       }
 
       const job = { gridW, gridH, miniW, miniH, filterMode: this.filterMode, fillR, fillG, fillB, fillA,
-        borderR, borderG, borderB, visFlag, regionGroup, isWaste };
+        borderR, borderG, borderB, visFlag, regionGroup, isWaste, freshMask };
       const surface = this._territorySurface();
       // First draw, filter/zoom-band change, load, and non-spectator mode retain the immediate path.
       if (this._territoryDrawnSurface === surface && this._queueTerritoryRaster(job, surface)) {
@@ -972,6 +1019,7 @@ window.HedongRenderer = (() => {
       }
       rasterTerritory(job, this.provIdGrid, this.provEdgeMask, this.overlayImgData.data, this.miniFogImgData.data, this.territoryDistBuf);
       this.overlayCtx.putImageData(this.overlayImgData, 0, 0);
+      this._baseOverlayEpoch = (this._baseOverlayEpoch || 0) + 1;
       this.miniFogCtx.putImageData(this.miniFogImgData, 0, 0);
       this._territoryDrawnSurface = surface;
 
@@ -1441,7 +1489,7 @@ window.HedongRenderer = (() => {
       if (actor.faction === 'jieyi') {
         return this.sim.diplomacy.jieyi === 'hostile' ? 'hostile' : 'friendly';
       }
-      if (['quwo', 'jin_yi', 'state_huo', 'state_geng', 'state_wei', 'state_yu', 'state_guo', 'state_qin', 'state_zhou', 'state_liang', 'state_rui'].includes(actor.faction)) {
+      if (['quwo', 'jin_yi', 'state_huo', 'state_geng', 'state_wei', 'state_yu', 'state_guo', 'state_qin', 'state_zhou', 'state_liang', 'state_rui', 'state_xun', 'state_jia'].includes(actor.faction)) {
         return this.sim.diplomacy[actor.faction] === 'hostile' ? 'hostile' : actor.faction;
       }
       return 'neutral';
@@ -2074,6 +2122,59 @@ window.HedongRenderer = (() => {
       }
     }
 
+    // Cache only the base, grid and political/terrain overlay in native canvas pixels.
+    // Troops, flood fade, roads and interaction feedback are still drawn live.
+    _paintBaseMapLayers(ctx) {
+      ctx.drawImage(this.imgs.relief, 0, 0, this.worldW, this.worldH);
+      if (this.provGridCanvas) {
+        const gridAlpha = MapRenderer.getGridLodAlpha(this.cam.zoom);
+        if (gridAlpha > 0.005) {
+          ctx.save();
+          ctx.globalAlpha = gridAlpha;
+          ctx.drawImage(this.provGridCanvas, 0, 0, this.worldW, this.worldH);
+          ctx.restore();
+        }
+      }
+      ctx.drawImage(this.overlayCanvas, 0, 0, this.worldW, this.worldH);
+    }
+
+    _getStationaryBaseView(w, h) {
+      if (this.filterMode !== 'political' || this._disableStationaryBaseForTest || this._stationaryBaseUnavailable || w * h > 9_000_000) return null;
+      const { x, y, zoom } = this.cam;
+      const viewKey = [w, h, x, y, zoom].join('|');
+      const key = [viewKey, this.filterMode, this._baseOverlayEpoch || 0,
+        this.ctx.imageSmoothingEnabled, this.ctx.imageSmoothingQuality].join('|');
+      const relief = this.imgs.relief;
+      const c = this._stationaryBase;
+      const sameView = this._stationaryLastView === viewKey;
+      this._stationaryLastView = viewKey;
+      if (c && c.key === key && c.relief === relief && c.grid === this.provGridCanvas && c.overlay === this.overlayCanvas) return c.canvas;
+      // Moving views that would use the cache once stay on the original path.
+      if (!sameView) return null;
+      const canvas = c?.canvas || document.createElement('canvas');
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      const g = canvas.getContext('2d');
+      if (!g) {
+        this._stationaryBaseUnavailable = true;
+        return null;
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.imageSmoothingEnabled = this.ctx.imageSmoothingEnabled;
+      g.imageSmoothingQuality = this.ctx.imageSmoothingQuality;
+      g.fillStyle = '#181a16';
+      g.fillRect(0, 0, w, h);
+      g.save();
+      g.translate(w * 0.5, h * 0.5);
+      g.scale(zoom, zoom);
+      g.translate(-x, -y);
+      this._paintBaseMapLayers(g);
+      g.restore();
+      this._stationaryBase = { key, canvas, relief, grid: this.provGridCanvas, overlay: this.overlayCanvas };
+      return canvas;
+    }
+
+
     render(nowSec, dtSec = 0.016) {
       if (!this.assetsReady) return;
       this.updateEdgeScroll(dtSec);
@@ -2094,25 +2195,19 @@ window.HedongRenderer = (() => {
       const ctx = this.ctx;
       const cw = this.canvas.width;
       const ch = this.canvas.height;
-      ctx.fillStyle = '#181a16';
-      ctx.fillRect(0, 0, cw, ch);
+      const cachedBase = this._getStationaryBaseView(cw, ch);
+      if (cachedBase) ctx.drawImage(cachedBase, 0, 0);
+      else {
+        ctx.fillStyle = '#181a16';
+        ctx.fillRect(0, 0, cw, ch);
+      }
 
       ctx.save();
       ctx.translate(cw * 0.5, ch * 0.5);
       ctx.scale(this.cam.zoom, this.cam.zoom);
       ctx.translate(-this.cam.x, -this.cam.y);
+      if (!cachedBase) this._paintBaseMapLayers(ctx);
 
-      ctx.drawImage(this.imgs.relief, 0, 0, this.worldW, this.worldH);
-      if (this.provGridCanvas) {
-        const gridAlpha = MapRenderer.getGridLodAlpha(this.cam.zoom);
-        if (gridAlpha > 0.005) {
-          ctx.save();
-          ctx.globalAlpha = gridAlpha;
-          ctx.drawImage(this.provGridCanvas, 0, 0, this.worldW, this.worldH);
-          ctx.restore();
-        }
-      }
-      ctx.drawImage(this.overlayCanvas, 0, 0, this.worldW, this.worldH);
 
       if (this.sim.floodLevel > 0.01 && this.floodOverlayHasPixels && this.floodOverlayCanvas) {
         ctx.save();
@@ -2132,11 +2227,18 @@ window.HedongRenderer = (() => {
       const hostilePulse = 0.48 + 0.28 * Math.sin(nowSec * 4.2);
       const isFounding = this.sim.phase === 'founding';
       const isMacroZoom = this.cam.zoom < 0.58;
+      // Cull only drawing, with a conservative margin for large artwork and labels.
+      // Never remove settlements from the world or from the minimap.
+      const viewHalfW = cw / (2 * this.cam.zoom);
+      const viewHalfH = ch / (2 * this.cam.zoom);
+      const outsideView = (x, y, margin) => !this._disableSettlementViewportCullForTest &&
+        (Math.abs(x - this.cam.x) > viewHalfW + margin || Math.abs(y - this.cam.y) > viewHalfH + margin);
 
       if (!isFounding) {
         for (const nc of this.sim.nomadCamps) {
           if (!this.sim.isExplored(nc.anchor_id) || nc.cleared) continue;
           const [cx, cy] = nc.pos_px;
+          if (outsideView(cx, cy, Math.max(540, (nc.roam_radius_px || 120) + 16, String(nc.name || '').length * 16 + 256))) continue;
           const isGreat = nc.nomadType === 'nomad_great' || nc.tier >= 3;
           const isBand = nc.nomadType === 'nomad_band' || nc.tier === 1;
           ctx.save();
@@ -2161,9 +2263,11 @@ window.HedongRenderer = (() => {
           }
           if (!(isMacroZoom && isBand)) {
             const nInfo = this.sim.getNomadTierInfo ? this.sim.getNomadTierInfo(nc) : { prefix: '敌 · ', troops: nc.troops || 50 };
-            const nTitle = `${nInfo.prefix}${nc.name} (${nInfo.troops}骑)`;
+            const crown = this.sim.nomadCourt?.holderId === nc.id;
+            const detail = this.sim.isVisible(nc.anchor_id) ? this.actorsMgr?.getNomadCampRiderBreakdown?.(nc) : null;
+            const nTitle = `${nInfo.prefix}${nc.name}${detail ? `（留营 ${detail.home} 骑）` : ''}`;
             if (isGreat) {
-              this._drawLabel(cx, cy + 20, `👑 ${nTitle}`, '#ffe6aa', 'rgba(78, 22, 14, 0.95)', '#ebb252');
+              this._drawLabel(cx, cy + 20, crown ? `👑 ${nTitle}` : nTitle, '#ffe6aa', 'rgba(78, 22, 14, 0.95)', '#ebb252');
             } else if (isBand) {
               this._drawLabel(cx, cy + 16, nTitle, '#dfd2b8', 'rgba(34, 30, 24, 0.90)', '#9e8e6e');
             } else {
@@ -2174,8 +2278,9 @@ window.HedongRenderer = (() => {
 
         for (const s of this.sim.settlements) {
           if (s.is_reserved_slot) continue;
-          if (!s.tiles.some((tid) => this.sim.isExplored(tid))) continue;
           const [cx, cy] = s.pos_px;
+          if (outsideView(cx, cy, Math.max(540, String(s.name || '').length * 16 + 256))) continue;
+          if (!s.tiles.some((tid) => this.sim.isExplored(tid))) continue;
 
           const rel = this.sim.getSettlementRelation(s);
           const capV9Key = this._getSettlementCapitalV9SpriteKey(s);
@@ -2294,7 +2399,7 @@ window.HedongRenderer = (() => {
             } else if (rel === 'jin_yi') {
               fg = '#ffdfbf';
               bg = s.subType === 'nominal' ? 'rgba(54, 34, 20, 0.88)' : 'rgba(58, 28, 14, 0.92)';
-            } else if (['state_huo', 'state_geng', 'state_wei', 'state_yu', 'state_guo', 'state_qin', 'state_zhou', 'state_liang', 'state_rui'].includes(rel)) {
+            } else if (['state_huo', 'state_geng', 'state_wei', 'state_yu', 'state_guo', 'state_qin', 'state_zhou', 'state_liang', 'state_rui', 'state_xun', 'state_jia'].includes(rel)) {
               fg = '#e4f2e8';
               bg = 'rgba(24, 40, 38, 0.90)';
             } else if (rel === 'stronghold') {
@@ -2399,7 +2504,9 @@ window.HedongRenderer = (() => {
           continue;
         }
         const vTier = this._getVisualArmyTier(a, rel);
-        const unitTypeKey = a.unitKey || a.spriteType || a.role || 'inf';
+        const unitTypeKey = a.historicalSiegeHost === true
+          ? 'historical_siege_host:' + (a.historicalSiegeMode === 'siege' ? 'siege' : 'march')
+          : (a.unitKey || a.spriteType || a.role || 'inf');
         const gKey = `${a.provId}::${vTier}::${a.faction || rel}::${unitTypeKey}`;
         let grp = stackGroupMap.get(gKey);
         if (!grp) {
@@ -2431,7 +2538,8 @@ window.HedongRenderer = (() => {
           ctx.restore();
         }
 
-        this._drawSprite(this.imgs.unitAtlas, frame, ax, ay + bobY, 0.76, a.facing === -1);
+        if (a.historicalSiegeHost === true) this._drawHistoricalSiegeHost(a, ax, ay + bobY, a.facing === -1, frame);
+        else this._drawSprite(this.imgs.unitAtlas, frame, ax, ay + bobY, 0.76, a.facing === -1);
 
         const isCmdHighlighted = grp.members.some(({ a: ma }) => Boolean(
           selCorpsId
@@ -2469,6 +2577,32 @@ window.HedongRenderer = (() => {
         this._drawMacroPolities();
       }
 
+      const siege=this.siegeApproachOverlay;
+      const siegeSeat=siege && this.sim.provById.get(siege.anchorId);
+      if(!isFounding&&siegeSeat?.centroid_px&&this.sim.isExplored(siegeSeat.id)){
+        const [sx,sy]=siegeSeat.centroid_px;
+        if(siege.path?.length){
+          ctx.save();
+          ctx.strokeStyle='#ffd174';ctx.lineWidth=3;ctx.setLineDash([7,5]);ctx.beginPath();
+          let first=true;
+          for(const id of siege.path){
+            const p=this.sim.provById.get(id);
+            if(!p?.centroid_px || !this.sim.isExplored(id)){first=true;continue;}
+            if(first){ctx.moveTo(...p.centroid_px);first=false;}else ctx.lineTo(...p.centroid_px);
+          }
+          ctx.stroke();ctx.restore();
+        }
+        for(const f of siege.fronts){
+          const p=this.sim.provById.get(f.tileId);
+          if(!p?.centroid_px || !this.sim.isExplored(p.id))continue;
+          const [x,y]=p.centroid_px;
+          const chosen=siege.chosen.indexOf(f.id), focus=chosen>=0||siege.hover===f.id;
+          const tint=f.pass?(focus?'#ffd174':'#b0d790'):'#b6a997';
+          ctx.save();ctx.strokeStyle=tint;ctx.lineWidth=focus?3:1.5;
+          ctx.setLineDash(f.pass?[]:[4,4]);ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(sx+(x-sx)*.35,sy+(y-sy)*.35);ctx.stroke();ctx.restore();
+          this._drawLabel(x,y-8,(chosen===0?'主攻 ':chosen===1?'侧攻 ':'')+(f.pass?'可攻':'封锁'), '#ffedc7','#292216',tint);
+        }
+      }
       const hiId = this.hoveredProvId || this.selectedProvId || this.foundPreviewProvId;
       if (hiId) {
         const hp = this.sim.provById.get(hiId);
@@ -2568,7 +2702,31 @@ window.HedongRenderer = (() => {
       this.ctx.drawImage(this.hoverTileCanvas, minX * scaleX, minY * scaleY, bw * scaleX, bh * scaleY);
     }
 
+    _drawHistoricalSiegeHost(actor, cx, cy, flip = false, frame = null) {
+      // Same atlas, anchor, facing and animation as a regular nomad rider.
+      if (!frame) return;
+      this._drawSprite(this.imgs.unitAtlas, frame, cx, cy, 0.76, flip);
+      const ctx = this.ctx;
+      const siege = actor.historicalSiegeMode === 'siege';
+      ctx.save();
+      ctx.translate(Math.round(cx + (flip ? 10 : -10)), Math.round(cy - 12));
+      ctx.scale(flip ? -1 : 1, 1);
+      // Compact pixel banner, no custom silhouette or enlarged shadow.
+      ctx.fillStyle = '#382719';
+      ctx.fillRect(0, -10, 2, 15);
+      ctx.fillRect(2, -10, 11, 6);
+      ctx.fillRect(2, -4, 9, 2);
+      ctx.fillStyle = siege ? '#b65f43' : '#8d4839';
+      ctx.fillRect(2, -9, 10, 2);
+      ctx.fillRect(2, -7, 7, 3);
+      ctx.fillRect(2, -4, 8, 1);
+      ctx.fillStyle = '#dabe85';
+      ctx.fillRect(2, -9, siege ? 7 : 4, 1);
+      ctx.restore();
+    }
+
     _getIndependentUnitSpriteType(actor) {
+      if (actor.historicalSiegeHost === true) return 'historical_siege_host';
       const { unitKey, role, spriteType } = actor;
       if (role === 'refugee') return 'actor_refugee';
       if (unitKey === 'unit_archer') return 'unit_archer';
@@ -2590,7 +2748,7 @@ window.HedongRenderer = (() => {
           || this.atlas.units[`actor_refugee__neutral__${state}`];
       }
       const fallback = actor.spriteType === 'unit_militia_wood' ? 'actor_levy_legacy' : actor.spriteType;
-      const kind = this._getIndependentUnitSpriteType(actor) || fallback;
+      const kind = actor.historicalSiegeHost === true ? 'unit_nomad' : (this._getIndependentUnitSpriteType(actor) || fallback);
       return this.atlas.units[`${kind}__${faction}__${state}`]
         || this.atlas.units[`${actor.spriteType}__${faction}__${state}`];
     }
@@ -2607,7 +2765,9 @@ window.HedongRenderer = (() => {
         const drawn = new Set();
         const roster = units?.length ? units : [{ id: primary?.id }];
         for (const entry of roster) {
-          const actor = entry.id === primary?.id ? primary : this.actorsMgr.actors.find((a) => a.id === entry.id);
+          const live = this.actorsMgr.actors.find((a) => a.id === entry.id);
+          const actor = entry.id === primary?.id
+            ? (live?.historicalSiegeHost === true ? live : primary) : live;
           if (!actor || (entry.liveHp ?? actor.hp) <= 0) continue;
           const kind = this._getIndependentUnitSpriteType(actor);
           if (!kind || drawn.has(kind)) continue;
@@ -2615,8 +2775,9 @@ window.HedongRenderer = (() => {
           const frame = this._getUnitSpriteFrame(actor, faction, state);
           const column = slot % 3;
           const rank = Math.floor(slot / 3);
-          this._drawSprite(this.imgs.unitAtlas, frame,
-            cx + direction * (61 + column * 58), cy + 16 + rank * 38, 0.76, direction === 1);
+          const x = cx + direction * (61 + column * 58), y = cy + 16 + rank * 38;
+          if (actor.historicalSiegeHost === true) this._drawHistoricalSiegeHost(actor, x, y, direction === 1, frame);
+          else this._drawSprite(this.imgs.unitAtlas, frame, x, y, 0.76, direction === 1);
           drawn.add(kind);
           slot++;
         }
@@ -2713,7 +2874,7 @@ window.HedongRenderer = (() => {
       for (const [polity, s] of [...this._macroSeats.entries()].sort((a, b) => b[1].tier - a[1].tier)) {
         const p = this.sim.provById.get(s.anchor_id);
         if (!p?.centroid_px) continue;
-        const text = polity === 'player' ? this.sim.getPlayerStateName() || '我方宗社' : MapRenderer.polityNames[polity] || s.name;
+        const text = polity === 'player' ? this.sim.getPlayerStateName() || '我方宗社' : (polity === 'quwo' ? this.sim.getQuwoPolityName?.() || '曲沃' : MapRenderer.polityNames[polity] || s.name);
         const [x, y] = p.centroid_px;
         const z = this.cam.zoom;
         const sx = (x - this.cam.x) * z + this.canvas.width / 2;
@@ -2770,7 +2931,8 @@ window.HedongRenderer = (() => {
       const ctx = this.ctx;
       const rel = this._getActorRelation(actor);
       const vTier = this._getVisualArmyTier(actor, rel);
-      const baseType = actor.unitKey === 'unit_archer' ? '弓'
+      const baseType = actor.historicalSiegeHost === true ? (actor.historicalSiegeMode === 'siege' ? '攻寨' : '联军')
+        : actor.unitKey === 'unit_archer' ? '弓'
         : this._getIndependentUnitSpriteType(actor) === 'unit_nomad' ? '骑' : actor.role === 'player_scout'
         ? (actor.reconTier === 'hunter' ? '猎户' : '斥')
         : ((actor.role === 'hunter_scout' || actor.role === 'town_scout')

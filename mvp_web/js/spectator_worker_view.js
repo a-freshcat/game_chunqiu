@@ -2,7 +2,7 @@
   'use strict';
   const el=id=>document.getElementById(id), canvas=el('map'), ctx=canvas.getContext('2d');
   const map={towns:new Map(),units:new Map(),camps:new Map()};
-  const relief=new Image();relief.src='assets/hedong_v5_base_relief.png';
+  const relief=new Image();relief.src='assets/hedong_v5_base_relief.webp';
   const cam={x:0,y:0,z:1};let fit=1,w=1,h=1,current,selected=null,drag=null,seq=0,ready=false,dirty=true;
   const frames=[],days=[]; let last=performance.now(), prevRender=0;
   const params=new URLSearchParams(location.search), smoke=params.has('smoke');

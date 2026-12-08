@@ -18,16 +18,27 @@ const siteGoal = (site) => ({ kind: 'settlement', id: site.id, uid: site.entityU
 function checkTroopReserve() {
   const { sim, actorsMgr: actors } = game();
   const camp = northCamp(sim);
-  assert.equal(camp.troops, 760);
+  const initialTroops = camp.troops;
+  assert.equal(initialTroops, 280);
+  assert.equal(actors._getNomadReserveFloor(camp), Math.floor(initialTroops * 0.33));
   assert.ok(sim.ensureNomadStock(camp).grain >= sim.getNomadGrainNeed(camp));
   const first = actors.spawnNomadRaider({ campId: camp.id, men: 40 });
   const second = actors.spawnNomadRaider({ campId: camp.id, men: 40 });
   assert.ok(first && second, 'Large camp can maintain multiple scout-sized raid units.');
   assert.notEqual(first.targetSettlementId, second.targetSettlementId);
-  assert.equal(actors._getNomadAvailableTroops(camp), Math.floor(760 * 0.8) - 80);
+  assert.equal(actors._getNomadDeployedMen(camp), 80);
+  assert.equal(
+    actors._getNomadAvailableTroops(camp),
+    initialTroops - actors._getNomadReserveFloor(camp) - 80,
+  );
   first.hp -= 9;
   actors._removeActor(first.id);
-  assert.equal(camp.troops, 751, 'Only actual losses are debited when the unit leaves the map.');
+  assert.equal(camp.troops, initialTroops - 9, 'Only actual losses are debited when the unit leaves the map.');
+  assert.equal(actors._getNomadDeployedMen(camp), 40, 'Returning/removed unit releases its deployed troop quota.');
+  assert.equal(
+    actors._getNomadAvailableTroops(camp),
+    camp.troops - actors._getNomadReserveFloor(camp) - 40,
+  );
 }
 
 function checkLightRaid() {
@@ -273,6 +284,18 @@ function checkBattleLootAfterReload() {
   assert.equal(1000 - restoredStock.grain, winningRaider.carryingLoot.grain);
   assert.equal(loadedLedger.find(expedition.warId).battles.length, 1);
   assert.equal(loadedLedger.find(expedition.warId).status, 'closed');
+  const war = loadedLedger.find(expedition.warId);
+  const sack = war.battles[0].raidSack;
+  assert.ok(sack.captured > 0);
+  assert.equal(war.participants.di_tribes.grain, winningRaider.carryingLoot.grain);
+  const destination = northCamp(loadedSim);
+  const campPopBefore = destination.households;
+  winningRaider.provId = destination.anchor_id;
+  loadedActors._finishNomadRaiderDay(winningRaider);
+  assert.equal(destination.households - campPopBefore, sack.captured);
+  assert.equal(destination.seasonCaptivesIn, sack.captured);
+  assert.equal(sack.delivered, sack.captured);
+  assert.equal(loadedSim.exportState().nomadCampsState.find((c)=>c.id===destination.id).seasonCaptivesIn,sack.captured);
 }
 
 runCases({

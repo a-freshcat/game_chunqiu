@@ -49,12 +49,16 @@ function createWorld() {
   const luoyi = sim.settlementById.get('cap_luoyi');
   assert.match(sim.getSettlementStance(luoyi).label, /T7 王畿·周王城/);
 
-  for (const tid of ['town_geng', 'town_wei', 'town_qin_border']) {
+  for (const tid of ['town_geng', 'town_qin_border', 'cap_jieyi']) {
     const t = sim.settlementById.get(tid);
     assert.equal(t.tier, 4, `${tid} calibrated to T4 邑`);
     assert.equal(t.hierarchy, 'town', `${tid} hierarchy=town`);
     assert.ok(t.households >= 200, `${tid} hh=${t.households} >= 200`);
   }
+  const weiMain = sim.settlementById.get('town_wei');
+  assert.equal(weiMain.tier, 5, 'town_wei calibrated to low-spec T5 大城');
+  assert.equal(weiMain.hierarchy, 'city', 'town_wei hierarchy=city');
+  assert.ok(weiMain.households >= 1100 && weiMain.households <= 1650, `town_wei hh=${weiMain.households} in low-spec T5 band`);
 
   for (const pid of ['ai_guo_patrol', 'ai_geng_patrol', 'ai_wei_patrol']) {
     assert.ok(actors.actors.some((a) => a.id === pid && a.role === 'patrol'), `${pid} spawned`);

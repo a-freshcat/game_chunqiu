@@ -1316,6 +1316,17 @@ window.BALANCE_CONFIG_V5 = {
           "pursuitDamageMult": 1.3
         },
         {
+          "兵种名称": "王庭攻寨军",
+          "key_id": "unit_nomad_siege",
+          "单人攻击": 9,
+          "单人防御": 9,
+          "基础士气": 80,
+          "日耗粮(每10人)": 5,
+          "归属与战车配置校准": "王庭本部专募",
+          "核心战术定位": "下马攻坚：攻城抵消最多20个百分点城防压制，首个缺口打开后全军振奋",
+          "moveSpeedMult": 1.2
+        },
+        {
           "兵种名称": "贵族战车",
           "key_id": "unit_chariot_town",
           "单人攻击": 12,
@@ -2977,6 +2988,20 @@ window.BALANCE_CONFIG_V5 = {
       "moveSpeedMult": 1.35,
       "pursuitDamageMult": 1.3
     },
+    "unit_nomad_siege": {
+      "sheet": "4_战斗与地形克制",
+      "section_id": "4.1",
+      "section_key": "units",
+      "兵种名称": "王庭攻寨军",
+      "key_id": "unit_nomad_siege",
+      "单人攻击": 9,
+      "单人防御": 9,
+      "基础士气": 80,
+      "日耗粮(每10人)": 5,
+      "归属与战车配置校准": "王庭本部专募",
+      "核心战术定位": "下马攻坚：攻城抵消最多20个百分点城防压制，首个缺口打开后全军振奋",
+      "moveSpeedMult": 1.2
+    },
     "unit_chariot_town": {
       "sheet": "4_战斗与地形克制",
       "section_id": "4.1",
@@ -3575,18 +3600,7 @@ window.BALANCE_CONFIG_V5 = {
     "tech_pol_4_vassal_cap_bonus_v5": 4
   },
   "nomadSackConfig": {
-    "tierTotalLossRatio": {
-      "1": { "min": 0.24, "max": 0.34 },
-      "2": { "min": 0.20, "max": 0.30 },
-      "3": { "min": 0.17, "max": 0.26 },
-      "4": { "min": 0.15, "max": 0.22 },
-      "5": { "min": 0.15, "max": 0.20 },
-      "6": { "min": 0.15, "max": 0.19 },
-      "7": { "min": 0.15, "max": 0.19 }
-    },
-    "extremeTotalLossCap": 0.65,
-    "extremeDeadCapRatio": 0.33,
-    "extremeCapturedCapRatio": 0.33,
+    "householdsLostPerRider": [0, 0.75, 0.75, 0.65, 0.48, 0.40, 0.34, 0.30],
     "baseSplit": { "dead": 0.25, "captured": 0.33, "fled": 0.42 },
     "grainLootRatio": 0.45,
     "wealthLootRatio": 0.40,

@@ -19,25 +19,26 @@ function makeWorld() {
   return sim;
 }
 
+const weiCap = 'town_wei';
 const jieyi = 'cap_jieyi';
 const quwo = 'town_quwo';
 const ai = makeWorld();
-for (const target of [jieyi, quwo]) {
+for (const target of [weiCap, quwo]) {
   assert.ok(ai.getFactionPowerComparison(target).aiStronger);
   ai.adjustSettlementRelScore(target, -39 - ai.getSettlementRelScore(target));
 }
-assert.equal(ai._stepAiSuzerainDiplomacySeason().filter((event) => [jieyi, quwo].includes(event.suzerainId)).length, 0);
-for (const target of [jieyi, quwo]) ai.adjustSettlementRelScore(target, -1);
+assert.equal(ai._stepAiSuzerainDiplomacySeason().filter((event) => [weiCap, quwo].includes(event.suzerainId)).length, 0);
+for (const target of [weiCap, quwo]) ai.adjustSettlementRelScore(target, -1);
 const started = ai._stepAiSuzerainDiplomacySeason().filter((event) => event.type === 'fabricate_started');
-assert.ok([jieyi, quwo].every((id) => started.some((event) => event.suzerainId === id)));
+assert.ok([weiCap, quwo].every((id) => started.some((event) => event.suzerainId === id)));
 ai.totalDays += 30;
 const finished = ai.stepDailyTimers().completedAiCbs;
-assert.ok([jieyi, quwo].every((id) => finished.includes(id) && ai.getAiCasusBelliAgainstPlayer(id)));
+assert.ok([weiCap, quwo].every((id) => finished.includes(id) && ai.getAiCasusBelliAgainstPlayer(id)));
 
 const player = makeWorld();
 player.resources.wealth = 100;
 const sameState = player.settlements.find((s) => s.id !== jieyi
-  && !s.is_reserved_slot && player.getPolityKeyForSettlement(s) === 'jieyi');
+  && !s.is_reserved_slot && player.getPolityKeyForSettlement(s) === 'state_wei');
 assert.ok(sameState);
 assert.ok(player.startFabricateCb(jieyi).ok);
 assert.equal(player.getFabricateCbCooldownDays(sameState), 120);

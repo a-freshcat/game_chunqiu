@@ -8,6 +8,10 @@ const webDir = path.join(__dirname, '..', 'mvp_web');
 
 function loadGameScripts(names) {
   for (const name of names) {
+    if (name === 'js/actors_combat.js' && !global.HedongEmergencyMobilization) {
+      const emFile = path.join(webDir, 'js/emergency_mobilization.js');
+      vm.runInThisContext(fs.readFileSync(emFile, 'utf8'), { filename: emFile });
+    }
     const file = path.join(webDir, name);
     vm.runInThisContext(fs.readFileSync(file, 'utf8'), { filename: file });
   }
@@ -24,6 +28,7 @@ function loadHeadlessHud() {
     'data/events_v5_108.js',
     'js/sim_engine.js',
     'js/audio_sfx.js',
+    'js/emergency_mobilization.js',
     'js/actors_combat.js',
     'js/events_engine.js',
     'js/map_renderer.js',

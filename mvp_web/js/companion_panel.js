@@ -24,7 +24,7 @@ window.HedongCompanionPanel = (() => {
       archive: finished.slice(RECENT_WARS) };
   }
 
-  function create({ campaign, ledger, agent, mode, advance, reloadFixture, replay, refresh }) {
+  function create({ campaign, ledger, agent, mode, advance, reloadFixture, replay, refresh, locateRoyalArmy }) {
     const panel = byId('companion-panel');
     const main = byId('companion-main');
     const status = byId('companion-status');
@@ -119,9 +119,11 @@ window.HedongCompanionPanel = (() => {
       const targetStatus = { pending: '宣战目标', occupied: '已占领 · 待议和', settled: '已结算',
         razed: '已夷平', repelled: '守住', changed: '目标易手', unsettled: '未取得' };
       article.dataset.warId = war.id;
+      const preparing = war.warKind === 'nomad_punitive' && ({ awaiting_successor: '待推新主盟', awaiting_defense: '待复议', scouting: '侦察中', assembling: '会师中' }[war.phase]);
       const statusLabel = war.status === 'cancelled' ? '出征取消'
-        : war.observationOnly ? (war.status === 'active' ? '出兵中' : '已结案')
-          : war.status === 'active' ? '交战中' : war.sharedVictory ? '共同胜利' : '已停战';
+        : war.observationOnly ? (war.status === 'active' ? (war.campaignTimeline?.some(e => e.stage === 'siege') ? '围城中' : '行军中') : '已结案')
+          : war.status === 'active' ? (war.quwoConflict && war.phase === 'mediation' ? '王命干预中' : war.quwoConflict && war.phase === 'regroup' ? '整军中 · 未停战' : preparing || (war.warKind === 'yi718_royal'
+            ? (war.phase === 'rally' ? '会师中' : war.phase === 'siege' ? '围城中' : '行军中') : '交战中')) : war.sharedVictory ? '共同胜利' : '已停战';
       article.dataset.warState = war.status;
       const headerRow = el('div', undefined, 'war-card-header');
       headerRow.append(el('h3', war.title || '对' + war.name + '之战'), el('span', statusLabel, 'war-status-badge'));
@@ -130,12 +132,13 @@ window.HedongCompanionPanel = (() => {
         war.ended != null ? '第 ' + war.ended + ' 日结束' : ''].filter(Boolean);
       if (dates.length) article.append(el('p', dates.join(' · '), 'war-card-dates'));
       article.append(el('p', war.targets.map((target) => target.name + ' · '
-        + (targetStatus[target.state] || (target.held ? '已掌握' : '未取得'))).join('　')));
+        + (target.returnedByRoyalOrder ? '已归还翼城' : war.warKind === 'yi718_periphery' && target.held ? '曲沃占领'
+          : (targetStatus[target.state] || (target.held ? '已掌握' : '未取得')))).join('　')));
       if (war.twoArmies && war.status !== 'cancelled') {
         const dispatched = war.armyIds?.length || (war.armyId ? 1 : 0);
         article.append(el('p', '实际出征 · ' + dispatched + ' 路'));
       }
-      if (war.rally?.name) {
+      if (war.rally?.name && war.status === 'active' && war.phase !== 'awaiting_defense') {
         article.append(el('p', '约定会师 · ' + war.rally.name
           + (war.rally.deadlineDay != null ? '（截止第 ' + war.rally.deadlineDay + ' 日）' : '')
           + (war.coalitionSummary?.outcomeReason ? ' · ' + war.coalitionSummary.outcomeReason : '')));
@@ -146,16 +149,22 @@ window.HedongCompanionPanel = (() => {
         diplomacy.append(el('summary', (war.warKind === 'nomad_punitive' ? '联军邀约 · ' : '战时求盟 · ') + war.allianceInvites.length));
         const invitations = el('ul');
         for (const invite of war.allianceInvites) {
-          const roleTag = invite.missionRole === 'border_guard' ? '守边接应 · ' : (invite.missionRole === 'convener' ? '主盟 · ' : '');
+          const reliefOutpost = invite.missionRole === 'relief_outpost';
+          const roleTag = reliefOutpost ? '筑哨协防 · ' : (invite.missionRole === 'border_guard' ? '守边接应 · ' : (invite.missionRole === 'convener' ? '主盟 · ' : ''));
+          const targetLabel = invite.targetName || (invite.targetId ? (ledger?.sim?.settlementById?.get?.(invite.targetId)?.name || '') : '');
+          const noEngageFallback = (invite.reassignedDay != null || invite.withdrewDay != null)
+            ? ''
+            : (reliefOutpost ? (invite.arrivedDay == null ? '筑哨行军中' : '可供后续支援') : invite.missionRole === 'border_guard' ? '守边待命' : '无接战记录');
           const outcome = invite.status === 'refused' ? '婉拒 · ' + invite.reason
             : invite.status === 'pending' ? '待决 · ' + (invite.reason || '等待回复')
               : [roleTag + (invite.dispatchedHp > 0 ? '已派 ' + invite.dispatchedHp + ' 人出发' : (invite.reason || '已应约')),
-                invite.arrivedDay != null ? '第 ' + invite.arrivedDay + ' 日抵达' : '',
-                invite.engagedDay != null ? '第 ' + invite.engagedDay + ' 日接战' : (invite.missionRole === 'border_guard' ? '守边待命' : '无接战记录'),
+                invite.arrivedDay != null ? '第 ' + invite.arrivedDay + (reliefOutpost ? ' 日已筑哨' : ' 日抵达') : '',
+                invite.engagedDay != null ? '第 ' + invite.engagedDay + ' 日接战' : noEngageFallback,
+                invite.reassignedDay != null ? '第 ' + invite.reassignedDay + ' 日改派' : '',
                 invite.withdrewDay != null ? '第 ' + invite.withdrewDay + ' 日退兵' : '',
                 invite.returnedDay != null ? '第 ' + invite.returnedDay + ' 日返乡' : ''].filter(Boolean).join(' · ');
           invitations.append(el('li', ledger.name(invite.requester) + '向' + ledger.name(invite.ally)
-            + '求援 · ' + outcome));
+            + (targetLabel ? '（援' + targetLabel + '）' : '') + '求援 · ' + outcome));
         }
         diplomacy.append(invitations);
         article.append(diplomacy);
@@ -193,7 +202,8 @@ window.HedongCompanionPanel = (() => {
           list.replaceChildren(...war.battles.slice(Math.max(0, end - BATTLE_PAGE), end).reverse().map((battle) => {
             const losses = Object.entries(battle.losses).map(([side, count]) => ledger.name(side) + ' ' + count + ' 人');
             return el('li', '第 ' + battle.day + ' 日 · ' + battle.place + ' · ' + battle.result
-              + (losses.length ? ' · 阵亡 ' + losses.join('，') : '') + (battle.disposition ? ' · ' + battle.disposition : ''));
+              + (losses.length ? ' · 阵亡 ' + losses.join('，') : '') + (battle.disposition ? ' · ' + battle.disposition : '')
+              + (battle.raidSack ? ` · 被掳 ${battle.raidSack.captured} 户／实际归营 ${battle.raidSack.delivered || 0} 户` : ''));
           }));
           previous.disabled = battlePage === 0;
           next.disabled = battlePage >= battleTotal - 1;
@@ -208,6 +218,30 @@ window.HedongCompanionPanel = (() => {
         if (battleTotal > 1) battles.append(nav);
         updateBattles();
         article.append(battles);
+      }
+      if (war.observationOnly && war.campaignTimeline?.length) {
+        const timeline = el('ol', undefined, 'war-campaign-timeline');
+        for (const e of war.campaignTimeline) timeline.append(el('li',`第 ${e.day} 日 · ${e.text}`));
+        article.append(timeline);
+      }
+      const royal = war.royalResponse;
+      if (royal) {
+        const state = royal.status === 'active' ? (royal.phase === 'rally' ? '会师中' : royal.phase === 'siege' ? '围城中' : '行军中')
+          : royal.status === 'cancelled' ? '出征取消' : royal.battles > 0 ? '已结案' : '未交战而结束';
+        article.append(el('p', `后续：${royal.title} · ${state}${royal.battles > 0 ? `（${royal.battles} 场战报）` : ''}`));
+        if (royal.status !== 'active' && royal.reason && royal.reason !== war.talks.at(-1)?.reason) {
+          article.append(el('p', royal.reason));
+        }
+      }
+      for (const u of war.royalArmiesOnMap || (war.royalArmyOnMap ? [war.royalArmyOnMap] : [])) {
+        article.append(el('p', `${u.name || '王命讨伐军'} · ${u.men} 人${u.tilesLeft > 0 ? ` · 剩 ${u.tilesLeft} 格` : ''}`));
+        if (locateRoyalArmy) {
+          article.append(button('在地图上找讨伐军', () => {
+            if (!locateRoyalArmy(u.id)) return;
+            panel.hidden = true;
+            syncBridgeConnectionWatch();
+          }, 'locate-royal-army'));
+        }
       }
       const lastTalk = war.talks.at(-1);
       if (lastTalk) article.append(el('p', lastTalk.reason));

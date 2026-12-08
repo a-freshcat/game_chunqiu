@@ -19,7 +19,7 @@ self.localStorage = {getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(
 self.Audio = class { constructor(){this.paused=true;this.volume=0;} addEventListener(){} play(){return Promise.resolve();} pause(){} };
 self.Image = class {};
 importScripts('../data/balance_config_v5.js','../data/provinces_v5_meta.js','../data/provinces_v5_png.js',
-  '../data/atlas_v5.js','../data/events_v5_108.js','audio_sfx.js','sim_engine.js','actors_combat.js',
+  '../data/atlas_v5.js','../data/events_v5_108.js','audio_sfx.js','sim_engine.js','emergency_mobilization.js','actors_combat.js',
   'events_engine.js','map_renderer.js','war_ledger.js','ui_hud.js');
 
 let ctrl, timer, speed=0, seq=0, blocked=false;

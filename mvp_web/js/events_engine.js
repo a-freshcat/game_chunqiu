@@ -517,7 +517,7 @@ window.HedongEvents = (() => {
       if (!inv) return null;
       const nowDay = this.sim?.totalDays || 1;
       const remDays = Math.max(0, (inv.deadlineDay || nowDay) - nowDay);
-      const kindLabel = {
+      const kindLabel = inv.royalSummons ? '王命征召' : {
         ally_war: '盟邦参战邀约',
         nomad_relief: '蛮族战时求援',
         nomad_punitive_local: '局部联合讨伐邀约',
@@ -532,6 +532,7 @@ window.HedongEvents = (() => {
         placeLines.length ? `【地点】${placeLines.join(' · ')}` : '',
         `【回复期限】第 ${inv.deadlineDay} 日前（剩余 ${remDays} 日；逾期未复视作放弃，绝不默认接受）`,
         `【接受后果】${inv.acceptConsequenceText}`,
+        inv.royalSummons ? '【拒绝代价】拒绝、逾期不答、或接受后未派实兵，王师正式出征时扣 15 忠诚。低于 40 会被问责，低于 20 可能被讨伐。若未出征则不扣。' : '',
       ].filter(Boolean).join('\n');
       return {
         id: `WAR_INV_${inv.id}`,
@@ -543,13 +544,13 @@ window.HedongEvents = (() => {
         choices: [
           {
             label: '接受邀约（自主调兵参战）',
-            desc: '登记加入本次战役与限时联防、共享目标与会师情报；绝不自动征兵、派兵或扣粮。实际参战记功，全程未出兵仅轻扣邀请方关系。',
+            desc: inv.royalSummons ? '登记应召。请在会师期限前自行派兵；不自动调兵。未派实兵扣 15 忠诚。' : '登记加入本次战役与限时联防、共享目标与会师情报；绝不自动征兵、派兵或扣粮。实际参战记功，全程未出兵仅轻扣邀请方关系。',
             effects: {},
             warInviteAction: 'accept',
           },
           {
-            label: '婉言拒绝',
-            desc: '谢绝本次参战邀约，不加入该场战事（若是正式同盟仅轻扣关系），NPC 联军按其余成员实力照常推进。',
+            label: inv.royalSummons ? '拒绝王命（忠诚 −15）' : '婉言拒绝',
+            desc: inv.royalSummons ? '不派兵。若王师正式出征，扣 15 忠诚，不重复扣。' : '谢绝本次参战邀约，不加入该场战事（若是正式同盟仅轻扣关系），NPC 联军按其余成员实力照常推进。',
             effects: {},
             warInviteAction: 'refuse',
           },
@@ -585,7 +586,7 @@ window.HedongEvents = (() => {
       if (!inviteId || this.sim?.spectatorMode) return null;
       const inv = (this.sim?.playerWarInvitations || []).find((x) => x && x.id === inviteId);
       const nowDay = this.sim?.totalDays || 1;
-      if (!inv || inv.status !== 'pending' || nowDay > (inv.deadlineDay || 0)) return null;
+      if (!this.sim.canReceivePlayerWarInvitation(inv) || inv.status !== 'pending' || nowDay > (inv.deadlineDay || 0)) return null;
       if (this.pendingEvent && !opts.replaceCurrent) return null;
       inv.popupShown = true;
       inv.deferred = false;
@@ -755,6 +756,7 @@ window.HedongEvents = (() => {
       if (!origin || origin.is_reserved_slot || origin.owner === 'player') return null;
       const war = ledger.openHistorical({
         campaignKey: 'HIST_661_GENG_HUO_WEI',
+        warKind: 'jin661_geng_huo_wei',
         title: '晋师征耿、霍、魏',
         attacker: origin.owner,
         originId: origin.id,
@@ -918,7 +920,9 @@ window.HedongEvents = (() => {
 
         case 'HIST_660_DONGSHAN_GAOLUO': {
           const gaoluo = (this.sim.nomadCamps || []).find((c) => c.id === 'camp_exp_gaoluo');
-          if (gaoluo) gaoluo.initialHostile = true;
+          if (gaoluo && !gaoluo.cleared) {
+            (this.sim.flags ||= {}).dongshanHistoricalCampaign ||= { pending: true, dueDay: this.sim.totalDays };
+          }
           return { mode: 'popup', variant: 'historical', targetId: 'v_taihang_east', reason: '' };
         }
 
@@ -1010,6 +1014,8 @@ window.HedongEvents = (() => {
         if (this.sim.phase !== 'playing') continue;
         const prefSeason = node.preferredSeason ?? 0;
         const trigDay = node.triggerDay ?? 12;
+        // Alternate invasion years may change the year, not bypass the campaign season.
+        if (node.id === ZHOU_RAID_ID && (seasonIdx < prefSeason || (seasonIdx === prefSeason && day < trigDay))) continue;
         const reachedMoment = y > node.minYear
           || seasonIdx > prefSeason
           || (seasonIdx === prefSeason && day >= trigDay);
@@ -1218,40 +1224,37 @@ window.HedongEvents = (() => {
           this.sim.adjustSettlementRelScore('cap_yi', 25);
           this.sim.adjustSettlementRelScore('town_quwo', -20);
           if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 30;
-          this.sim.pushEvent('【声援晋宗】我宗输粮驰援翼城，助晋孝侯稳住城防，遏止庄伯此番攻势！');
+          this.sim.pushEvent('【声援晋宗】我宗输粮声援晋室大宗，助翼城安定人心。');
           break;
         case 'y724_side_quwo':
           this.sim.adjustSettlementRelScore('town_quwo', 25);
           this.sim.adjustSettlementRelScore('cap_yi', -20);
           if (js) js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 25;
-          this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.14 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐', campaignKey: 'HIST_724_ZHUANGBO_SLAYS_XIAOHU', storyQuota: 30, storySourceLabel: '曲沃庄伯宗族私兵', storyMission: '前724庄伯伐翼战役' });
+          this.sim.pushEvent("【晋人立鄂侯】孝侯遇弑，晋人拥立其子鄂侯。");
           break;
         case 'y724_neutral':
-          this.sim.recordJinStrifeRestoration?.({ reason: '前724庄伯弑孝侯 · 晋人立鄂侯', lossFrac: 0.12 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '庄伯伐翼精锐', campaignKey: 'HIST_724_ZHUANGBO_SLAYS_XIAOHU', storyQuota: 30, storySourceLabel: '曲沃庄伯宗族私兵', storyMission: '前724庄伯伐翼战役' });
+          this.sim.pushEvent("【晋人立鄂侯】孝侯遇弑，晋人拥立其子鄂侯。");
           break;
         case 'y718_aid_yi':
           this.sim.adjustSettlementRelScore('cap_yi', 25);
           this.sim.adjustSettlementRelScore('town_quwo', -20);
-          this.sim.flags.zhouIntervened718 = 'yi';
           if (js) js.playerAidedYi = (js.playerAidedYi || 0) + 30;
-          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '王命虢公勤王特遣', storyMission: '前718王命勤王援翼战役' });
+          this.sim._startYiDecline718?.();
+          this.sim.warLedger?.openYi718Campaign('yi');
           break;
         case 'y718_side_quwo':
           this.sim.adjustSettlementRelScore('town_quwo', 25);
           this.sim.adjustSettlementRelScore('cap_yi', -20);
-          this.sim.flags.zhouIntervened718 = 'quwo';
           if (js) {
             js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 30;
             js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 80) - 22);
           }
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '曲沃伐翼宗族精锐', storyMission: '前718曲沃伐翼战役' });
+          this.sim._startYiDecline718?.();
+          this.sim.warLedger?.openYi718Campaign('quwo');
           break;
         case 'y718_neutral':
-          this.sim.flags.zhouIntervened718 = 'neutral';
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '曲沃伐翼联军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '曲沃伐翼宗族精锐', storyMission: '前718曲沃伐翼战役' });
-          this.actorsMgr?.launchZhouGuoReliefForYi?.({ name: '王命虢公勤王军', campaignKey: 'HIST_718_QUWO_ATTACKS_YI', storyQuota: 30, storySourceLabel: '王命虢公勤王特遣', storyMission: '前718王命勤王援翼战役' });
+          this.sim._startYiDecline718?.();
+          this.sim.warLedger?.openYi718Campaign('neutral');
           break;
         case 'y705_aid_yi':
           this.sim.adjustSettlementRelScore('cap_yi', 30);
@@ -1266,47 +1269,25 @@ window.HedongEvents = (() => {
             js.playerAidedQuwo = (js.playerAidedQuwo || 0) + 35;
             js.zhouAuthority = Math.max(0, (js.zhouAuthority ?? 50) - 25);
           }
-          this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.16 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '武公伐翼军', campaignKey: 'HIST_705_WUGONG_KILLS_XIAOZI', storyQuota: 35, storySourceLabel: '曲沃武公亲军', storyMission: '前705曲沃伐翼战役' });
+          this.sim.pushEvent("【小子侯之变】小子侯遇害，翼城政局再受震动。");
           break;
         case 'y705_neutral':
-          this.sim.recordJinStrifeRestoration?.({ reason: '前705武公诱杀小子侯 · 晋侯缗勉立', lossFrac: 0.14 });
-          this.actorsMgr?.launchQuwoRaidOnYi?.({ name: '武公伐翼军', campaignKey: 'HIST_705_WUGONG_KILLS_XIAOZI', storyQuota: 35, storySourceLabel: '曲沃武公亲军', storyMission: '前705曲沃伐翼战役' });
+          this.sim.pushEvent("【小子侯之变】小子侯遇害，翼城政局再受震动。");
           break;
         case 'y679_unify_accept':
         case 'y679_unify_defy': {
-          const q = getS('town_quwo');
-          const y = getS('cap_yi');
-          const curYearBce = this.sim.getHistoricalYearBce ? this.sim.getHistoricalYearBce(this.sim.year) : (730 - ((this.sim.year || 1) - 1));
           const finale = this.sim.evaluateJinStrifeFinale();
-          // 仅当结局判定时局势仍因玩家直接参战（或玩家直接控有翼曲/曲沃已灭）而改变，才进入改史分支
-          if (finale.branch === 'yi_revived') {
-            if (action === 'y679_unify_accept') this.sim.adjustSettlementRelScore('cap_yi', 30);
-            this.sim.resolveJinRoyalInvestiture678({ yearBce: Math.min(curYearBce, 678) });
-            break;
-          }
-          if (finale.branch === 'player_jin') {
-            this.sim.resolveJinRoyalInvestiture678({ yearBce: curYearBce });
+          if (finale.branch === 'yi_revived' || finale.branch === 'player_jin') {
+            if (finale.branch === 'yi_revived' && action === 'y679_unify_accept') this.sim.adjustSettlementRelScore('cap_yi', 30);
+            this.sim.resolveJinRoyalInvestiture678();
             break;
           }
           if (action === 'y679_unify_accept') {
             this.sim.adjustSettlementRelScore('town_quwo', 25);
             this.sim.adjustSettlementRelScore('cap_yi', 25);
           }
-          // 阶段一（军事兼并 + 动态转属）：仅转属实际隶属/名义受翼城庇护的城村，绝不误划中立村
-          if (q && !q.is_reserved_slot && q.owner === 'quwo') {
-            if (!js.militaryAnnexed && y && !y.is_reserved_slot && y.owner === 'jin_yi') {
-              const moved = this.sim.transferDefeatedPolitySubjects('jin_yi', 'quwo', 'town_quwo', { fromCapitalId: 'cap_yi' });
-              js.militaryAnnexed = true;
-              js.militaryAnnexYearBce = curYearBce;
-              js.outcome = 'quwo_annexed_pending_mandate';
-              this.sim.pushEvent(`【前 ${curYearBce} 年 · 曲沃克翼】曲沃武公军事兼并翼城并收编其实际属邑（共 ${moved.length} 处），待周室册命晋侯。`);
-            }
-            // 阶段二（周室册命，史载参考前 678 年）：若已至前 678 年或非分步推演则立即册命，否则于前 678 年独立触发册命
-            if (!ev?.deferInvestitureTo678 && (curYearBce <= 678 || !ev?.chronicleScheduled)) {
-              this.sim.resolveJinRoyalInvestiture678({ yearBce: Math.min(curYearBce, 678) });
-            }
-          }
+          if (js.militaryAnnexed) this.sim.resolveJinRoyalInvestiture678();
+          else this.sim.warLedger?.openJin679Conquest();
           break;
         }
         case 'y661_jin_annex':
@@ -1319,12 +1300,13 @@ window.HedongEvents = (() => {
           this.sim.adjustSettlementRelScore('town_huo', 30);
           this.sim.adjustSettlementRelScore('town_wei', 30);
           if (jinWinnerOwner) this.sim.adjustSettlementRelScore(jinWinnerOwner.suzId, -25);
+          this._beginGengHuoWeiCampaign(jinWinnerOwner, action);
           break;
         case 'y660_gaoluo_trade':
         case 'y660_gaoluo_guard': {
           const gaoluo = (this.sim.nomadCamps || []).find((c) => c.id === 'camp_exp_gaoluo');
           if (gaoluo) {
-            if (action === 'y660_gaoluo_guard') gaoluo.initialHostile = true;
+            // Player diplomacy does not start the Jin campaign or make Dongshan attack first.
             gaoluo.suppressedUntilDay = Math.max(gaoluo.suppressedUntilDay || 0, (this.sim.totalDays || 1) + 90);
           }
           break;
@@ -2041,7 +2023,7 @@ window.HedongEvents = (() => {
       if (saved.pendingEvent && saved.pendingEvent.isWarInvitation && saved.pendingEvent.inviteId) {
         const inv = (this.sim?.playerWarInvitations || []).find((x) => x && x.id === saved.pendingEvent.inviteId);
         const nowDay = this.sim?.totalDays || 1;
-        if (inv && inv.status === 'pending' && !inv.deferred && nowDay <= (inv.deadlineDay || 0)) {
+        if (this.sim.canReceivePlayerWarInvitation(inv) && inv.status === 'pending' && !inv.deferred && nowDay <= (inv.deadlineDay || 0)) {
           const ev = this.buildWarInvitationEvent(inv);
           const tid = saved.pendingEvent.targetId || inv.inviterSeatId || null;
           const target = tid ? (this.sim.settlementById.get(tid) || null) : null;

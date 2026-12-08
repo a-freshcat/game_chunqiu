@@ -2185,7 +2185,7 @@ details.sub-block > summary::-webkit-details-marker { display: none; }
 .title-bg-map {
   position: absolute;
   inset: -6%;
-  background: url('assets/hedong_v5_base_relief.png') center center / cover no-repeat;
+  background: url('assets/hedong_v5_base_relief.webp') center center / cover no-repeat;
   opacity: 0.56;
   transform: translate3d(0, 0, 0) scale(1.04);
   will-change: transform;
@@ -2413,7 +2413,7 @@ dialog.hedong-dialog h3 {
 .spectator-controls[hidden], #btn-spectator-jump[hidden] {
   display: none !important;
 }
-.spectator-controls {
+.spectator-controls { position:relative;
   display: grid;
   gap: 4px;
   margin: 8px 4px;
@@ -2425,6 +2425,8 @@ dialog.hedong-dialog h3 {
   font-size: 12px;
   line-height: 1.35;
 }
+#spectator-siege-approach-panel { position:absolute; left:0; top:100%; min-width:205px; z-index:15; }
+#spectator-siege-approach-panel[hidden] { display:none; }
 .spectator-controls strong {
   color: #f0ca81;
   font-size: 14px;

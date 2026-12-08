@@ -28,10 +28,12 @@ namespace HedongDesktop
             { ".js",   "application/javascript; charset=utf-8" },
             { ".json", "application/json; charset=utf-8" },
             { ".png",  "image/png" },
+            { ".webp", "image/webp" },
             { ".jpg",  "image/jpeg" },
             { ".ico",  "image/x-icon" },
             { ".svg",  "image/svg+xml" },
             { ".wav",  "audio/wav" },
+            { ".mp3",  "audio/mpeg" },
             { ".mp4",  "video/mp4" },
             { ".ogg",  "audio/ogg" }
         };
@@ -662,7 +664,8 @@ namespace HedongDesktop
                 string.Format("http://127.0.0.1:{0}/index.html", port),
                 string.Format("http://127.0.0.1:{0}/data/events_v5_108.js", port),
                 string.Format("http://127.0.0.1:{0}/js/events_engine.js", port),
-                string.Format("http://127.0.0.1:{0}/assets/bgm_guqin_open.wav", port),
+                string.Format("http://127.0.0.1:{0}/assets/bgm_guqin_open.mp3", port),
+                string.Format("http://127.0.0.1:{0}/assets/hedong_v5_base_relief.webp", port),
                 string.Format("http://127.0.0.1:{0}/assets/ui/hedong_crest.png", port),
                 string.Format("http://127.0.0.1:{0}/assets/chunqiu_east_asia_locator.png", port),
                 string.Format("http://127.0.0.1:{0}/assets/hedong_jin_locator.png", port),

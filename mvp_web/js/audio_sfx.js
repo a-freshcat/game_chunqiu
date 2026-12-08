@@ -181,7 +181,7 @@ window.HedongAudio = (() => {
       this.edgeSpeedMult = saved.edgeSpeedMult;
       this.uiPrefs = saved.uiPrefs;
 
-      this.bgm = new Audio('assets/bgm_guqin_open.wav');
+      this.bgm = new Audio('assets/bgm_guqin_open.mp3');
       this.bgm.loop = true;
       this.bgm.volume = this.bgmEnabled ? this.bgmVolume : 0;
       this.unlocked = false;
